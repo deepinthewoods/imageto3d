@@ -9,6 +9,7 @@ import { state, refresh, subscribe, queueHealthErrors } from './state.js';
 import { toast } from './toast.js';
 import { badge, blockRepeat, button, duration, h, pretty } from './util.js';
 import { createSections } from './queue_sections.js';
+import { createNowRunning } from './queue_now.js';   // the "Now running" strip at the top (2026-11-27)
 import { runNowTask } from './monster_views.js';   // phase 5: Run now of a monster conversion (409 `confirm` while paused by hand)
 
 const MONSTER_LANE = 'monster_convert';
@@ -46,7 +47,8 @@ export function mountQueue(container) {
   const bar = h('div', { class: 'queue-bar' });
   let data = null;
   const sections = createSections({ reload: () => load() });
-  const page = h('div', { class: 'queue-page' }, health, note, sections.node,
+  const now = createNowRunning();
+  const page = h('div', { class: 'queue-page' }, now.node, health, note, sections.node,
     h('section', { class: 'q-layers' }, h('h3', { class: 'q-heading', text: 'Layer builds' }), summary, monsterLine, bar, table));
   blockRepeat(page);                  // a held Enter never repeats a write button
   container.replaceChildren(page);
@@ -159,7 +161,8 @@ export function mountQueue(container) {
       h('span', { class: 'q-id', text: `#${task.id}` }),
       h('span', { class: 'q-lane', text: task.lane || '' }),
       h('span', { class: 'q-what' }, h('b', { text: task.set ? pretty(task.set) : '' }), task.unit ? ` ${pretty(task.unit)}` : ''),
-      h('span', { class: 'q-state' }, badge(task.state, TONE[task.state] || ''), task.attempts > 1 ? ` attempt ${task.attempts}` : ''),
+      h('span', { class: 'q-state' }, badge(task.state, TONE[task.state] || ''), task.attempts > 1 ? ` attempt ${task.attempts}` : '',
+        task.step ? ` ${task.step}` : ''),          // a label review's step: preparing / judging k/N / applying
       h('span', { class: 'q-time', text: duration(task.elapsed) }),
       actions,
       errorText ? h('pre', { class: 'q-error', text: errorText }) : null,
@@ -202,9 +205,10 @@ export function mountQueue(container) {
       if (!alive) return;
       note.hidden = true;
       const text = JSON.stringify({ ...data, services: undefined, mode: undefined, credits: undefined, disk: undefined, views: undefined,
-        conversions: undefined, holds: undefined, settings: undefined, monsters: undefined });    // the table redraws only for its own data
+        conversions: undefined, holds: undefined, settings: undefined, monsters: undefined, colab: undefined });    // the table redraws only for its own data
       if (text !== lastText) { lastText = text; draw(data); }
       drawMonsters(data.monsters);
+      now.update(data);
       sections.update(data);
       drawHealth();
       drawBar();
@@ -225,6 +229,7 @@ export function mountQueue(container) {
       alive = false;
       unsubscribe();
       sections.dispose();
+      now.dispose();
       clearInterval(timer);
       container.replaceChildren();
     },

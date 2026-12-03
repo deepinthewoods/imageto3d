@@ -1,0 +1,53 @@
+// Saves paint edits that are still stashed in this browser after a failed save (facepaint.js STASH), without opening each LOD
+// (user 2026-11-28, after an app restart changed the token and a painting session's saves were refused). A stash holds the unit's
+// WHOLE edit set (faces, marks, lips), so it replaces the saved edits; it is only sent when the GLB it was painted on (source sha) and
+// the job are still the same and the set is not locked. Anything else stays stashed: facepaint.js offers it again when the LOD is opened.
+
+import { api } from './api.js';
+import { toast } from './toast.js';
+import { pretty, storage } from './util.js';
+
+const PREFIX = 'v2.paint.unsaved.';         // util.storage adds 'v2.'; facepaint.js STASH = 'paint.unsaved.'
+
+/** key = `${itemId}/${race}/${module}/${job}/${lod}`; a monster id holds slashes itself, so the four last parts are read from the right. */
+function parseKey(key) {
+  const parts = key.split('/');
+  if (parts.length < 5) return null;
+  const [race, module, job, lod] = parts.slice(-4);
+  return { itemId: parts.slice(0, -4).join('/'), race, module, job, lod };
+}
+
+export async function saveStashedPaint() {
+  const keys = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(PREFIX)) keys.push(k.slice(PREFIX.length));
+    }
+  } catch { return; }
+  const saved = [], left = [];
+  for (const key of keys) {
+    const stash = storage.get('paint.unsaved.' + key);
+    const t = parseKey(key);
+    if (!stash || !t) continue;
+    const name = `${pretty(t.race)} ${pretty(t.module)} ${t.lod}`;
+    try {
+      const info = await api.labelEdits({ id: t.itemId, race: t.race, module: t.module, lod: t.lod });
+      if (info.locked || info.job !== t.job || info.source_sha256 !== stash.sha) {
+        left.push(`${name} (${info.locked ? 'set approved' : 'the model changed'})`);
+        continue;
+      }
+      const body = { id: t.itemId, race: t.race, module: t.module, lod: t.lod, job: t.job, source_sha256: stash.sha,
+        face_count: info.faces, base_updated_at: info.edits?.updated_at ?? null,
+        faces: stash.faces || {}, marks: stash.marks || [], ...(stash.lips ? { lips: stash.lips } : {}) };
+      await api.saveLabelEdits(body);
+      storage.set('paint.unsaved.' + key, null);
+      try { localStorage.removeItem(PREFIX + key); } catch { /* ignore */ }
+      saved.push(name);
+    } catch (error) {
+      left.push(`${name} (${error.message})`);
+    }
+  }
+  if (saved.length) toast(`Saved paint kept from an earlier failed save: ${saved.join(', ')}`, { ms: 10000 });
+  if (left.length) toast(`Paint still unsaved (open that LOD to see it): ${left.join('; ')}`, { ms: 15000 });
+}

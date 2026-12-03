@@ -1,16 +1,24 @@
 // three.js viewer shared by the 3D, Aligned/Completed, Mix and Review views.
-//   createViewer(container) -> { load, compose, clear, setWireframe, setMorph, setLayerMorph, setMorphHold, setBackRed,
+//   createViewer(container) -> { load, compose, clear, setOutline, setWireframe, setMorph, setLayerMorph, setMorphHold, setBackRed,
 //                                setColourByLayer, getView, setView, resetView, dispose }
 //   load(urls)      one scene made of the files at `urls` (3D modal, monsters, review);
 //   compose(layers) a character made of layers [{key, url}]: one group and one camera; a layer is only read again when its url
-//                   changed; every layer has its own `fill` morph weight (the Amount); replaced layers are disposed; a newer
+//                   changed; every layer has its own `fill` morph weight (the Amount) and, where the GLB has it, a `fill_shoulders`
+//                   weight (the gnome's Shoulders slider; default = the `fill` weight); replaced layers are disposed; a newer
 //                   call overtakes an older one (stale-load guard).
+//   fetchGlb / prefetchGlb / forgetGlb / loadGltf: the shared in-memory cache of /files/ GLB bytes (see below), also used by facepaint.js.
 // Models are drawn flat shaded and double sided; a pixel seen from behind is painted red (see backRed), which is
 // exactly where a face points the wrong way or the garment is inside out. Same trick as the layers prototype
 // (experiments/shell_slots_20261122/out/layers/mix.html).
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { createNavigation } from './nav.js';
+import { interactive } from './util.js';
+
+// Navigation is nav.js (shared with the face painter, user request 2026-11-27): left / right drag orbit (turntable), middle drag or
+// Shift+drag pans, Ctrl+drag dollies, the wheel zooms towards the surface point under the mouse, no context menu; numpad 1 3 7 (Ctrl) 5 9 2 4 6 8,
+// Home / numpad period frame the model. Keys go to the viewer the mouse was last over (or the newest one), when it is visible.
+let keyViewer = null;
 
 /**
  * Back faces red without a second mesh: one double-sided material whose fragment shader paints back-facing pixels red.
@@ -44,6 +52,80 @@ export function addLights(scene) {
 
 const materialsOf = mesh => (Array.isArray(mesh.material) ? mesh.material : [mesh.material]);
 
+// ---- GLB byte cache (user 2026-12-02: switching races in the 3D / Aligned dialogs must be fast) ---------------------------------
+// The raw bytes of GLB files, shared by every viewer and the face painter: a file is fetched once and parsed again for every use (a parse
+// makes fresh three.js objects, which their owner disposes as before; the cache holds no GPU resources). LRU, capped by size. A url whose
+// file may have changed on disk (a rebuilt colour LOD: the reduced GLB urls carry no version) is dropped with forgetGlb(); its next fetch
+// then bypasses the browser's HTTP cache too.
+const GLB_CACHE_BYTES = 192 * 1024 * 1024;
+const glbBytes = new Map();       // url -> {promise, size} in LRU order (oldest first)
+const glbReload = new Set();      // forgotten urls: fetched again with cache: 'reload'
+let glbTotal = 0;
+const sharedLoader = new GLTFLoader();
+
+function trimGlbCache() {
+  for (const [url, entry] of glbBytes) {
+    if (glbTotal <= GLB_CACHE_BYTES) break;
+    if (!entry.size) continue;                        // still loading
+    glbBytes.delete(url);
+    glbTotal -= entry.size;
+  }
+}
+
+/** The bytes of the GLB at `url` (an ArrayBuffer, shared: never modify it), fetched once. A failed fetch is not cached. */
+export function fetchGlb(url) {
+  const hit = glbBytes.get(url);
+  if (hit) {
+    glbBytes.delete(url);                             // most recently used last
+    glbBytes.set(url, hit);
+    return hit.promise;
+  }
+  const reload = glbReload.delete(url);
+  const entry = { size: 0, promise: null };
+  entry.promise = fetch(url, reload ? { cache: 'reload' } : {}).then(response => {
+    if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+    return response.arrayBuffer();
+  }).then(buffer => {
+    if (glbBytes.get(url) === entry) {
+      entry.size = buffer.byteLength;
+      glbTotal += entry.size;
+      trimGlbCache();
+    }
+    return buffer;
+  }, error => {
+    if (glbBytes.get(url) === entry) glbBytes.delete(url);
+    throw error;
+  });
+  glbBytes.set(url, entry);
+  return entry.promise;
+}
+
+/** Start fetching `url` in the background (errors ignored: the real load reports them). */
+export const prefetchGlb = url => { fetchGlb(url).catch(() => {}); };
+
+/** Whether the bytes of `url` are cached (or being fetched). */
+export const hasGlb = url => glbBytes.has(url);
+
+/** Drop `url` from the cache: its file changed (or may have). The next fetch goes to the server. */
+export function forgetGlb(url) {
+  const entry = glbBytes.get(url);
+  if (entry) {
+    glbBytes.delete(url);
+    glbTotal -= entry.size;
+  }
+  glbReload.add(url);
+}
+
+/**
+ * A fresh glTF (scene, parser) of the GLB at `url`. Project files (/files/...) are parsed from the cached bytes; anything else (a monster's
+ * blob: url, /mfiles/) is loaded as before, uncached.
+ */
+export async function loadGltf(url) {
+  if (!String(url).startsWith('/files/')) return sharedLoader.loadAsync(url);
+  const buffer = await fetchGlb(url);
+  return sharedLoader.parseAsync(buffer, THREE.LoaderUtils.extractUrlBase(url));
+}
+
 /** Free GPU memory of a loaded glTF scene (geometries, materials, textures). */
 export function disposeObject(root) {
   root.traverse(node => {
@@ -69,16 +151,21 @@ export function createViewer(container, { background = '#323944' } = {}) {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(background);
   addLights(scene);
-  const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 1000);
   // No MSAA (it draws back faces as red hairlines on silhouettes): render at >= 2x and let the browser scale down.
   const renderer = new THREE.WebGLRenderer({ antialias: false });
   renderer.setPixelRatio(Math.max(devicePixelRatio || 1, 2));
   container.prepend(renderer.domElement);
-  const controls = new OrbitControls(camera, renderer.domElement);
-  controls.enableDamping = true;
-  const loader = new GLTFLoader();
+  const canvas = renderer.domElement;
+  const size = () => ({ w: container.clientWidth || 1, h: container.clientHeight || 1 });
+  const nav = createNavigation(canvas, { fov: 42, size, hitTest: ray => ray.intersectObject(group, true)[0]?.point ?? null });
   const group = new THREE.Group();
   scene.add(group);
+  // Line overlay of other meshes (the Aligned modal's "Base outline"): its own group, so it never counts for framing or picking.
+  const outline = new THREE.Group();
+  scene.add(outline);
+  const outlineMaterial = new THREE.LineBasicMaterial({ color: 0x8fd3ff, transparent: true, opacity: 0.5, depthTest: false });
+  let outlineKey = '';
+  let outlineLoads = 0;
 
   let center = new THREE.Vector3();
   let radius = 1;
@@ -91,6 +178,7 @@ export function createViewer(container, { background = '#323944' } = {}) {
   const morphs = new Map();         // load(): morph name -> weight for every mesh
   const layers = new Map();         // compose(): key -> {url, root, tint, faces}
   const layerMorph = new Map();     // compose(): key -> weight 0..1
+  const layerShoulders = new Map(); // compose(): key -> the `fill_shoulders` weight 0..1 (the Shoulders slider; absent = the `fill` weight)
   let running = true;
   let observer = null;
 
@@ -99,8 +187,6 @@ export function createViewer(container, { background = '#323944' } = {}) {
     const h = container.clientHeight;
     if (!w || !h) return;
     renderer.setSize(w, h, false);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
   }
   observer = new ResizeObserver(resize);
   observer.observe(container);
@@ -108,27 +194,40 @@ export function createViewer(container, { background = '#323944' } = {}) {
 
   (function frameLoop() {
     if (!running) return;
-    controls.update();
-    renderer.render(scene, camera);
+    nav.update();
+    renderer.render(scene, nav.camera());
     requestAnimationFrame(frameLoop);
   })();
 
   function applyHomeView() {
-    camera.position.copy(center).add(new THREE.Vector3(radius * 0.65, radius * 0.3, radius * 1.5));
-    controls.target.copy(center);
-    controls.update();
+    nav.state.ortho = false;
+    nav.state.autoOrtho = false;
+    nav.setFromPositionTarget(center.clone().add(new THREE.Vector3(radius * 0.65, radius * 0.3, radius * 1.5)), center);
   }
 
   const getView = () => ({
-    offset: camera.position.clone().sub(center).divideScalar(radius),
-    aim: controls.target.clone().sub(center).divideScalar(radius),
+    offset: nav.positionOf().sub(center).divideScalar(radius),
+    aim: nav.state.target.clone().sub(center).divideScalar(radius),
   });
 
   function setView(view) {
-    camera.position.copy(center).addScaledVector(view.offset, radius);
-    controls.target.copy(center).addScaledVector(view.aim, radius);
-    controls.update();
+    nav.setFromPositionTarget(center.clone().addScaledVector(view.offset, radius), center.clone().addScaledVector(view.aim, radius));
   }
+
+  /** Home / numpad period: fit the model, keeping the view direction (Blender's View All). */
+  function frameAll() {
+    if (!hasModel) return;
+    nav.frameSphere(new THREE.Box3().setFromObject(group).getBoundingSphere(new THREE.Sphere()));
+  }
+
+  function onKey(event) {
+    if (keyViewer !== api || event.defaultPrevented || !canvas.isConnected || !canvas.getClientRects().length) return;
+    if (getComputedStyle(canvas).visibility === 'hidden' || interactive(event.target)) return;
+    if (nav.handleKey(event, { frameAll })) event.preventDefault();
+  }
+  window.addEventListener('keydown', onKey);
+  canvas.addEventListener('pointerenter', () => { keyViewer = api; });
+  canvas.addEventListener('pointerdown', () => { keyViewer = api; });
 
   function prepare(root) {
     const seen = new Set();
@@ -173,7 +272,13 @@ export function createViewer(container, { background = '#323944' } = {}) {
       let owner = node;
       while (owner && owner.userData.layerKey === undefined) owner = owner.parent;
       if (owner && 'fill' in node.morphTargetDictionary) {
-        node.morphTargetInfluences[node.morphTargetDictionary.fill] = hold ?? layerMorph.get(owner.userData.layerKey) ?? 1;
+        const key = owner.userData.layerKey;
+        const fill = hold ?? layerMorph.get(key) ?? 1;
+        node.morphTargetInfluences[node.morphTargetDictionary.fill] = fill;
+        // the shoulder split (a gnome's outfit / torso, DESIGN_PHASE3.md L): its own weight, else the same as `fill` (the single-target shape)
+        if ('fill_shoulders' in node.morphTargetDictionary) {
+          node.morphTargetInfluences[node.morphTargetDictionary.fill_shoulders] = hold ?? layerShoulders.get(key) ?? fill;
+        }
         return;
       }
       for (const [name, value] of morphs) {
@@ -190,6 +295,46 @@ export function createViewer(container, { background = '#323944' } = {}) {
     layers.clear();
   }
 
+  function clearOutline() {
+    for (const child of [...outline.children]) {
+      outline.remove(child);
+      child.geometry?.dispose();
+    }
+  }
+
+  /**
+   * Draw the feature edges of the glTF files at `urls` as a subtle line overlay (seen through the model); [] / null removes it.
+   * The same urls again do nothing; a newer call overtakes an older one; a file that cannot be read is left out.
+   */
+  async function setOutline(urls) {
+    const list = [].concat(urls || []).filter(Boolean);
+    const key = list.join('|');
+    if (key === outlineKey) return;
+    outlineKey = key;
+    const mine = ++outlineLoads;
+    clearOutline();
+    if (!list.length) return;
+    const loaded = await Promise.all(list.map(url => loadGltf(url).catch(() => null)));
+    if (mine !== outlineLoads || !running) {
+      loaded.forEach(gltf => gltf && disposeObject(gltf.scene));
+      return;
+    }
+    for (const gltf of loaded) {
+      if (!gltf) continue;
+      gltf.scene.updateMatrixWorld(true);
+      gltf.scene.traverse(node => {
+        if (!node.isMesh) return;
+        const edges = new THREE.EdgesGeometry(node.geometry, 15);
+        edges.applyMatrix4(node.matrixWorld);
+        const lines = new THREE.LineSegments(edges, outlineMaterial);
+        lines.renderOrder = 10;
+        lines.frustumCulled = false;
+        outline.add(lines);
+      });
+      disposeObject(gltf.scene);
+    }
+  }
+
   function clear() {
     ++loads;
     removeAll();
@@ -201,9 +346,7 @@ export function createViewer(container, { background = '#323944' } = {}) {
     const box = new THREE.Box3().setFromObject(group);
     center = box.getCenter(new THREE.Vector3());
     radius = Math.max(box.getSize(new THREE.Vector3()).length() * 0.8, 0.1);
-    camera.near = Math.max(radius / 1000, 0.001);
-    camera.far = radius * 100;
-    camera.updateProjectionMatrix();
+    nav.state.radius = radius;
   }
 
   /**
@@ -211,9 +354,9 @@ export function createViewer(container, { background = '#323944' } = {}) {
    * through LODs, races or sets does not jump; `view` forces one (from getView()), `reframe` forces the home view.
    * Resolves {applied: false} when a newer load() or clear() overtook this one; rejects when a file cannot be read.
    */
-  async function load(urls, { view = null, reframe: home = false } = {}) {
+  async function load(urls, { view = null, reframe: home = false, onLoaded = null } = {}) {
     const mine = ++loads;
-    const loaded = await Promise.all([].concat(urls).map(url => loader.loadAsync(url)));
+    const loaded = await Promise.all([].concat(urls).map(url => loadGltf(url)));
     if (mine !== loads || !running) {
       loaded.forEach(gltf => disposeObject(gltf.scene));
       return { applied: false };
@@ -221,6 +364,7 @@ export function createViewer(container, { background = '#323944' } = {}) {
     const keep = home ? null : (view || (hasModel ? getView() : null));
     removeAll();
     for (const gltf of loaded) {
+      try { onLoaded?.(gltf); } catch (error) { console.warn('onLoaded failed', error); }   // e.g. the 3D modal's saved label edits
       prepare(gltf.scene);
       group.add(gltf.scene);
     }
@@ -243,7 +387,7 @@ export function createViewer(container, { background = '#323944' } = {}) {
     const mine = ++loads;
     const todo = wanted.filter(layer => layers.get(layer.key)?.url !== layer.url);
     const results = await Promise.all(todo.map(async layer => {
-      try { return { layer, gltf: await loader.loadAsync(layer.url) }; } catch (error) { return { layer, error }; }
+      try { return { layer, gltf: await loadGltf(layer.url) }; } catch (error) { return { layer, error }; }
     }));
     if (mine !== loads || !running) {
       results.forEach(r => r.gltf && disposeObject(r.gltf.scene));
@@ -251,7 +395,7 @@ export function createViewer(container, { background = '#323944' } = {}) {
     }
     const keys = new Set(wanted.map(layer => layer.key));
     const absolute = !home && !view && !relative && hasModel
-      ? { position: camera.position.clone(), target: controls.target.clone() } : null;
+      ? { position: nav.positionOf(), target: nav.state.target.clone() } : null;
     const keep = home ? null : (view || (!absolute && hasModel ? getView() : null));
     for (const [key, entry] of [...layers]) {
       const gone = !keys.has(key) || results.some(r => r.layer.key === key);   // replaced, or its replacement failed to load
@@ -270,30 +414,35 @@ export function createViewer(container, { background = '#323944' } = {}) {
       layers.set(layer.key, { url: layer.url, root, tint: tintOf(layer.key), faces: faceCount(root) });
     }
     hasModel = group.children.length > 0;
-    for (const layer of wanted) if (typeof layer.morph === 'number') layerMorph.set(layer.key, layer.morph);
+    for (const layer of wanted) {
+      if (typeof layer.morph === 'number') layerMorph.set(layer.key, layer.morph);
+      if (typeof layer.morphShoulders === 'number') layerShoulders.set(layer.key, layer.morphShoulders);
+      else layerShoulders.delete(layer.key);
+    }
     applyMorphs();
     applyTint();
     reframe();
     if (absolute) {
-      camera.position.copy(absolute.position);
-      controls.target.copy(absolute.target);
-      controls.update();
+      nav.setFromPositionTarget(absolute.position, absolute.target);
     } else if (keep) setView(keep); else applyHomeView();
     const info = Object.fromEntries([...layers].map(([key, entry]) => [key, { faces: entry.faces, url: entry.url }]));
     container.dataset.layers = [...layers.keys()].join(',');      // which slots really hold a mesh (read by the browser tests)
     return { applied: true, failed, info };
   }
 
-  renderer.domElement.addEventListener('dblclick', applyHomeView);
+  canvas.addEventListener('dblclick', applyHomeView);
 
-  return {
+  const api = {
     load,
     compose,
     clear,
+    setOutline,
     getView,
     setView,
     resetView: applyHomeView,
     get hasModel() { return hasModel; },
+    /** nav.js of this viewer (browser checks: surfacePoint / screenOf / state). */
+    navigation: nav,
     setWireframe(on) {
       wire = on;
       group.traverse(node => { if (node.isMesh) for (const m of materialsOf(node)) m.wireframe = on; });
@@ -303,12 +452,15 @@ export function createViewer(container, { background = '#323944' } = {}) {
       morphs.set(name, value);
       applyMorphs();
     },
-    /** The `fill` weight (0..1) of one composed layer (the Amount); remembered across compose() calls. */
-    setLayerMorph(key, value) {
+    /** The `fill` weight (0..1) of one composed layer (the Amount) and, when given as a number, its `fill_shoulders` weight (the Shoulders
+     *  slider; null / omitted = the same as `fill`, the shape of a single target); remembered across compose() calls. */
+    setLayerMorph(key, value, shoulders = null) {
       layerMorph.set(key, value);
+      if (typeof shoulders === 'number') layerShoulders.set(key, shoulders);
+      else layerShoulders.delete(key);
       applyMorphs();
     },
-    /** A number forces every composed layer's `fill` weight (hold to compare with Amount 0); null releases it. */
+    /** A number forces every composed layer's `fill` (and `fill_shoulders`) weight (hold to compare with Amount 0); null releases it. */
     setMorphHold(value) {
       hold = value;
       applyMorphs();
@@ -330,11 +482,18 @@ export function createViewer(container, { background = '#323944' } = {}) {
       running = false;
       ++loads;
       observer.disconnect();
-      controls.dispose();
+      nav.dispose();
+      window.removeEventListener('keydown', onKey);
+      if (keyViewer === api) keyViewer = null;
       removeAll();
+      ++outlineLoads;
+      clearOutline();
+      outlineMaterial.dispose();
       renderer.dispose();
       renderer.forceContextLoss();
       renderer.domElement.remove();
     },
   };
+  keyViewer = api;                 // the newest viewer takes the keys until the mouse goes over another one
+  return api;
 }

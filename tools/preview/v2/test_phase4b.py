@@ -288,6 +288,14 @@ class TripoRestartTest(TempRoot):
         self.assertEqual(result['settings']['tripo'], 'pixal3d')
         fake.wake.assert_called_once()
 
+    def test_switching_to_pixal3d_colab_restarts_a_running_convert_worker_and_nothing_else(self):
+        fake, calls = self.manager()
+        result = self.save(fake, 'pixal3d_colab')
+        self.assertEqual(calls, [('convert', 'restart')])                                # only the convert worker: the colab manager reads the setting itself
+        self.assertIn('off -> pixal3d_colab', result['convert_restart']['message'])
+        self.assertEqual(result['settings']['tripo'], 'pixal3d_colab')
+        self.assertFalse(result['settings']['services']['colab'])                        # the setting never switches the colab service on
+
     def test_no_restart_without_a_change_a_running_worker_or_an_enabled_service(self):
         fake, calls = self.manager()
         self.save(fake, 'off')                                           # unchanged (the default)
@@ -318,6 +326,48 @@ class TripoRestartTest(TempRoot):
 
 
 class ModuleStepTest(TempRoot):
+    def test_a_colab_module_shows_its_colab_state_without_a_module_lock(self):
+        module = self.root / 'models/s/a1b2c3d4e5f6/human_male/outfit'
+        module.mkdir(parents=True)
+        state = module / 'colab_state.json'
+        step = lambda: progress.module_step(self.root, 's', 'a1b2c3d4e5f6', 'human_male', 'outfit')
+        settings.save(self.root, {'colab_downloads': True})                              # `generated` then waits for the download itself
+        words = {'staged': 'colab: uploading inputs', 'queued': 'colab: queued', 'generating': 'colab: generating',
+                 'generated': 'colab: generated, waiting for download', 'downloading': 'colab: downloading'}
+        for name, label in words.items():
+            state.write_text(json.dumps({'qid': 'q', 'state': name}))
+            self.assertEqual(step(), label)
+            self.assertEqual(progress.colab_label(json.loads(state.read_text())), label)
+        settings.save(self.root, {'colab_downloads': False})
+        state.write_text(json.dumps({'state': 'generated'}))
+        self.assertEqual(step(), 'colab: generated, in Drive (download later)')              # downloads are deferred on purpose
+        settings.save(self.root, {'colab_downloads': True})
+        self.assertEqual(step(), 'colab: generated, waiting for download')
+        self.assertEqual(progress.colab_label({'state': 'generated'}, downloads=False), progress.COLAB_DEFERRED)
+        state.write_text(json.dumps({'state': 'failed', 'error': 'worker died:\n' + 'x' * 400}))
+        label = progress.colab_label(json.loads(state.read_text()))
+        self.assertTrue(label.startswith('colab: failed (worker died: xxx') and label.endswith('...)'), label)
+        self.assertLess(len(label), 160)
+        state.write_text(json.dumps({'state': 'failed'}))
+        self.assertEqual(step(), 'colab: failed')
+        state.write_text(json.dumps({'state': 'verifying'}))
+        self.assertEqual(step(), 'colab: verifying')                                     # a state this app does not know is still shown
+        # `downloaded` falls through to the ordinary local words
+        state.write_text(json.dumps({'state': 'downloaded'}))
+        self.assertEqual(step(), 'submitting')
+        (module / 'studio_submission.json').write_text(json.dumps({'backend': 'pixal3d_colab', 'status': 'exported'}))
+        self.assertEqual(step(), 'pixal3d_colab: exported')
+        (module / 'reduced').mkdir()
+        self.assertEqual(step(), 'reducing')
+        (module / 'reduced' / 'manifest.json').write_text('{}')
+        self.assertEqual(step(), 'post-processing (split / align / winding)')
+        # a missing, corrupt or partial colab_state.json is no Colab module
+        for text in ('', '{"state": ', '[]', '{"state": 7}', '{"state": ""}'):
+            state.write_text(text)
+            self.assertIsNone(progress.module_colab(self.root, 's', 'a1b2c3d4e5f6', 'human_male', 'outfit'), text)
+        state.unlink()
+        self.assertIsNone(progress.module_colab(self.root, 's', 'a1b2c3d4e5f6', 'human_male', 'outfit'))
+
     def test_a_staged_pixal3d_module_is_generating_not_submitted(self):
         module = self.root / 'models/s/a1b2c3d4e5f6/human_male/outfit'
         module.mkdir(parents=True)
@@ -391,6 +441,64 @@ class ConvertListOnApproveTest(V2Case):
 class QueueOpsTest(V2Case):
     def op(self, **body):
         return self.post('/api/v2/queue', body)
+
+    def test_a_colab_module_is_labelled_without_a_lock_and_the_card_counts_it(self):
+        self.job('r', 'a1b2c3d4e5f6', 'multiview_ready', state='ready_for_tripo')
+        module = self.root / 'models/r/a1b2c3d4e5f6/human_male/outfit'
+        module.mkdir(parents=True)
+        unit, item = self.unit('r')
+        self.assertEqual((unit['progress']['colab_state'], unit['progress']['colab_step']), (None, None))
+        self.assertNotIn('colab 1/1', [b['text'] for b in item['card']['badges']])
+        for state, label, tone in (('staged', 'colab: uploading inputs', 'colab 1/1'), ('queued', 'colab: queued', 'colab 1/1'),
+                                   ('generating', 'colab: generating', 'colab 1/1'), ('generated', 'colab: generated, in Drive (download later)', 'colab 1/1'),
+                                   ('downloading', 'colab: downloading', 'colab 1/1')):
+            (module / 'colab_state.json').write_text(json.dumps({'qid': 'q', 'state': state, 'seed': 42}))
+            unit, item = self.unit('r')
+            self.assertEqual((unit['progress']['colab_state'], unit['progress']['colab_step']), (state, label))
+            self.assertIsNone(unit['progress']['converting_step'])                         # nothing holds a module lock: it is not "converting"
+            self.assertIsNone(unit['progress']['converting_pid'])
+            self.assertIn(tone, [b['text'] for b in item['card']['badges']])
+            self.assertEqual(item['card']['progress']['human_male']['outfit']['colab_step'], label)
+        (module / 'colab_state.json').write_text(json.dumps({'state': 'failed', 'error': 'remote error: out of memory'}))
+        unit, item = self.unit('r')
+        self.assertEqual(unit['progress']['colab_step'], 'colab: failed (remote error: out of memory)')
+        self.assertIn('colab failed 1', [b['text'] for b in item['card']['badges']])
+        (module / 'colab_state.json').write_text(json.dumps({'state': 'downloaded'}))
+        unit, item = self.unit('r')
+        self.assertEqual((unit['progress']['colab_state'], unit['progress']['colab_step']), (None, None))   # an ordinary local module again
+        self.assertNotIn('colab 1/1', [b['text'] for b in item['card']['badges']])
+        (module / 'colab_state.json').write_text('{"state": "queued"')                      # corrupt: ignored
+        self.assertIsNone(self.unit('r')[0]['progress']['colab_step'])
+
+    def test_the_queue_carries_the_colab_section_and_the_stop_op(self):
+        _s, queue = self.get('/api/v2/queue')
+        self.assertEqual((queue['colab']['show'], queue['colab']['file'], queue['colab']['manager']), (False, 'missing', 'not running'))
+        batch = self.root / '.codex_jobs' / '_batch'
+        batch.mkdir(parents=True, exist_ok=True)
+        (batch / 'colab_status.json').write_text(json.dumps({
+            'updated_at': time.strftime('%Y-%m-%dT%H:%M:%S'), 'mode': 'active', 'balance': 100.5, 'rate_hourly': 2.33, 'cu_reserve': 50,
+            'instances': [{'name': 'p3dc-1', 'gpu': 'L4', 'state': 'busy', 'qid': 'a__b__human_male__outfit__s42', 'heartbeat_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                           'jobs_done': 2}],
+            'backlog': {'queued': 3, 'generating': 1}, 'downloads': {'active': [], 'window': None, 'bwlimit': '500k'}, 'events': []}))
+        _s, queue = self.get('/api/v2/queue')
+        colab = queue['colab']
+        self.assertEqual((colab['show'], colab['file'], colab['manager'], colab['mode'], colab['balance']), (True, 'ok', 'running', 'active', 100.5))
+        self.assertEqual((colab['backlog']['queued'], colab['instances'][0]['module'], colab['instances'][0]['stale']), (3, 'human_male/outfit', False))
+        self.assertFalse(colab['service_enabled'])
+        (batch / 'colab_status.json').write_text('{"updated_at": ')                          # torn write: the queue still answers
+        status, queue = self.get('/api/v2/queue')
+        self.assertEqual((status, queue['colab']['file'], queue['colab']['show']), (200, 'corrupt', True))
+        stopper = self.server.ctx['colab_stop']
+        calls = []
+        stopper.run = lambda root: calls.append(root) or (0, 'stopped p3dc-1', '')
+        status, body = self.op(op='colab_stop_instances')
+        self.assertEqual((status, body['status'], body['pending']), (200, 'running', True))
+        wait_for(lambda: stopper.view()['last'], what='the stop')
+        self.assertEqual(calls, [self.root])
+        _s, queue = self.get('/api/v2/queue')
+        self.assertEqual((queue['colab']['stop']['last']['status'], queue['colab']['stop']['last']['message']), ('ok', 'stopped p3dc-1'))
+        wait_for(lambda: 'colab_stop_instances' in [e['detail'].split(':')[0] for e in taskqueue.for_root(self.root).events() if e['kind'] == 'op'],
+                 what='the queue event of the stop')
 
     def batch(self):
         path = self.root / '.codex_jobs' / '_batch'
@@ -512,7 +620,7 @@ class QueueOpsTest(V2Case):
 
     def test_queue_keys(self):
         _s, queue = self.get('/api/v2/queue')
-        for key in ('tasks', 'workers', 'services', 'mode', 'credits', 'disk', 'views', 'conversions', 'holds', 'settings'):
+        for key in ('tasks', 'workers', 'services', 'mode', 'credits', 'disk', 'views', 'conversions', 'holds', 'settings', 'colab'):
             self.assertIn(key, queue)
         self.assertGreater(queue['disk']['free'], 0)
         self.assertEqual(set(queue['mode']) - {'pause_id'},
@@ -556,11 +664,68 @@ class ProgressTest(V2Case):
         self.assertEqual(unit['progress']['views_done'], 2)
         self.assertIn('views 0/1', [b['text'] for b in item['card']['badges']])
         self.assertEqual(item['card']['progress'], {'human_male': {'outfit': {'status': 'views', 'views_done': 2, 'views_total': 4, 'held_reason': None,
-                                                                              'converting_step': None, 'error': None}}})
+                                                                              'converting_step': None, 'colab_state': None, 'colab_step': None,
+                                                                              'error': None}}})
         self.task(name, self.outputs(folder), 'done')
         unit, item = self.unit('s')
         self.assertEqual((unit['progress']['views_done'], unit['progress']['views_total']), (4, 4))
         self.assertNotIn('views 0/1', [b['text'] for b in item['card']['badges']])
+
+    def test_views_limit_pause_comes_from_the_runner_log(self):
+        from datetime import datetime, timedelta
+        batch = self.batch()
+        log = batch / 'views_win.out.log'
+        now = time.time()
+        until = datetime.fromtimestamp(now + 3600).strftime('%Y-%m-%d %H:%M')
+        log.write_text(f'05:48:22 START a-a01\n05:48:40 LIMIT views--s--r--m1: Codex usage limit, paused until {until}\n'
+                       f'05:48:52 LIMIT views--s--r--m2: Codex usage limit, paused until {until}\n', encoding='utf-8')
+        pause = progress.views_limit_pause(self.root, now)
+        self.assertEqual((pause['reason'], pause['until_text'], pause['task'], pause['limited']), ('Codex usage limit', until, 'views--s--r--m2', 2))
+        self.assertGreater(pause['until'], now)
+        self.assertEqual(progress.views_section(self.root)['pause']['until_text'], until)
+        self.assertIsNone(progress.views_limit_pause(self.root, now + 7200))                  # the time passed
+        with log.open('a', encoding='utf-8') as handle:
+            handle.write('06:10:00 START b-a01\n')                                           # the runner started a job again: no pause
+        self.assertIsNone(progress.views_limit_pause(self.root, now))
+        log.write_text('IDLE: queue empty\n', encoding='utf-8')
+        self.assertIsNone(progress.views_limit_pause(self.root, now))
+        log.unlink()
+        self.assertIsNone(progress.views_limit_pause(self.root, now))
+        (batch / 'status').mkdir(exist_ok=True)
+        (self.root / 'processing_views' / 'x--a1b2c3d4e5f6').mkdir(parents=True)
+        self.assertEqual(progress.views_section(self.root)['jobs_in_processing_views'], 1)
+
+    def test_hyper3d_lane_section(self):
+        from datetime import datetime, timedelta
+        lane = self.batch() / 'hyper3d_lane'
+        (lane / 'requests').mkdir(parents=True)
+        for name in ('a', 'b', 'c'):
+            (lane / 'requests' / f'{name}.json').write_text('{}')
+        self.assertEqual(progress.hyper3d_lane_section(self.root)['alive'], False)
+        self.assertEqual(progress.hyper3d_lane_section(self.root)['requests'], 3)           # requests with no lane: shown as a waiting row
+        now = time.time()
+        stamp = lambda ago: (datetime.fromtimestamp(now) - timedelta(seconds=ago)).isoformat(timespec='seconds')
+        tabs = [{'rid': 'a', 'key': 'orc_male/outfit', 'job': 'set_a--abc', 'phase': 'collect: waiting (material_processing)', 'hold': False,
+                 'opened': stamp(100), 'note': ''},
+                {'rid': 'b', 'key': 'elf_male/outfit', 'job': 'set_a--abc', 'phase': 'submit: waiting for the submit slot', 'hold': False,
+                 'opened': stamp(50), 'note': ''}]
+        body = {'pid': os.getpid(), 'state': 'running', 'slots': 10, 'gate': None, 'draining': False, 'window': True, 'queued': 1,
+                'tabs': tabs, 'updated': stamp(3)}
+        (lane / 'status.json').write_text(json.dumps(body))
+        got = progress.hyper3d_lane_section(self.root, now)
+        self.assertEqual((got['alive'], got['requests'], got['slots'], got['window']), (True, 3, 10, True))
+        self.assertEqual([(t['key'], t['set'], t['waiting']) for t in got['tabs']], [('orc_male/outfit', 'set_a', False), ('elf_male/outfit', 'set_a', True)])
+        self.assertAlmostEqual(got['tabs'][0]['elapsed'], 100, delta=2)
+        (lane / 'status.json').write_text(json.dumps({**body, 'updated': stamp(600)}))       # a stale heartbeat: not alive, no tabs
+        got = progress.hyper3d_lane_section(self.root, now)
+        self.assertEqual((got['alive'], got['tabs'], got['requests']), (False, [], 3))
+        (lane / 'status.json').write_text(json.dumps({**body, 'pid': 2 ** 22 + 7}))           # a dead pid
+        self.assertFalse(progress.hyper3d_lane_section(self.root, now)['alive'])
+        (lane / 'status.json').write_text('not json')
+        self.assertEqual(progress.hyper3d_lane_section(self.root, now)['tabs'], [])
+        _status, queue = self.get('/api/v2/queue')
+        self.assertEqual(sorted(queue['hyper3d_lane']), sorted(progress.hyper3d_lane_section(self.root)))
+        self.assertIn('pause', queue['views'])
 
     def test_legacy_three_view_task_and_failed_views(self):
         folder = self.job('s', 'a1b2c3d4e5f6', 'processing_views')
@@ -654,8 +819,11 @@ class ProgressTest(V2Case):
         (module / 'reduced').mkdir()
         self.assertEqual(self.unit('s')[0]['progress']['converting_step'], 'reducing')
         _s, queue = self.get('/api/v2/queue')
-        self.assertEqual(queue['conversions']['current'], [{'job': 's--a1b2c3d4e5f6', 'module': 'human_male/outfit', 'holder_pid': os.getpid(),
-                                                            'step': 'reducing'}])
+        current = queue['conversions']['current']
+        # `started` / `elapsed` (the "Now running" strip): the module lock's claim time and the seconds since
+        self.assertEqual([c['elapsed'] is not None and c['elapsed'] >= 0 and abs(c['started'] - time.time() + c['elapsed']) < 5 for c in current], [True])
+        self.assertEqual([{k: v for k, v in c.items() if k not in ('started', 'elapsed')} for c in current],
+                         [{'job': 's--a1b2c3d4e5f6', 'module': 'human_male/outfit', 'holder_pid': os.getpid(), 'step': 'reducing'}])
         (batch / 'convert_locks' / 's--a1b2c3d4e5f6.fails').write_text('1')
         unit, _item = self.unit('s')
         self.assertEqual((unit['progress']['convert_fails'], unit['progress']['error']), (1, None))           # the worker tries again
@@ -711,6 +879,307 @@ class ProgressTest(V2Case):
     def test_constants_match_the_convert_worker(self):
         import convert_queue
         self.assertEqual(progress.CONVERT_MAX_TRIES, convert_queue.MAX_TRIES)
+
+
+class ViewChoicesTest(V2Case):
+    """The Approved modal's view choices (user request 2026-11-28): ops convert_with_views, view_exclude, view_regenerate and the per-unit
+    eligibility in `progress`. The framing check is mocked (the fixture PNGs are not images); no Codex job and no conversion is started."""
+    NAME = 'views--s--human_male--outfit'
+    ALL = progress.VIEWS
+
+    def setUp(self):
+        super().setUp()
+        self.flags = {}
+        patcher = mock.patch.object(actions, '_framing_flags', side_effect=lambda base, image: list(self.flags.get(Path(image).name, [])))
+        self.framing = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.batch = self.root / '.codex_jobs' / '_batch'
+        for sub in ('tasks', 'status'):
+            (self.batch / sub).mkdir(parents=True, exist_ok=True)
+
+    def module(self, views, state='failed', stage='processing_views', task=True, outputs=None, checks=None):
+        folder = self.job('s', 'a1b2c3d4e5f6', stage, state='generating_other_views' if stage == 'processing_views' else 'ready_for_tripo')
+        module = folder / 'human_male' / 'outfit'
+        for view in views:
+            (module / f'{view}.png').write_bytes(b'png')
+        if task:
+            outs = [(module / f'{v}.png').as_posix() for v in (outputs or self.ALL)]
+            (self.batch / 'tasks' / f'{self.NAME}.json').write_text(json.dumps(
+                {'name': self.NAME, 'priority': 2, 'prompt': 'generate the views', 'refs': ['ref.png'], 'outputs': outs,
+                 'checks': [['base.png', o] for o in outs], 'max_attempts': 3}))
+            if state:
+                status = {'state': state, 'attempts': 3, 'jobs': [{'job': f'{self.NAME}-a01', 'started': '2026-11-28T10:00:00', 'exit': '0'}]}
+                if checks is not None:
+                    status['checks'] = checks
+                (self.batch / 'status' / f'{self.NAME}.json').write_text(json.dumps(status))
+        return module
+
+    def op(self, op, **body):
+        return self.post('/api/v2/queue', {'op': op, 'set': 's', 'race': 'human_male', 'module': 'outfit'} | body)
+
+    def status_of(self, name):
+        return json.loads((self.batch / 'status' / f'{name}.json').read_text(encoding='utf-8'))
+
+    def set_status(self, status):
+        tmp = self.batch / 'status' / f'{self.NAME}.tmp'                                   # replaced like the runner does (the index watches the folder)
+        tmp.write_text(json.dumps(status))
+        os.replace(tmp, self.batch / 'status' / f'{self.NAME}.json')
+
+    def live_tasks(self):
+        return sorted(p.stem for p in (self.batch / 'tasks').glob('*.json'))
+
+    def test_progress_says_what_is_possible_and_why_not(self):
+        module = self.module(('front_three_quarter', 'back_three_quarter'))
+        p = self.unit('s')[0]['progress']
+        self.assertEqual(p['convert_with'], {'views': ['front', 'front_three_quarter', 'back_three_quarter'], 'omitted': ['back']})
+        self.assertIsNone(p['convert_with_blocked'])
+        self.assertEqual(sorted(p['view_actions']), ['back_three_quarter', 'front', 'front_three_quarter'])
+        self.assertEqual(p['view_actions']['front']['exclude_blocked'], 'the front view is always required')
+        self.assertIsNone(p['view_actions']['back_three_quarter']['exclude'])              # front + one three-quarter is no supported set
+        self.assertIn('front + back', p['view_actions']['back_three_quarter']['exclude_blocked'])
+        self.assertTrue(all(entry['regenerate'] for entry in p['view_actions'].values()))
+        (module / 'back_three_quarter.png').unlink()                                         # front + one three-quarter only
+        p = self.unit('s')[0]['progress']
+        self.assertIsNone(p['convert_with'])
+        self.assertIn('back and back_three_quarter would be missing', p['convert_with_blocked'])
+        (module / 'back.png').write_bytes(b'png')
+        (module / 'front_three_quarter.png').unlink()                                        # front + back: the two-view set
+        p = self.unit('s')[0]['progress']
+        self.assertEqual(p['convert_with'], {'views': ['front', 'back'], 'omitted': ['front_three_quarter', 'back_three_quarter']})
+        self.set_status({'state': 'running', 'attempts': 0, 'jobs': []})
+        p = self.unit('s')[0]['progress']
+        self.assertIsNone(p['convert_with'])
+        self.assertEqual(p['convert_with_blocked'], progress.BUSY_REASON)
+        self.assertEqual(p['view_actions']['back']['regenerate_blocked'], progress.BUSY_REASON)
+
+    def test_a_complete_module_offers_no_convert_with_but_the_image_buttons(self):
+        self.module(self.ALL[1:], state='done')
+        p = self.unit('s')[0]['progress']
+        self.assertEqual((p['convert_with'], p['convert_with_blocked'], p['views_omitted']), (None, None, None))
+        self.assertEqual(p['view_actions']['back']['exclude'], {'views': ['front', 'front_three_quarter', 'back_three_quarter'], 'omitted': ['back']})
+        self.assertEqual(p['view_actions']['front_three_quarter']['exclude']['omitted'], ['front_three_quarter'])
+        self.assertIsNone(p['view_actions']['front']['exclude'])
+        self.assertTrue(p['view_actions']['front']['regenerate'])
+
+    def test_units_past_the_views_stage_carry_no_choices(self):
+        self.module(self.ALL[1:], stage='multiview_ready', task=False)
+        p = self.unit('s')[0]['progress']
+        self.assertEqual((p['convert_with'], p['convert_with_blocked']), (None, None))       # all four views: nothing to offer
+        self.assertEqual(p['view_actions']['back']['exclude_blocked'], progress.STAGED_REASON)
+        self.assertEqual(p['view_actions']['back']['regenerate_blocked'], progress.STAGED_REASON)
+        self.assertEqual(self.op('view_exclude', view='back')[0], 409)
+        self.assertEqual(self.op('view_regenerate', view='back')[0], 409)
+        self.job('c', 'b1b2c3d4e5f6', 'processing', state='ready_for_tripo')
+        self.assertIsNone(self.unit('c')[0]['progress']['view_actions'])
+        status, body = self.post('/api/v2/queue', {'op': 'convert_with_views', 'set': 'c', 'race': 'human_male', 'module': 'outfit'})
+        self.assertEqual((status, body['code']), (409, 'views'))
+        self.assertIn('past the views stage', body['error'])
+
+    def test_convert_with_three_views(self):
+        module = self.module(('front_three_quarter', 'back_three_quarter'))
+        self.flags = {'back_three_quarter.png': ['- POSE: left_hand_white shifted (+5.5,-12.0) px']}
+        status, body = self.op('convert_with_views')
+        self.assertEqual(status, 200, body)
+        views = ['front', 'front_three_quarter', 'back_three_quarter']
+        stand_in = 'views--s--human_male--outfit-chosen3v'
+        self.assertEqual((body['views'], body['omitted'], body['already'], body['task'], body['withdrawn']),
+                         (views, ['back'], False, stand_in, [self.NAME]))
+        self.assertIn('back_three_quarter.png', body['warning'])
+        self.assertEqual(sorted(body['flags']), ['back_three_quarter.png'])
+        marker = json.loads((module / 'views_omitted.json').read_text(encoding='utf-8'))
+        self.assertEqual((marker['omitted'], marker['reason'], marker['views']), (['back'], 'user chose to convert with 3 views (Approved tab)', views))
+        self.assertRegex(marker['date'], r'^\d{4}-\d{2}-\d{2}$')
+        import views_omitted
+        self.assertEqual(views_omitted.omitted_views(module), ['back'])                      # the unchanged rules accept the marker
+        # the failed task is withdrawn the runner's way: no descriptor, status kept with its jobs, state cancelled with the reason
+        self.assertEqual(self.live_tasks(), [stand_in])
+        self.assertTrue((self.batch / 'tasks_withdrawn' / f'{self.NAME}.json').is_file())
+        old = self.status_of(self.NAME)
+        self.assertEqual((old['state'], old['state_before'], len(old['jobs']), old['replaced_by']), ('cancelled', 'failed', 1, stand_in))
+        self.assertEqual(old['reason'], 'task withdrawn: user chose to convert with 3 views (Approved tab)')
+        # the stand-in is a finished task of exactly the views used, with the framing record the supervisor's gate 2 reads
+        task = json.loads((self.batch / 'tasks' / f'{stand_in}.json').read_text(encoding='utf-8'))
+        self.assertEqual([Path(o).name for o in task['outputs']], [f'{v}.png' for v in views])
+        self.assertTrue(all('/processing_views/s--a1b2c3d4e5f6/human_male/outfit/' in o for o in task['outputs']))
+        self.assertEqual([c[1] for c in task['checks']], task['outputs'])
+        self.assertIn('Do NOT generate back.png', task['prompt'])
+        self.assertTrue(task['prompt'].endswith('generate the views'))
+        self.assertEqual(task['chosen_views']['replaces'], [self.NAME])
+        new = self.status_of(stand_in)
+        self.assertEqual((new['state'], new['jobs'], new['attempts']), ('done', [], 0))
+        self.assertEqual(new['checks'], {'front.png': [], 'front_three_quarter.png': [],
+                                         'back_three_quarter.png': ['- POSE: left_hand_white shifted (+5.5,-12.0) px']})
+        p = self.unit('s')[0]['progress']
+        self.assertEqual((p['views_done'], p['views_total'], p['views_state'], p['views_task']), (3, 3, 'done', stand_in))
+        self.assertEqual((p['convert_with'], p['convert_with_blocked'], p['views_omitted'], p['error']), (None, None, ['back'], None))
+        # safe to repeat: nothing is written again
+        calls = self.framing.call_count
+        status, body = self.op('convert_with_views')
+        self.assertEqual((status, body['already'], body['task'], body['withdrawn']), (200, True, stand_in, []))
+        self.assertEqual((self.framing.call_count, self.live_tasks()), (calls, [stand_in]))
+        # Regenerate on the three-view module: only the stand-in's views can come back, never the omitted one
+        status, body = self.op('view_regenerate', view='front_three_quarter')
+        self.assertEqual((status, body['task'], body['missing']), (200, stand_in, ['front_three_quarter']))
+        self.assertEqual(self.status_of(stand_in)['state'], 'pending')
+        self.assertEqual(views_omitted.omitted_views(module), ['back'])
+
+    def test_convert_with_two_views_and_without_a_task(self):
+        module = self.module(('back',), task=False)
+        status, body = self.op('convert_with_views')
+        self.assertEqual((status, body['views'], body['omitted']), (200, ['front', 'back'], ['front_three_quarter', 'back_three_quarter']))
+        self.assertEqual(body['task'], 'views--s--human_male--outfit-chosen2v')
+        self.assertEqual(json.loads((module / 'views_omitted.json').read_text())['reason'], 'user chose to convert with 2 views (Approved tab)')
+        task = json.loads((self.batch / 'tasks' / f'{body["task"]}.json').read_text(encoding='utf-8'))
+        self.assertEqual(task['prompt'], '')                                                 # nothing to start a Codex job from
+        entry = self.unit('s')[0]['progress']['view_actions']['back']
+        self.assertFalse(entry['regenerate'])
+        self.assertIn('cannot generate this view', entry['regenerate_blocked'])
+        self.assertEqual(self.op('view_regenerate', view='back')[0], 409)
+
+    def test_convert_with_refusals_change_nothing(self):
+        module = self.module(('front_three_quarter',))                                       # front + one three-quarter
+        status, body = self.op('convert_with_views')
+        self.assertEqual((status, body['code']), (409, 'views'))
+        self.assertIn('front + back', body['error'])
+        (module / 'back_three_quarter.png').write_bytes(b'png')
+        self.set_status({'state': 'running', 'attempts': 0, 'jobs': []})
+        status, body = self.op('convert_with_views')
+        self.assertEqual(status, 409)
+        self.assertIn('Codex image job', body['error'])
+        self.set_status({'state': 'failed', 'attempts': 3, 'jobs': []})
+        (self.root / 'models/s/a1b2c3d4e5f6/human_male/outfit').mkdir(parents=True)
+        (self.root / 'models/s/a1b2c3d4e5f6/human_male/outfit/studio_submission.json').write_text('{}')
+        status, body = self.op('convert_with_views')
+        self.assertEqual(status, 409)
+        self.assertIn('already started', body['error'])
+        (self.root / 'models/s/a1b2c3d4e5f6/human_male/outfit/studio_submission.json').unlink()
+        (module / 'back.png').write_bytes(b'png')                                            # all four: nothing to choose
+        status, body = self.op('convert_with_views')
+        self.assertEqual(status, 409)
+        self.assertIn('all four views', body['error'])
+        self.assertEqual(self.post('/api/v2/queue', {'op': 'convert_with_views', 'set': 'nope', 'race': 'human_male', 'module': 'outfit'})[0], 404)
+        self.assertEqual(self.op('convert_with_views', module='hat')[0], 400)
+        self.assertEqual(self.op('convert_with_views', race='elf_male')[0], 404)
+        self.assertEqual(self.post('/api/v2/queue', {'op': 'convert_with_views', 'set': 's', 'race': 'human_male', 'module': 'outfit'}, token=False)[0], 403)
+        self.assertFalse((module / 'views_omitted.json').exists())
+        self.assertEqual(self.live_tasks(), [self.NAME])
+        self.assertFalse((self.batch / 'tasks_withdrawn').exists())
+        self.framing.assert_not_called()
+
+    def test_a_job_launched_meanwhile_puts_everything_back(self):
+        module = self.module(self.ALL[1:], state='done')
+        with mock.patch.object(actions, '_settled_busy', return_value=self.NAME):           # the runner's launch reservation won the race
+            status, body = self.op('view_exclude', view='back')
+        self.assertEqual((status, body['code']), (409, 'busy'))
+        self.assertEqual(self.live_tasks(), [self.NAME])
+        self.assertTrue((module / 'back.png').is_file())
+        self.assertFalse((module / 'views_omitted.json').exists())
+        self.assertEqual(self.status_of(self.NAME)['state'], 'done')
+        # the runner cancelled the task only because its descriptor was away for that moment: it is put back as it was
+        def cancel(_root, names):
+            self.set_status({'state': 'cancelled', 'reason': 'task withdrawn', 'attempts': 0, 'jobs': []})
+            return self.NAME
+        with mock.patch.object(actions, '_settled_busy', side_effect=cancel):
+            self.assertEqual(self.op('view_exclude', view='back')[0], 409)
+        self.assertEqual((self.status_of(self.NAME)['state'], self.live_tasks()), ('done', [self.NAME]))
+
+    def test_settled_busy_waits_for_a_launch_reservation(self):
+        self.module(self.ALL[1:], state='launching')
+        with mock.patch.object(actions, 'LAUNCH_SETTLE', 0.3):
+            self.assertEqual(actions._settled_busy(self.root, [self.NAME]), self.NAME)
+        self.set_status({'state': 'cancelled', 'reason': 'task withdrawn'})
+        self.assertIsNone(actions._settled_busy(self.root, [self.NAME]))
+        self.set_status({'state': 'running'})
+        self.assertEqual(actions._settled_busy(self.root, [self.NAME]), self.NAME)
+
+    def test_dont_use_takes_a_view_out_and_keeps_the_image(self):
+        module = self.module(self.ALL[1:], state='done', checks={f'{v}.png': [] for v in self.ALL})
+        (module / 'back_three_quarter.png').write_bytes(b'the excluded image')
+        status, body = self.op('view_exclude', view='front')
+        self.assertEqual(status, 409)
+        self.assertIn('front view is always required', body['error'])
+        self.assertEqual(self.op('view_exclude', view='side')[0], 400)
+        status, body = self.op('view_exclude', view='back_three_quarter')
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body['views'], body['omitted'], body['view']), (['front', 'front_three_quarter', 'back'], ['back_three_quarter'], 'back_three_quarter'))
+        self.assertFalse((module / 'back_three_quarter.png').exists())
+        aside = self.root / body['set_aside']
+        self.assertEqual(aside.parent, module.parent / '.concept_notes')
+        self.assertRegex(aside.name, r'^outfit_back_three_quarter\.excluded-\d{8}T\d{6}\.png$')
+        self.assertEqual(aside.read_bytes(), b'the excluded image')
+        self.assertEqual(json.loads((module / 'views_omitted.json').read_text())['omitted'], ['back_three_quarter'])
+        self.assertEqual(self.live_tasks(), ['views--s--human_male--outfit-chosen3v'])
+        self.assertEqual(self.status_of(self.NAME)['state_before'], 'done')
+        p = self.unit('s')[0]['progress']
+        self.assertEqual((p['views_done'], p['views_total'], p['views_omitted']), (3, 3, ['back_three_quarter']))
+        # excluding back now would leave front + one three-quarter: refused with the reason, nothing changes
+        status, body = self.op('view_exclude', view='back')
+        self.assertEqual((status, body['code']), (409, 'views'))
+        self.assertIn('front + back', body['error'])
+        self.assertTrue((module / 'back.png').is_file())
+        # the other three-quarter can go too: front + back, the marker is rewritten for the two-view set
+        status, body = self.op('view_exclude', view='front_three_quarter')
+        self.assertEqual((status, body['views'], body['omitted']), (200, ['front', 'back'], ['front_three_quarter', 'back_three_quarter']))
+        self.assertEqual(self.live_tasks(), ['views--s--human_male--outfit-chosen2v'])
+        self.assertTrue((self.batch / 'tasks_withdrawn' / 'views--s--human_male--outfit-chosen3v.json').is_file())
+        import views_omitted
+        self.assertEqual(sorted(views_omitted.omitted_views(module)), ['back_three_quarter', 'front_three_quarter'])
+        self.assertEqual(sorted(p.name for p in module.glob('*.png')), ['back.png', 'front.png'])
+
+    def test_regenerate_queues_the_modules_own_task_again(self):
+        flags = {'back.png': ['- POSE: left_foot_white shifted (+6.2,+12.3) px']}
+        module = self.module(self.ALL[1:], state='done', checks=flags)
+        (module / 'back.png').write_bytes(b'the old back')
+        status, body = self.op('view_regenerate', view='back')
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body['task'], body['state'], body['state_before'], body['missing'], body['view']), (self.NAME, 'pending', 'done', ['back'], 'back'))
+        self.assertFalse((module / 'back.png').exists())
+        aside = self.root / body['set_aside']
+        self.assertRegex(aside.name, r'^outfit_back\.regenerated-\d{8}T\d{6}\.png$')
+        self.assertEqual(aside.read_bytes(), b'the old back')
+        raw = self.status_of(self.NAME)
+        self.assertEqual((raw['state'], raw['attempts'], len(raw['jobs'])), ('pending', 0, 1))   # the runner's resume path: jobs kept
+        self.assertEqual(self.live_tasks(), [self.NAME])                                     # the descriptor is untouched
+        self.assertFalse((module / 'views_omitted.json').exists())
+        p = self.unit('s')[0]['progress']
+        self.assertEqual((p['views_done'], p['views_total'], p['views_state']), (3, 4, 'pending'))
+        status, body = self.op('view_regenerate', view='back')                               # no image left to regenerate
+        self.assertEqual((status, body['code']), (409, 'views'))
+        status, body = self.op('view_regenerate', view='front')                              # the front too: the other views stay as references
+        self.assertEqual((status, body['missing']), (200, ['front', 'back']))
+        self.set_status({'state': 'running', 'attempts': 0, 'jobs': []})
+        status, body = self.op('view_regenerate', view='front_three_quarter')
+        self.assertEqual(status, 409)
+        self.assertIn('Codex image job', body['error'])
+        self.assertTrue((module / 'front_three_quarter.png').is_file())
+        self.framing.assert_not_called()
+
+    def test_regenerate_needs_a_task_that_writes_the_view(self):
+        module = self.module(self.ALL[1:], state='done', outputs=self.ALL[1:])              # a legacy task: the concept front was kept as the view
+        entry = self.unit('s')[0]['progress']['view_actions']
+        self.assertFalse(entry['front']['regenerate'])
+        self.assertTrue(entry['back']['regenerate'])
+        status, body = self.op('view_regenerate', view='front')
+        self.assertEqual(status, 409)
+        self.assertIn('cannot generate this view', body['error'])
+        self.assertTrue((module / 'front.png').is_file())
+
+    def test_flags_the_supervisor_does_not_hold_on_are_no_warning(self):
+        folder = self.job('g', 'c1b2c3d4e5f6', 'processing_views', units=(('human_male', 'body_armor'), ('human_male', 'right_gauntlet_boot')))
+        for view in ('front_three_quarter', 'back_three_quarter'):
+            (folder / 'human_male/right_gauntlet_boot' / f'{view}.png').write_bytes(b'png')
+        red = ['- POSE: body_red shifted (+21.7,-14.0) px']
+        self.flags = {'front.png': ['- FRAMING: head shifted'], 'front_three_quarter.png': red, 'back_three_quarter.png': red}
+        status, body = self.post('/api/v2/queue', {'op': 'convert_with_views', 'set': 'g', 'race': 'human_male', 'module': 'right_gauntlet_boot'})
+        self.assertEqual((status, body['flags'], body.get('warning')), (200, {}, None))
+        recorded = self.status_of(body['task'])['checks']                                    # the record itself is complete
+        self.assertEqual((recorded['front_three_quarter.png'], recorded['front.png']), (red, ['- FRAMING: head shifted']))
+
+    def test_a_trashed_set_refuses(self):
+        self.module(('front_three_quarter', 'back_three_quarter'))
+        self.assertEqual(self.act('set:s', 'trash')[0], 200)
+        status, body = self.op('convert_with_views')
+        self.assertEqual((status, body['code']), (409, 'trashed'))
 
 
 class SettingsReaderTest(V2Case):

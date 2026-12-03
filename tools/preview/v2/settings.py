@@ -31,9 +31,10 @@ for _p in (HERE.parent, HERE):
         sys.path.insert(0, str(_p))
 import guard  # noqa: E402
 
-SERVICE_NAMES = ('supervisor', 'views', 'convert')
+SERVICE_NAMES = ('supervisor', 'views', 'convert', 'colab')
 DEFAULTS = {
-    'services': {'supervisor': True, 'views': True, 'convert': True},
+    # colab = the Pixal3D-on-Google-Colab manager (tools/pixal3d_colab_pipeline/DESIGN.md): off until the user enables it
+    'services': {'supervisor': True, 'views': True, 'convert': True, 'colab': False},
     'view_parallel': 8,
     'tripo': 'off',
     'layer_workers_present': 1,
@@ -41,12 +42,35 @@ DEFAULTS = {
     'build_stall_minutes': 30,
     'allowed_hosts': [],
     'paid_budget_hyper3d': 0,
+    'colab_downloads': False,           # the Colab manager downloads finished results only when true (user, 2026-11-26: deferred; results stay in Drive)
+    'colab_max_instances': 2,           # the Colab manager's cap on concurrent runtimes (it reads this file itself)
+    # the conversion processing stage (reduce + split + align + fit + winding; tools/pixal3d_colab_pipeline/REDUCE.md): `local` on this PC, or
+    # `colab_cpu` on Colab CPU runtimes run by the `colab` service (convert_job reads it for each module it reduces)
+    'reduce_location': 'local',
+    'colab_cpu_max_instances': 4,       # the processing stage's cap on concurrent Colab CPU runtimes (r3dc-*)
+    # batching of NEW Colab CPU runtimes (reduce_manager.py scaling; user, 2026-11-27): with none running, start one only when this many modules
+    # wait (1 = start for any backlog, as before), or nothing more is about to be handed over (upstream drained), or the oldest waited
+    # `colab_cpu_max_wait_min` minutes (0 = never force one)
+    'colab_cpu_min_batch': 8,
+    'colab_cpu_max_wait_min': 180,
+    'colab_upload_window': '',        # "HH:MM-HH:MM" local time when module inputs (~40-50 MB each) may be uploaded; '' = any time
+    'colab_upload_bwlimit': '',         # rclone --bwlimit of those uploads (e.g. "500k", "2M"); '' = none
+    # Hyper3D modules in flight at once (tools/hyper3d_pipeline/LANE.md; user, 2026-11-27): 1 = the serial path (one module at a time, as before);
+    # above 1 = the multi-tab lane, one Firefox window with one tab per module. tools/convert_queue.py reads this file itself, every loop
+    'hyper3d_parallel': 1,
+    'label_review_judges': 4,           # label review (3D dialog: Queue label review): Sonnet judges running at once (label_review_lane.py)
 }
 INT_RANGES = {'view_parallel': (1, 16), 'layer_workers_present': (0, 16), 'layer_workers_away': (0, 16),
-              'build_stall_minutes': (1, 1440), 'paid_budget_hyper3d': (0, 1000)}
+              'build_stall_minutes': (1, 1440), 'paid_budget_hyper3d': (0, 1000), 'colab_max_instances': (1, 32),
+              'colab_cpu_max_instances': (1, 32), 'colab_cpu_min_batch': (1, 50), 'colab_cpu_max_wait_min': (0, 1440), 'hyper3d_parallel': (1, 10), 'label_review_judges': (1, 16)}
+BOOL_KEYS = ('colab_downloads',)
 # off = Hyper3D only (`--no-tripo`); auto = Tripo first, Hyper3D when it runs out; pixal3d = Pixal3D only (free, local GPU: `--backend pixal3d`);
-# auto_pixal3d = Tripo first, Pixal3D when it runs out (`--fallback pixal3d`). The key keeps its name `tripo` (user, 2026-11-26).
-TRIPO_MODES = ('off', 'auto', 'pixal3d', 'auto_pixal3d')
+# auto_pixal3d = Tripo first, Pixal3D when it runs out (`--fallback pixal3d`); pixal3d_colab = Pixal3D on Google Colab GPUs (`--backend
+# pixal3d_colab`, prepaid compute units; the `colab` service submits, scales and downloads). The key keeps its name `tripo` (user, 2026-11-26).
+TRIPO_MODES = ('off', 'auto', 'pixal3d', 'auto_pixal3d', 'pixal3d_colab')
+REDUCE_LOCATIONS = ('local', 'colab_cpu')
+WINDOW_RE = re.compile(r'^([01]?\d|2[0-3]):[0-5]\d-([01]?\d|2[0-3]):[0-5]\d$')
+BWLIMIT_RE = re.compile(r'^\d+(\.\d+)?[BKMGTbkmgt]?$')
 HOST_RE = re.compile(r'^[A-Za-z0-9._:\[\]-]{1,253}$')
 MAX_HOSTS = 32
 _LOCK = threading.RLock()
@@ -76,7 +100,7 @@ def _problem(key: str, value) -> str | None:
     """Why `value` is not acceptable for the top-level `key` (None = fine)."""
     if key == 'services':
         if not isinstance(value, dict):
-            return 'services must be an object {supervisor, views, convert: true|false}'
+            return 'services must be an object {supervisor, views, convert, colab: true|false}'
         unknown = sorted(set(value) - set(SERVICE_NAMES))
         if unknown:
             return f'services: unknown service(s) {unknown}'
@@ -87,8 +111,18 @@ def _problem(key: str, value) -> str | None:
         if not _is_int(value) or not low <= value <= high:
             return f'{key} must be an integer from {low} to {high}'
         return None
+    if key in BOOL_KEYS:
+        return None if isinstance(value, bool) else f'{key} must be true or false'
     if key == 'tripo':
         return None if value in TRIPO_MODES else f'tripo must be one of {list(TRIPO_MODES)}'
+    if key == 'reduce_location':
+        return None if value in REDUCE_LOCATIONS else f'reduce_location must be one of {list(REDUCE_LOCATIONS)}'
+    if key == 'colab_upload_window':
+        return None if isinstance(value, str) and (value == '' or WINDOW_RE.match(value)) else \
+            'colab_upload_window must be empty (any time) or HH:MM-HH:MM, e.g. 01:00-07:00'
+    if key == 'colab_upload_bwlimit':
+        return None if isinstance(value, str) and (value == '' or BWLIMIT_RE.match(value)) else \
+            'colab_upload_bwlimit must be empty (no limit) or an rclone rate such as 500k or 2M'
     if key == 'allowed_hosts':
         if not isinstance(value, list) or len(value) > MAX_HOSTS:
             return f'allowed_hosts must be a list of at most {MAX_HOSTS} host names'

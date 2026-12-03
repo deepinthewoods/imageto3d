@@ -1,12 +1,14 @@
 // Mix tab: a free try-on over every published layer build (GET /api/v2/layers?race=R), like the prototype's mix.html.
 // Pick a race, then an outfit or an armour body, gloves and boots from any set of that race (or bare); an outfit is the whole body
-// below the neck, so gloves and boots are off with one. One Amount slider moves every layer's `fill` morph; it is a preview and is
-// never saved. Toggles: red backs, wireframe, colour by layer. Nothing here writes to the server.
+// below the neck, so gloves and boots are off with one. An outfit built with the shoe joins (user 2026-11-28) is shown as its set shows
+// it in Aligned: the outfit above the set's join with the set's shoes (own, another set's, or barefoot; the `shoes` of its layer rows).
+// One Amount slider moves every layer's `fill` morph (and a gnome layer's `fill_shoulders` with it: the viewer's default, the single-target shape);
+// it is a preview and is never saved. Toggles: red backs, wireframe, colour by layer. Nothing here writes to the server.
 import { api } from './api.js';
 import { createViewer } from './viewer.js';
 import { state } from './state.js';
 import { toast } from './toast.js';
-import { viewToggles, stepper } from './aligned.js';
+import { SHOE_JOINS, viewToggles, stepper } from './aligned.js';
 import { button, h, pretty, storage } from './util.js';
 
 const view = { race: storage.get('mix.race'), camera: null };       // survives leaving and re-entering the tab
@@ -56,7 +58,8 @@ export function mountMix(container) {
 
   // ---- data --------------------------------------------------------------------------------------------------
   const layers = () => data?.layers || [];
-  const setsFor = slot => [...new Map(layers().filter(l => l.slot === slot).map(l => [l.set, l])).values()];
+  // (an outfit's lower_leg.* layers are its knee-join shoes, not boots for an armour: `outfits` keeps them out of the Boots list)
+  const setsFor = (slot, outfits = false) => [...new Map(layers().filter(l => l.slot === slot && (l.kind === 'outfit') === outfits).map(l => [l.set, l])).values()];
   const hasLegs = () => 'lower_leg.r' in (data?.bare || {});
   const find = (set, slot) => layers().find(l => l.set === set && l.slot === slot);
   const tag = l => `${l.title} · ${l.stage}`;
@@ -64,7 +67,7 @@ export function mountMix(container) {
   function sync() {
     const outfit = pick.body.startsWith('outfit|');
     steppers.body.set([['bare', 'Bare'], ...setsFor('torso').map(l => [`torso|${l.set}`, `Armour · ${tag(l)}`]),
-      ...setsFor('outfit').map(l => [`outfit|${l.set}`, `Outfit · ${tag(l)}`])], pick.body);
+      ...setsFor('outfit', true).map(l => [`outfit|${l.set}`, `Outfit · ${tag(l)}`])], pick.body);
     pick.body = steppers.body.select.value || 'bare';
     for (const [id, slot] of [['gloves', 'lower_arm.r'], ['boots', 'lower_leg.r']]) {
       const options = [['bare', 'Bare'], ...setsFor(slot).map(l => [l.set, tag(l)])];
@@ -82,7 +85,16 @@ export function mountMix(container) {
     };
     add('head', null);
     if (pick.body.startsWith('outfit|')) {
-      add('outfit', find(pick.body.slice(7), 'outfit'));
+      const set = pick.body.slice(7);
+      const choice = find(set, 'outfit')?.shoes;                    // the set's shown shoe choice of this race: {join, source}
+      const join = choice ? SHOE_JOINS[choice.join] : null;
+      if (!join || !find(set, join.above)) {                        // a gnome, or a build from before the shoe joins: the single layer
+        add('outfit', find(set, 'outfit'));
+        return out;
+      }
+      add(join.above, find(set, join.above));
+      const from = choice.source === 'own' ? set : choice.source.startsWith('set:') ? choice.source.slice(4) : null;
+      for (const side of ['l', 'r']) add(`${join.low}.${side}`, from ? find(from, `${join.low}.${side}`) : null);
       return out;
     }
     add('torso', pick.body.startsWith('torso|') ? find(pick.body.slice(6), 'torso') : null);

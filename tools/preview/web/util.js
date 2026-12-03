@@ -5,8 +5,19 @@ export const $ = id => document.getElementById(id);
 /** Replace underscores with spaces ("body_armor" -> "body armor"). */
 export const pretty = s => String(s ?? '').replaceAll('_', ' ');
 
-/** "0p2" -> "0.2%" (LOD keys are the share of the high-poly faces the Blender reduction keeps). */
-export const lodLabel = level => String(level).replace('p', '.') + '%';
+/** "0p2" -> "0.2%" (LOD keys are the share of the high-poly faces the Blender reduction keeps); a colour level (opt-in, user 2026-11-29)
+ *  "0p2c" -> "0.2C". */
+export const lodLabel = level => {
+  const text = String(level).replace('p', '.');
+  return /^\d+\.\d+c$/.test(text) ? text.slice(0, -1) + 'C' : text + '%';
+};
+
+/** The LOD menu order of a unit's levels: 0p4, 0p4c, 0p2, 0p2c, 0p1, 0p1c (a level without a colour twin simply has no neighbour;
+ *  monster levels 0p8 ... keep their descending order). */
+export const lodOrder = levels => {
+  const base = l => parseFloat(String(l).replace('p', '.'));
+  return [...levels].sort((a, b) => base(b) - base(a) || String(a).length - String(b).length);
+};
 
 export const faceText = n => (typeof n === 'number' ? n.toLocaleString('en-US') + ' faces' : '');
 

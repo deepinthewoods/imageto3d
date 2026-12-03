@@ -12,26 +12,214 @@
 // (stale rev, newer conversion, approved set) reloads the item and never retries. "All" returns the previous picks and the new rev;
 // its Undo sends that map ONCE, with that rev, and stops on a conflict. Once the set is approved (Aligned / Completed, `item.locked`)
 // the LOD selector is view-only: it changes the displayed mesh and posts nothing.
+//
+// Paint (Tab, user request 2026-11-27): the shown unit + LOD opens in the face role painter (facepaint.js: Blender-style navigation,
+// selection, Assign with Backspace / Ctrl+Shift+A, marks, undo, Ctrl+S); the edits go to <module>/reduced/label_edits/lod_<lv>.json
+// (tools/preview/v2/paint_labels.py). Unsaved edits are saved before another unit / LOD is shown and when the dialog closes.
+//
+// Queue label review (user request 2026-11-27): beside Approve, for a set in 3D that is not approved. It queues ONE task that runs the
+// whole automatic label review of the set (every race, at the LODs shown here: prepare, Sonnet judges, apply; tools/preview/v2/
+// label_review_lane.py). `item.label_review` = {state, step, finished, error, totals, summary, can_queue, blocked}: the button is disabled
+// with the reason while one is queued / running; a note shows "Label review queued / running: <step> / done <time>" with a link to the
+// summary. Nothing is approved and no LOD pick changes; the user corrects the written edits in Paint as usual.
+// Re-review changed LODs (user 2026-11-29): `item.label_review.lod_mismatch` = [{race, module, reviewed_lod, selected_lod}] (the dialog
+// recomputes it from `reviewed_lods` so a pick made here counts at once) lists the units
+// whose selected LOD is not the one their last review covered (the review writes edits for its LOD only). A note names them and a second
+// button queues the review for just those units at the LODs selected now ({op:'label_review', units}); the user's own edits at that LOD
+// still win, the edits of the old LOD stay. Same availability as Queue label review (unapproved set in 3D, none queued / running).
+//
+// Colour LODs (user request 2026-11-29; tools/preview/v2/colour_lod_lane.py): beside Queue label review, for a set in 3D that is not approved.
+// Queues one task per unit shown (the selected race's modules; with race "All", every unit) that makes the opt-in colour-guided levels
+// 0.4C / 0.2C / 0.1C beside the standard ones (same error, the geometry follows the garment colour borders). `item.colour_lod` = {can_queue,
+// blocked, queued, running, failed}; each unit's `colour_lod` = {state: none | queued | running | done | failed | cancelled, levels, error}.
+// A note shows "Colour LODs: running 1 / queued 2" and the toast says when the units finish; the new levels then appear in the LOD menu
+// and are picked, painted and approved like the standard ones. A rebuild sets the paint edits of those levels aside (reduced/label_edits/stale/).
+//
+// Mirror (user decisions 2026-11-29; mirror3d.js, tools/layers/outfit_mirror.py): for an OUTFIT unit three buttons None / Left / Right
+// (radio) and, with Left / Right, the centre snap slider (% of the model's height: corners that close to the centre plane are moved onto
+// it instead of leaving tiny triangles). Left / Right make the FINAL outfit that anatomical half plus its reflection; the shoes
+// always come from the right. With Left a second group of buttons, **Hand join** Mirrored / Wrist / Elbow (user 2026-11-29: the left hand
+// is the white alignment anchor, and some meshes have complicated cuffs): Wrist (default) = the right hand cut at the game body's wrist
+// ring, Elbow = the right forearm + hand cut at the elbow ring, both mirrored to the left and welded in by the layer build; Mirrored = the
+// left half's own hand, nothing special. Right needs none (its hands are its own). The preview shows the right side's region (no
+// stitching: holes are expected here; the built layers join). The viewer and Paint show the mirrored model (saved paint applied; a stroke on either side
+// paints the source face; the other half keeps its own paint). Saved per unit like a LOD pick (POST /api/v2/mirror with the set's rev
+// and the unit's job; optimistic, a 409 reloads), frozen by Approve (the confirmation shows it, the server refuses when it changed) and
+// view-only afterwards. The slider previews live in Paint and is applied on release in the plain viewer; it is saved on release.
+import * as THREE from 'three';
 import { api } from './api.js';
-import { createViewer } from './viewer.js';
+import { createPainter } from './facepaint.js';
+import { buildMirror, HAND_JOIN_DEFAULT, HAND_JOINS, mirrorPrep, mirrorSpec, SNAP_DEFAULT, SNAP_MAX, SNAP_STEP } from './mirror3d.js';
+import { createViewer, fetchGlb, forgetGlb, hasGlb, prefetchGlb } from './viewer.js';
 import { raceVerb, undoAction } from './actions.js';
+import { confirmDialog } from './confirm.js';
 import { mutationKey } from './modal.js';
 import { refresh } from './state.js';
 import { toast } from './toast.js';
-import { badge, button, faceText, field, fillSelect, h, lodLabel, pretty, storage, toggle } from './util.js';
+import { ago, badge, button, faceText, field, fillSelect, h, lodLabel, lodOrder, pretty, storage, toggle } from './util.js';
 
 const MODULE_SHORT = { body_armor: 'armour', right_gauntlet_boot: 'gloves+boots', outfit: 'outfit' };
 const moduleShort = module => MODULE_SHORT[module] || pretty(module);
 const hasLods = unit => !!unit?.lods && Object.keys(unit.lods).length > 0;
-const lodKeys = unit => Object.keys(unit?.lods || {}).sort().reverse(); // 0p4, 0p2, 0p1 (and 0p8 ... for monsters)
+const lodKeys = unit => lodOrder(Object.keys(unit?.lods || {})); // 0p4, 0p4c, 0p2, 0p2c, 0p1, 0p1c (colour levels only where made)
 const keyOf = unit => `${unit.race}/${unit.module}`;
+
+// Speed (user 2026-12-02: "switching races takes a long time, especially in paint mode"): every race used to wait for GET label_edits
+// (a fresh derivation on the server) and then for its GLB. Now the GLB bytes are cached (viewer.js fetchGlb) and the label_edits answers per
+// dialog (`infos`, checked against the item's saved-edit stamp and conversion before use); right after the first model is shown the shown
+// LOD of every other unit of the set is fetched in the background (nearest races first, a few at a time), so a switch only parses.
+// The reduced GLB urls carry no version: a colour LOD rebuilt in place is noticed from the item (its face count or colour_lod record
+// changed) and dropped from the cache (noteUnits).
+const glbSeen = new Map();        // url -> what the item said about that level when last seen (all dialogs)
+const PREFETCH_PARALLEL = 3;
+
+/** Remember the item's levels; returns the [unit, lod] whose GLB may have changed since they were last seen (their cached bytes are dropped). */
+function noteUnits(units) {
+  const changed = [];
+  for (const unit of units || []) {
+    for (const [lod, level] of Object.entries(unit.lods || {})) {
+      if (!level?.url) continue;
+      const sig = `${level.faces}|${lod.endsWith('c') ? JSON.stringify(unit.colour_lod ?? null) : ''}`;
+      const was = glbSeen.get(level.url);
+      if (was !== undefined && was !== sig) {
+        forgetGlb(level.url);
+        changed.push([unit, lod]);
+      }
+      glbSeen.set(level.url, sig);
+    }
+  }
+  return changed;
+}
 
 /** What the next set opens with (race, module, camera); wireframe is kept in localStorage. */
 export const carry = {
   race: storage.get('3d.race'),
   module: storage.get('3d.module'),
   view: null,
+  paint: false,
 };
+
+/**
+ * Recolour a loaded LOD GLB with its saved label edits (info = GET /api/v2/label_edits). Faces are numbered in the GLB FILE order
+ * (meshes[m].primitives[k]), the same contract as the painter; a primitive with an edited face gets per-face vertex colours. A GLB that
+ * does not match the primitive list of the server is left as it is.
+ */
+function applyLabelEdits(gltf, info) {
+  const faces = info.edits?.faces || {};
+  if (!Object.keys(faces).length) return;
+  const byPrim = new Map();
+  gltf.scene.traverse(node => {
+    if (!node.isMesh) return;
+    const a = gltf.parser.associations.get(node);
+    if (!a || !Number.isInteger(a.meshes)) return;
+    const key = `${a.meshes}/${a.primitives ?? 0}`;
+    if (!byPrim.has(key)) byPrim.set(key, { node, m: a.meshes, k: a.primitives ?? 0 });
+  });
+  const meshes = [...byPrim.values()].sort((a, b) => a.m - b.m || a.k - b.k).map(e => e.node);
+  const prims = info.primitives || [];
+  const count = g => (g.index ? g.index.count : g.attributes.position.count) / 3;
+  if (meshes.length !== prims.length || meshes.some((m, i) => count(m.geometry) !== prims[i].faces)) return;
+  const colour = {};
+  for (const [role, hex] of Object.entries(info.colors || {})) colour[role] = new THREE.Color(hex);
+  let start = 0;
+  for (const mesh of meshes) {
+    const n = count(mesh.geometry);
+    let edited = false;
+    for (let t = 0; t < n && !edited; t++) if (faces[start + t] && colour[faces[start + t]]) edited = true;
+    if (edited) {
+      const g = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry;
+      const base = mesh.material.color ? mesh.material.color.clone() : new THREE.Color(1, 1, 1);
+      const col = new Float32Array(n * 9);
+      for (let t = 0; t < n; t++) {
+        const c = faces[start + t] && colour[faces[start + t]] ? colour[faces[start + t]] : base;
+        for (let k = 0; k < 3; k++) col.set([c.r, c.g, c.b], t * 9 + k * 3);
+      }
+      g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      if (g !== mesh.geometry) mesh.geometry.dispose();
+      mesh.geometry = g;
+      mesh.material = mesh.material.clone();
+      mesh.material.vertexColors = true;
+      mesh.material.color?.set(0xffffff);
+    }
+    start += n;
+  }
+}
+
+/** The (mesh, primitive) nodes of a loaded GLB in FILE order (the face index contract), or null when they do not match `info.primitives`. */
+function fileOrderMeshes(gltf, info) {
+  const byPrim = new Map();
+  gltf.scene.traverse(node => {
+    if (!node.isMesh) return;
+    const a = gltf.parser.associations.get(node);
+    if (!a || !Number.isInteger(a.meshes)) return;
+    const key = `${a.meshes}/${a.primitives ?? 0}`;
+    if (!byPrim.has(key)) byPrim.set(key, { node, m: a.meshes, k: a.primitives ?? 0 });
+  });
+  const meshes = [...byPrim.values()].sort((a, b) => a.m - b.m || a.k - b.k).map(e => e.node);
+  const prims = info.primitives || [];
+  const count = g => (g.index ? g.index.count : g.attributes.position.count) / 3;
+  if (!meshes.length || meshes.length !== prims.length || meshes.some((m, i) => count(m.geometry) !== prims[i].faces)) return null;
+  return meshes;
+}
+
+/**
+ * Replace the meshes of a loaded LOD GLB by the unit's MIRRORED model (choice = {side, snap, hand_join?}; mirror3d.js, the cut of the layer build),
+ * every face in its role colour with the saved label edits applied (unless they are stale). False when it cannot be done (no plane
+ * data, a GLB that does not match the server's primitive list): the caller shows the plain model.
+ */
+function applyMirrorView(gltf, info, choice) {
+  if (!info.mirror_info || !choice?.side) return false;
+  gltf.scene.updateMatrixWorld(true);
+  const meshes = fileOrderMeshes(gltf, info);
+  if (!meshes) return false;
+  const count = g => (g.index ? g.index.count : g.attributes.position.count) / 3;
+  const n = meshes.reduce((a, m) => a + count(m.geometry), 0);
+  const edits = info.stale ? {} : (info.edits?.faces || {});
+  const colour = {};
+  for (const [role, hex] of Object.entries(info.colors || {})) colour[role] = new THREE.Color(hex);
+  const pos = new Float32Array(n * 9);
+  const col = new Float32Array(n * 3);
+  const v = new THREE.Vector3();
+  let f = 0;
+  for (const mesh of meshes) {
+    const p = mesh.geometry.attributes.position;
+    const idx = mesh.geometry.index;
+    const base = mesh.material.color ? mesh.material.color : new THREE.Color(1, 1, 1);
+    for (let t = 0; t < count(mesh.geometry); t++, f++) {
+      for (let k = 0; k < 3; k++) {
+        v.fromBufferAttribute(p, idx ? idx.getX(t * 3 + k) : t * 3 + k).applyMatrix4(mesh.matrixWorld);
+        pos.set([v.x, v.y, v.z], f * 9 + k * 3);
+      }
+      const c = edits[f] && colour[edits[f]] ? colour[edits[f]] : base;
+      col.set([c.r, c.g, c.b], f * 3);
+    }
+  }
+  const prep = mirrorPrep(pos, n, info.mirror_info);
+  if (!prep) return false;
+  const shown = buildMirror(prep, choice.side, choice.snap, choice.hand_join);
+  const colours = new Float32Array(shown.count * 9);
+  for (let d = 0; d < shown.count; d++) {
+    const s = shown.dsrc[d] * 3;
+    for (let k = 0; k < 3; k++) colours.set([col[s], col[s + 1], col[s + 2]], d * 9 + k * 3);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(shown.dpos, 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(colours, 3));
+  geometry.computeVertexNormals();
+  const material = meshes[0].material.clone();
+  material.name = 'mirrored';
+  material.vertexColors = true;
+  material.color?.set(0xffffff);
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.applyMatrix4(gltf.scene.matrixWorld.clone().invert());       // the positions are in world space already
+  for (const old of meshes) {
+    old.parent?.remove(old);
+    old.geometry.dispose();
+    old.material?.dispose?.();
+  }
+  gltf.scene.add(mesh);
+  return true;
+}
 
 export async function showModel3d(modal, host) {
   const { card, tab } = host;
@@ -41,6 +229,9 @@ export async function showModel3d(modal, host) {
   let writes = Promise.resolve();
   let shown = 0; // newest show() call, for the stale guard on messages
   const viewLods = new Map(); // "race/module" -> level displayed while the picks are locked (never saved)
+  const infos = new Map();    // "race/module/job/lod" -> promise of its GET label_edits answer (see infoFor)
+  let prefetchGen = 0;
+  let prefetchTimer = null;
 
   // ---- viewer ---------------------------------------------------------------------------------------------
   const wrap = h('div', { class: 'viewer-wrap' });
@@ -49,7 +240,9 @@ export async function showModel3d(modal, host) {
   const notes = h('div', { class: 'viewer-notes' });
   const buildPanel = h('div', { class: 'build-panel', hidden: true });
   wrap.append(message);
-  modal.body.append(h('div', { class: 'viewer-shell' }, wrap, buildPanel, gridBox, notes));
+  // the faces / painted / marked line floats over the top of the viewer, out of the crowded bottom bar (user 2026-11-29)
+  const facesText = h('span', { class: 'faces-text faces-overlay' });
+  modal.body.append(h('div', { class: 'viewer-shell' }, wrap, buildPanel, gridBox, notes, facesText));
   const viewer = createViewer(wrap);
   viewer.setWireframe(wire);
 
@@ -57,7 +250,6 @@ export async function showModel3d(modal, host) {
   const raceSelect = h('select', { class: 'race-select', title: 'Race', onchange: () => select(raceSelect.value, sel.module) });
   const moduleSelect = h('select', { title: 'Module', onchange: () => select(sel.race, moduleSelect.value) });
   const lodSelect = h('select', { title: 'Level of detail kept by the Blender reduction', onchange: () => setLod(lodSelect.value) });
-  const facesText = h('span', { class: 'faces-text' });
   const moduleField = field('', moduleSelect);
   const allButton = button('All', () => setAll(lodSelect.value), 'lod-all', 'Use this LOD for every unit of this set');
   const wireToggle = toggle('Wire', wire, on => {
@@ -72,14 +264,54 @@ export async function showModel3d(modal, host) {
   };
   const prevRace = button('‹', () => stepRace(-1), '', 'Previous race');
   const nextRace = button('›', () => stepRace(1), '', 'Next race');
+  let painter = null;
+  let painting = false;
+  const paintToggle = toggle('Paint', false, on => setPainting(on), 'Paint face roles and marks on this LOD, like Blender Edit Mode (Tab)');
   const approveButton = button('Approve', () => askApprove(), 'primary', 'Approve the whole set at the chosen LODs (A)');
-  const approveSlot = h('span', { class: 'approve-slot' }, approveButton);
+  const reviewButton = button('Queue label review', () => queueReview(), '', '');
+  reviewButton.classList.add('label-review');
+  reviewButton.hidden = true;
+  const rereviewButton = button('Re-review changed LODs', () => queueReview(true), '', '');
+  rereviewButton.classList.add('label-review');
+  rereviewButton.hidden = true;
+  const colourButton = button('Colour LODs', () => queueColour(), '', '');
+  colourButton.classList.add('label-review');
+  colourButton.hidden = true;
+  let colourBusy = false;
+  let colourSeen = null;      // the colour LOD summary last drawn ("queued/running/failed counts"), to tell the user when running ones finish
+  let reviewBusy = false;
+  let reviewSeen = null;      // the label review state last drawn (to tell the user when a running one finishes)
+  const approveSlot = h('span', { class: 'approve-slot' }, approveButton, reviewButton, rereviewButton, colourButton);
+  // Mirror: None / Left / Right as radio buttons + the centre snap slider (outfit units only; user 2026-11-29)
+  const mirrorButtons = Object.fromEntries([['none', 'None', 'No mirror: the outfit as generated'],
+    ['left', 'Left', 'The final outfit = its anatomical LEFT half + the reflection (the hands come from this half, the shoes still from the right)'],
+    ['right', 'Right', 'The final outfit = its anatomical RIGHT half + the reflection']]
+    .map(([side, text, title]) => [side, button(text, () => setMirrorSide(side), '', title)]));
+  const snapValue = h('span');
+  const snapSlider = h('input', { type: 'range', min: 0, max: SNAP_MAX, step: SNAP_STEP, value: SNAP_DEFAULT,
+    title: 'Centre snap: vertices this close to the centre plane (% of the model\'s height; 1 % is about 18 mm) are moved onto it '
+      + 'instead of being cut, so no tiny triangles are left along the middle. 0 = a plain cut. Saved when released.' });
+  snapSlider.addEventListener('input', () => previewSnap(Number(snapSlider.value)));
+  snapSlider.addEventListener('change', () => commitSnap(Number(snapSlider.value)));
+  snapSlider.addEventListener('pointerup', () => snapSlider.blur());      // keys go back to the dialog / painter
+  const snapBox = h('span', { class: 'mirror-snap', hidden: true }, 'snap', snapSlider, snapValue);
+  // Hand join (Left only; user 2026-11-29): where the right hand piece is stitched in. Plain text radio buttons like Mirror
+  const handButtons = Object.fromEntries([
+    ['mirrored', 'Mirrored', "Nothing special: the left half's own hand is kept and reflected like the rest of the outfit (no cut, no weld; often the arms are the same)"],
+    ['wrist', 'Wrist', "The RIGHT hand cut at the game body's wrist ring (the left hand is the white alignment anchor), mirrored to the left and welded there. The default"],
+    ['elbow', 'Elbow', "The RIGHT forearm + hand cut at the game body's elbow ring, mirrored to the left and welded there: for cuffs / sleeves that are complicated at the wrist"]]
+    .map(([join, text, title]) => [join, button(text, () => setHandJoin(join), '', title)]));
+  const handBox = h('span', { class: 'mirror-hands', hidden: true }, 'Hand join', ...HAND_JOINS.map(join => handButtons[join]));
+  const handPick = new Map();   // the hand join last used per unit, for when Left comes back after Right / None
+  const handText = choice => (choice?.side === 'left' && choice.hand_join ? ` ${choice.hand_join}` : '');
+  const mirrorBox = h('span', { class: 'mirror-pick', hidden: true }, 'Mirror', mirrorButtons.none, mirrorButtons.left, mirrorButtons.right, snapBox, handBox);
+  let snapBefore;             // the saved choice while the slider is dragged (undefined = not dragging)
   const lodNote = h('span', { class: 'lod-note', hidden: true, text: 'LOD view only: approved' });
   const backButton = button('Back to 3D', () => sendBack(), '', 'Clear the 3D approval so the LODs can be changed again');
   backButton.hidden = true;
   modal.actions.classList.add('model-actions');
   modal.actions.append(approveSlot, h('span', { class: 'entry-picker' }, prevRace, nextRace, raceSelect), moduleField,
-    field('LOD', lodSelect), allButton, facesText, wireToggle.label, lodNote, backButton);
+    field('LOD', lodSelect), allButton, mirrorBox, wireToggle.label, paintToggle.label, lodNote, backButton);
 
   // ---- data -----------------------------------------------------------------------------------------------
   const units = () => item?.units || [];
@@ -91,6 +323,69 @@ export async function showModel3d(modal, host) {
   /** Approved sets (Aligned / Completed): the persisted picks are frozen; the selector only changes what is displayed. */
   const isLocked = () => !!item?.locked || ['aligned', 'completed'].includes(item?.stage ?? tab);
   const shownLod = unit => (unit && isLocked() ? (viewLods.get(keyOf(unit)) ?? unit.lod) : unit?.lod);
+  /** The unit's Mirror choice {side, snap, hand_join?} (outfit units only), or null. hand_join (Left only) is absent for the default, wrist. */
+  const mirrorOf = unit => (unit?.module === 'outfit' && unit.mirror?.side ? unit.mirror : null);
+
+  // ---- caches / prefetch (user 2026-12-02) ------------------------------------------------------------------
+  const infoKey = (unit, lod) => `${unit.race}/${unit.module}/${unit.job}/${lod}`;
+  /** A cached label_edits answer still describes the unit: same conversion and the saved edits the item reports (a save / label review moves the stamp). */
+  const infoCurrent = (info, unit, lod) => info.job === unit.job
+    && (info.edits?.updated_at ?? null) === (unit.label_edits?.[lod]?.updated_at ?? null);
+
+  function fetchInfo(unit, lod) {
+    const key = infoKey(unit, lod);
+    const promise = api.labelEdits({ id: item.id, race: unit.race, module: unit.module, lod });
+    infos.set(key, promise);
+    promise.catch(() => { if (infos.get(key) === promise) infos.delete(key); });
+    return promise;
+  }
+
+  /** The unit's GET label_edits answer for `lod`: from the dialog's cache when it is still current, else from the server. */
+  async function infoFor(unit, lod) {
+    const cached = infos.get(infoKey(unit, lod));
+    if (cached) {
+      const info = await cached.catch(() => null);
+      if (info && infoCurrent(info, unit, lod)) return info;
+    }
+    return fetchInfo(unit, lod);
+  }
+
+  /** The painter's source of label_edits answers (the unit it shows, at the conversion it shows). */
+  function painterInfo(target) {
+    const unit = unitOf(target.race, target.module);
+    return unit && unit.job === target.job ? infoFor(unit, target.lod)
+      : api.labelEdits({ id: target.itemId, race: target.race, module: target.module, lod: target.lod });
+  }
+
+  /** Take a freshly read item: GLBs that may have been rebuilt in place (and their label_edits answers) leave the caches. */
+  function adopt(fresh) {
+    for (const [unit, lod] of noteUnits(fresh?.units)) infos.delete(infoKey(unit, lod));
+    return fresh;
+  }
+
+  /** In the background: the shown LOD (GLB + label_edits) of every unit of the set, the shown race's modules first, then the nearest races. */
+  function schedulePrefetch() {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = setTimeout(prefetchSet, 120);
+  }
+
+  async function prefetchSet() {
+    const mine = ++prefetchGen;
+    if (!item || item.error) return;
+    const races = raceList();
+    const here = Math.max(0, races.indexOf(sel.race));
+    const todo = units().filter(hasLods).map(unit => ({ unit, lod: shownLod(unit) }))
+      .filter(({ unit, lod }) => unit.lods[lod]?.url && (!hasGlb(unit.lods[lod].url) || !infos.has(infoKey(unit, lod))))
+      .sort((a, b) => Math.abs(races.indexOf(a.unit.race) - here) - Math.abs(races.indexOf(b.unit.race) - here)
+        || (a.unit.module === sel.module ? 0 : 1) - (b.unit.module === sel.module ? 0 : 1));
+    const worker = async () => {
+      while (todo.length && mine === prefetchGen && host.isCurrent()) {
+        const { unit, lod } = todo.shift();
+        await Promise.all([fetchGlb(unit.lods[lod].url).catch(() => {}), infoFor(unit, lod).catch(() => {})]);
+      }
+    };
+    await Promise.all(Array.from({ length: PREFETCH_PARALLEL }, worker));
+  }
 
   function pick() {
     const races = raceList();
@@ -116,6 +411,24 @@ export async function showModel3d(modal, host) {
     lodSelect.disabled = !hasLods(unit);
     allButton.disabled = locked || !hasLods(unit);
     allButton.hidden = locked;
+    // (`'mirror' in unit`: an app server that was not restarted since 2026-11-29 does not know the choice; the control stays away)
+    const mirrorable = unit?.module === 'outfit' && hasLods(unit) && 'mirror' in unit;
+    const choice = mirrorOf(unit);
+    mirrorBox.hidden = !mirrorable;
+    mirrorBox.title = locked ? 'The mirror choice of an approved set cannot change: use Back to 3D first.' : '';
+    for (const [side, b] of Object.entries(mirrorButtons)) {
+      b.classList.toggle('on', (choice?.side ?? 'none') === side);
+      b.disabled = locked || !!item?.error;
+    }
+    snapBox.hidden = !choice;
+    snapSlider.disabled = locked || !!item?.error;
+    if (choice && document.activeElement !== snapSlider) snapSlider.value = choice.snap;
+    snapValue.textContent = choice ? `${Number(choice.snap).toFixed(1)} %` : '';
+    handBox.hidden = choice?.side !== 'left';
+    for (const [join, b] of Object.entries(handButtons)) {
+      b.classList.toggle('on', (choice?.hand_join ?? HAND_JOIN_DEFAULT) === join);
+      b.disabled = locked || !!item?.error;
+    }
     lodNote.hidden = !locked;
     lodNote.title = 'The LOD of an approved set cannot change: use Back to 3D first. The selector only switches the displayed mesh.';
     backButton.hidden = !locked;
@@ -123,8 +436,30 @@ export async function showModel3d(modal, host) {
     approveButton.hidden = locked;
     approveButton.disabled = !!block;
     approveButton.title = block || 'Approve the whole set at the chosen LODs (A)';
+    const review = item?.label_review;
+    reviewButton.hidden = locked || (item?.stage ?? tab) !== '3d' || !review;
+    reviewButton.disabled = reviewBusy || !review?.can_queue || !!item?.error;
+    reviewButton.title = review?.blocked ? `Not available: ${review.blocked}`
+      : 'Run the automatic label review of the whole set (every race, at the LODs shown): prepare, Sonnet judges, apply. '
+        + 'Nothing is approved; you correct the result in Paint as usual.';
+    const colour = item?.colour_lod;
+    colourButton.hidden = locked || (item?.stage ?? tab) !== '3d' || !colour;
+    colourButton.disabled = colourBusy || !colour?.can_queue || !!item?.error || !colourTargets(true).length;
+    colourButton.title = colour?.blocked ? `Not available: ${colour.blocked}`
+      : 'Make the colour-guided LODs 0.8C / 0.4C / 0.2C / 0.1C of the units shown (the geometry follows the garment colour borders), beside the standard ones. '
+        + 'A background task per unit; the levels appear in the LOD menu when it is done.';
+    const changed = changedLods();
+    rereviewButton.hidden = reviewButton.hidden || !changed.length;
+    rereviewButton.disabled = reviewBusy || !review?.can_queue || !!item?.error;
+    rereviewButton.title = review?.blocked ? `Not available: ${review.blocked}`
+      : `Run the label review again for just the ${changed.length} unit${changed.length === 1 ? '' : 's'} whose LOD changed since their review, `
+        + 'at the LODs shown. Your own saved edits at that LOD win; nothing is approved.';
     const faces = unit?.lods?.[lodSelect.value]?.faces;
-    facesText.textContent = faces != null ? faceText(faces) + (unit.lod_saved || locked ? '' : ' · not saved') : '';
+    const edits = unit?.label_edits?.[lodSelect.value];
+    const editText = edits && (edits.faces || edits.marks) ? ` · ${edits.faces || 0} painted · ${edits.marks || 0} marked` : '';
+    facesText.textContent = faces != null ? faceText(faces) + (unit.lod_saved || locked ? '' : ' · not saved') + editText : '';
+    paintToggle.input.checked = painting;
+    paintToggle.label.hidden = !hasLods(unit) && !painting;
     facesText.classList.toggle('unsaved', !!unit && !unit.lod_saved && !locked);
   }
 
@@ -138,11 +473,13 @@ export async function showModel3d(modal, host) {
     const rows = races.map(race => h('tr', null, h('th', { text: pretty(race), class: 'race-name' }), modules.map(module => {
       const unit = unitOf(race, module);
       const ready = hasLods(unit);
-      const cls = ['cell', !ready && 'missing', ready && unit.lod !== common && 'odd', ready && !unit.lod_saved && 'unsaved',
+      const painted = ready && Object.values(unit.label_edits || {}).some(e => e && (e.faces || e.marks));
+      const cls = ['cell', !ready && 'missing', ready && unit.lod !== common && 'odd', ready && !unit.lod_saved && 'unsaved', painted && 'painted',
         race === sel.race && module === sel.module && 'sel'].filter(Boolean).join(' ');
       const text = ready ? lodLabel(unit.lod).replace('%', '') : unit ? unit.status.replace('_', ' ') : '';
-      return h('td', { class: cls, text, title: `${pretty(race)} ${pretty(module)}${unit?.error ? ': ' + unit.error : ''}`,
-        onclick: ready ? () => select(race, module) : null });
+      const mirrored = ready ? mirrorOf(unit) : null;
+      return h('td', { class: cls, title: `${pretty(race)} ${pretty(module)}${mirrored ? ` · mirror ${mirrored.side}${handText(mirrored)}` : ''}${unit?.error ? ': ' + unit.error : ''}`,
+        onclick: ready ? () => select(race, module) : null }, text, mirrored ? h('small', { class: 'mirror', text: mirrored.side === 'left' ? `mirror L${mirrored.hand_join ? ' ' + mirrored.hand_join[0].toUpperCase() : ''}` : 'mirror R' }) : null);
     })));
     gridBox.replaceChildren(h('summary', { text: 'LODs' }), h('table', null, h('thead', null, head), h('tbody', null, ...rows)));
   }
@@ -151,6 +488,12 @@ export async function showModel3d(modal, host) {
   function drawNotes() {
     const unit = current();
     const nodes = [];
+    const reviewNode = reviewNote();
+    if (reviewNode) nodes.push(reviewNode);
+    const colourNode = colourNote();
+    if (colourNode) nodes.push(colourNode);
+    const changedNode = mismatchNote();
+    if (changedNode) nodes.push(changedNode);
     if (item?.error) nodes.push(h('div', { class: 'warn error', text: `Decisions unreadable, nothing can be changed: ${item.error}` }));
     for (const warning of unit?.warnings || []) nodes.push(h('div', { class: 'warn', text: `${pretty(unit.module)}: ${warning}` }));
     const levels = unit?.review_levels || [];
@@ -165,6 +508,151 @@ export async function showModel3d(modal, host) {
       nodes.push(h('div', { class: 'drop-line', text: 'Not converted: ' + item.not_converted.map(n => `${pretty(n.race)} (${n.reason})`).join(', ') }));
     }
     notes.replaceChildren(...nodes);
+  }
+
+  /**
+   * Units whose selected LOD is not the one their last review covered, for an editable set. The same rule as the server's `lod_mismatch`
+   * (label_review_lane.py), computed from `reviewed_lods` / `reviewed_modules` and the LODs shown, so a pick made here counts at once.
+   */
+  function changedLods() {
+    const review = item?.label_review;
+    if (isLocked() || !review?.reviewed_modules?.length) return [];
+    const covered = review.reviewed_lods || {};
+    return units().filter(u => u.status === 'reduced' && u.lod && review.reviewed_modules.includes(u.module)
+      && !(keyOf(u) in covered && !covered[keyOf(u)]) && (covered[keyOf(u)] ?? null) !== u.lod)
+      .map(u => ({ race: u.race, module: u.module, reviewed_lod: covered[keyOf(u)] ?? null, selected_lod: u.lod }))
+      .sort((a, b) => a.race.localeCompare(b.race) || a.module.localeCompare(b.module));
+  }
+
+  /** "LOD changed since the label review: Human male armour (reviewed at 20%, now 40%) ..." or null. */
+  function mismatchNote() {
+    const changed = changedLods();
+    if (!changed.length || (item?.stage ?? tab) !== '3d') return null;
+    const list = changed.map(m => `${pretty(m.race)} ${moduleShort(m.module)} (${m.reviewed_lod
+      ? `reviewed at ${lodLabel(m.reviewed_lod)}, now ${lodLabel(m.selected_lod)}` : `not reviewed, now ${lodLabel(m.selected_lod)}`})`);
+    return h('div', { class: 'warn', dataset: { review: 'lod-changed' },
+      text: `LOD changed since the label review: ${list.join(', ')}. The review's edits belong to the other LOD: use Re-review changed LODs.` });
+  }
+
+  /** "Label review queued / running: judging 2/8 / done 5 min ago · summary" (item.label_review), or null when there was none. */
+  function reviewNote() {
+    const review = item?.label_review;
+    if (!review?.state) return null;
+    const link = review.summary ? h('a', { href: review.summary, target: '_blank', rel: 'noopener', text: 'summary',
+      title: 'Counts per unit, partial patches, failures and the judges\' notes (label_review_run.json)' }) : null;
+    const totals = review.totals || {};
+    const counts = review.state === 'done' || review.state === 'failed'
+      ? [totals.agent_changed_faces != null ? `${totals.agent_changed_faces} faces changed` : null,
+        totals.lips_applied ? `${totals.lips_applied} lips` : null,
+        totals.partial_patches ? `${totals.partial_patches} partial (marked)` : null,
+        totals.failures ? `${totals.failures} problem${totals.failures === 1 ? '' : 's'}` : null].filter(Boolean).join(', ') : '';
+    const when = review.finished ? ` ${ago(review.finished)}` : '';
+    const text = {
+      queued: 'Label review queued',
+      running: `Label review running: ${review.step || 'starting'}`,
+      done: `Label review done${when}`,
+      failed: `Label review failed${when}${review.error ? `: ${review.error}` : ''}`,
+      cancelled: 'Label review cancelled',
+    }[review.state] || `Label review ${review.state}`;
+    return h('div', { class: review.state === 'failed' ? 'warn error' : 'drop-line', dataset: { review: review.state } },
+      text, counts ? ` (${counts})` : '', link ? ' · ' : '', link);
+  }
+
+  /** The saved edits of the shown unit changed outside the painter (a label review wrote them): load them again. */
+  function reloadPaint() {
+    const unit = current();
+    const lod = lodSelect.value;
+    const url = unit?.lods?.[lod]?.url;
+    if (unit) infos.delete(infoKey(unit, lod));      // the review wrote new edits: ask the server
+    if (url) painter.load({ itemId: item.id, race: unit.race, module: unit.module, job: unit.job, lod, url, locked: isLocked(), force: true, mirror: mirrorOf(unit) });
+  }
+
+  /** `onlyChanged`: review just the units whose LOD changed since their review (Re-review changed LODs), at the LODs selected now. */
+  async function queueReview(onlyChanged = false) {
+    if (reviewBusy || !item?.label_review?.can_queue) return;
+    const changed = onlyChanged ? changedLods() : [];
+    if (onlyChanged && !changed.length) return;
+    const live = units().filter(u => u.status === 'reduced' && hasLods(u));
+    const count = onlyChanged ? changed.length : live.length;
+    const which = onlyChanged ? ` (${changed.map(m => `${pretty(m.race)} ${moduleShort(m.module)} ${lodLabel(m.selected_lod)}`).join(', ')})` : '';
+    const ok = await confirmDialog({
+      title: onlyChanged ? `Re-review the changed LODs of ${card.title || pretty(card.name)}?` : `Queue the label review of ${card.title || pretty(card.name)}?`,
+      confirm: onlyChanged ? 'Re-review changed LODs' : 'Queue label review',
+      lines: [`${count} unit${count === 1 ? '' : 's'} at the LODs shown${which}: prepare (Blender renders), Sonnet judges, then the label edits are written.`,
+        'Your own saved edits always win. Nothing is approved and no LOD changes. A queued review can be cancelled in the Queue tab.'] });
+    if (!ok || reviewBusy || !host.isCurrent()) return;
+    reviewBusy = true;
+    drawControls();
+    try {
+      if (painting) await painter?.flush();          // unsaved paint first: the review starts from the saved edits
+      await writes.catch(() => {});                  // and from the LOD picks on screen
+      const units = onlyChanged ? changed.map(m => ({ race: m.race, module: m.module, lod: m.selected_lod })) : undefined;
+      const result = await api.labelReview(item.name, units);
+      if (result?.label_review) item.label_review = result.label_review;
+      toast('Label review queued', { ms: 2500 });
+    } catch (error) {
+      toast(`Label review not queued: ${error.message}`);
+    } finally {
+      reviewBusy = false;
+    }
+    await pollItem();
+  }
+
+  /** The units the Colour LODs button works on: the selected race's reduced units (`wholeSet`: every race of the set). `quiet`: no queued / running ones. */
+  function colourTargets(quiet = false, wholeSet = false) {
+    return units().filter(u => u.status === 'reduced' && hasLods(u) && (wholeSet || u.race === sel.race)
+      && !(quiet && ['queued', 'running'].includes(u.colour_lod?.state)));
+  }
+
+  /** "Colour LODs: running 1 / queued 2 / failed 1 (human male outfit: error)" or null when nothing is going on (item.colour_lod + the units'). */
+  function colourNote() {
+    const summary = item?.colour_lod;
+    if (!summary || (!summary.queued && !summary.running && !summary.failed)) return null;
+    const parts = [summary.running ? `running ${summary.running}` : null, summary.queued ? `queued ${summary.queued}` : null,
+      summary.failed ? `failed ${summary.failed}` : null].filter(Boolean);
+    const failedUnits = units().filter(u => u.colour_lod?.state === 'failed');
+    const failedText = failedUnits.map(u => `${pretty(u.race)} ${moduleShort(u.module)}${u.colour_lod.error ? `: ${String(u.colour_lod.error).slice(-160)}` : ''}`).join('; ');
+    const live = units().filter(u => u.colour_lod?.state === 'running').map(u => u.colour_lod.step).filter(Boolean);
+    return h('div', { class: summary.failed && !summary.running && !summary.queued ? 'warn error' : 'drop-line', dataset: { colour: parts.join(' / ') } },
+      `Colour LODs: ${parts.join(' / ')}`, live.length ? ` (${live.join(', ')})` : '', failedText ? ` - ${failedText}` : '',
+      ' · cancel or retry them in the Queue tab');
+  }
+
+  /** The Colour LODs button: confirm, then one task per unit. The dialog lists the units; the tick (on by default, user 2026-11-29) makes it every race of the set. */
+  async function queueColour() {
+    if (colourBusy || !item?.colour_lod?.can_queue) return;
+    const title = card.title || pretty(card.name);
+    let whole = true;                                    // every race by default (user 2026-11-29); untick for the selected race only
+    const list = h('div', { class: 'colour-units' });
+    const draw = () => {
+      const targets = colourTargets(false, whole);
+      const rebuilt = targets.filter(u => (u.colour_lod?.levels || []).length);
+      list.replaceChildren(h('p', { text: `${targets.length} unit${targets.length === 1 ? '' : 's'}: ${targets.map(u => `${pretty(u.race)} ${moduleShort(u.module)}`).join(', ')}.` }),
+        rebuilt.length ? h('p', { class: 'warn', text: `Already has colour levels, they will be rebuilt and the paint on them set aside: ${rebuilt.map(u => `${pretty(u.race)} ${moduleShort(u.module)}`).join(', ')}.` }) : null);
+    };
+    const tick = h('input', { type: 'checkbox', checked: true, onchange: () => { whole = tick.checked; draw(); } });
+    draw();
+    const ok = await confirmDialog({
+      title: `Make colour LODs for ${title}?`, confirm: 'Make colour LODs',
+      lines: ['Makes the colour-guided levels 0.8C, 0.4C, 0.2C and 0.1C beside the existing LODs (same error as 0.8% / 0.4% / 0.2% / 0.1%, but the geometry follows the garment colour borders).',
+        'A background task per unit, one at a time; it can take several minutes each. The standard LODs stay. Nothing is approved and no LOD pick changes.'],
+      content: h('div', null, list, h('label', null, tick, ' every race of the set (not just the selected race)')) });
+    if (!ok || colourBusy || !host.isCurrent()) return;
+    const targets = colourTargets(false, whole);
+    if (!targets.length) return;
+    colourBusy = true;
+    drawControls();
+    try {
+      await writes.catch(() => {});
+      const result = await api.colourLods(item.name, targets.map(u => ({ race: u.race, module: u.module })));
+      if (result?.skipped?.length) toast(`Skipped: ${result.skipped.map(s => `${pretty(s.race)} ${moduleShort(s.module)} (${s.reason})`).join('; ')}`, { ms: 5000 });
+      toast(`Colour LODs queued for ${result?.queued?.length ?? targets.length} unit${(result?.queued?.length ?? targets.length) === 1 ? '' : 's'}`, { ms: 2500 });
+    } catch (error) {
+      toast(`Colour LODs not queued: ${error.message}`);
+    } finally {
+      colourBusy = false;
+    }
+    await pollItem();
   }
 
   /** Why Approve is not possible, or null. The server checks the same (and answers 400 with the missing units). */
@@ -197,6 +685,18 @@ export async function showModel3d(modal, host) {
     const unit = current();
     const lod = lodSelect.value;
     const url = unit?.lods?.[lod]?.url;
+    if (painting && url) {
+      setMessage(null);
+      await painter.load({ itemId: item.id, race: unit.race, module: unit.module, job: unit.job, lod, url, locked: isLocked(), mirror: mirrorOf(unit) });
+      if (mine === shown) schedulePrefetch();
+      return;
+    }
+    if (painting) {                       // nothing to paint on this unit: back to the viewer
+      painting = false;
+      wrap.classList.remove('painting');
+      painter?.hide();
+      paintToggle.input.checked = false;
+    }
     if (!url) {
       viewer.clear();
       setMessage(unit ? `${pretty(unit.race)} · ${pretty(unit.module)}: ${unit.status}${unit.error ? ' - ' + unit.error : ''}` : noModelMessage());
@@ -204,8 +704,20 @@ export async function showModel3d(modal, host) {
     }
     setMessage('Loading...');
     try {
-      const result = await viewer.load(url, { view: viewer.hasModel ? null : carry.view });
+      // saved paint (label edits) shows in the plain viewer too (user 2026-11-28), not only in Paint mode
+      // and a mirrored outfit unit is shown mirrored, with that paint (user 2026-11-29)
+      const edits = unit?.label_edits?.[lod];
+      const mirror = mirrorOf(unit);
+      prefetchGlb(url);                   // the GLB comes in while the label edits are read (both usually cached already)
+      const info = (edits && edits.faces) || mirror ? await infoFor(unit, lod).catch(() => null) : null;
+      if (mine !== shown) return;
+      const onLoaded = info && info.job === unit.job ? gltf => {
+        if (mirror && applyMirrorView(gltf, info, mirror)) return;
+        if (!info.stale) applyLabelEdits(gltf, info);
+      } : null;
+      const result = await viewer.load(url, { view: viewer.hasModel ? null : carry.view, onLoaded });
       if (mine === shown && result.applied) setMessage(null);
+      if (mine === shown) schedulePrefetch();
     } catch (error) {
       if (mine === shown) setMessage(`Model not loaded: ${error.message}`);
     }
@@ -219,6 +731,35 @@ export async function showModel3d(modal, host) {
     carry.module = sel.module;
     storage.set('3d.race', sel.race);
     storage.set('3d.module', sel.module);
+    show();
+  }
+
+  // ---- paint mode -----------------------------------------------------------------------------------------
+  /** The painter saved: the unit's edit counts show in the bottom bar and the grid without a reload. */
+  function paintSaved(saved) {
+    const unit = units().find(u => u.race === saved.race && u.module === saved.module && u.job === saved.job);
+    if (unit) {
+      unit.label_edits = { ...(unit.label_edits || {}), [saved.lod]: { faces: saved.faces, marks: saved.marks, updated_at: saved.updated_at } };
+      fetchInfo(unit, saved.lod).catch(() => {});   // the cached answer is out of date now: read the saved edits again in the background
+    }
+    if (host.isCurrent()) { drawControls(); drawGrid(); }
+  }
+
+  function setPainting(on) {
+    if (on && !hasLods(current())) on = false;
+    painting = on;
+    carry.paint = on;
+    paintToggle.input.checked = on;
+    wrap.classList.toggle('painting', on);
+    if (on) {
+      painter ??= createPainter(wrap, { onSaved: paintSaved, onExit: () => setPainting(false), info: painterInfo });
+      painter.show();
+    } else if (painter) {
+      const saving = painter.flush();
+      painter.hide();
+      Promise.resolve(saving).catch(() => {}).finally(() => show());   // the viewer then shows what was just saved
+      return;
+    }
     show();
   }
 
@@ -256,6 +797,76 @@ export async function showModel3d(modal, host) {
       await failed(error, 'LOD');
       return false;
     }
+  }
+
+  /** Save the Mirror choice of `unit` ({side, snap, hand_join?} | null), optimistic like a LOD pick; `before` = what to go back to when refused. */
+  async function saveMirror(unit, choice, before = unit.mirror ?? null) {
+    unit.mirror = choice;
+    try {
+      await enqueue(async () => {
+        const result = await api.mirror({ id: item.id, race: unit.race, module: unit.module, job: unit.job, rev: item.rev,
+          mirror: choice?.side ?? 'none', ...(choice ? { snap: choice.snap } : {}),
+          ...(choice?.side === 'left' ? { hand_join: choice.hand_join ?? HAND_JOIN_DEFAULT } : {}) });
+        syncRev(result);
+        if (unit.mirror === choice) unit.mirror = result.mirror ?? null;     // the server's rounding of the snap
+      });
+      return true;
+    } catch (error) {
+      unit.mirror = before;
+      await failed(error, 'Mirror');
+      return false;
+    }
+  }
+
+  /** None / Left / Right: the model switches at once, the choice is saved behind it (an approved set: nothing changes). */
+  async function setMirrorSide(side) {
+    const unit = current();
+    if (!unit || unit.module !== 'outfit' || isLocked()) return;
+    const now = mirrorOf(unit);
+    if ((now?.side ?? 'none') === side) return;
+    if (now?.side === 'left') handPick.set(keyOf(unit), now.hand_join ?? HAND_JOIN_DEFAULT);       // (remembered for when Left comes back)
+    const join = handPick.get(keyOf(unit)) ?? HAND_JOIN_DEFAULT;
+    const choice = side === 'none' ? null : { side, snap: now?.snap ?? SNAP_DEFAULT,
+      ...(side === 'left' && join !== HAND_JOIN_DEFAULT ? { hand_join: join } : {}) };
+    const saving = saveMirror(unit, choice, now);
+    show();
+    if (!(await saving) && host.isCurrent()) show();
+  }
+
+  /** Mirrored / Wrist / Elbow (Left only): the same choice with another hand join, saved and shown at once. */
+  async function setHandJoin(join) {
+    const unit = current();
+    const now = mirrorOf(unit);
+    if (!unit || now?.side !== 'left' || isLocked() || (now.hand_join ?? HAND_JOIN_DEFAULT) === join) return;
+    const { hand_join: _old, ...rest } = now;
+    handPick.set(keyOf(unit), join);
+    const saving = saveMirror(unit, join === HAND_JOIN_DEFAULT ? rest : { ...rest, hand_join: join }, now);
+    if (painting) painter?.setMirror(unit.mirror);
+    show();
+    if (!(await saving) && host.isCurrent()) show();
+  }
+
+  /** The slider moves: preview only (live in Paint; the plain viewer waits for the release). */
+  function previewSnap(value) {
+    const unit = current();
+    const now = mirrorOf(unit);
+    if (!now || isLocked()) return;
+    if (snapBefore === undefined) snapBefore = now;
+    unit.mirror = { ...now, snap: value };
+    snapValue.textContent = `${value.toFixed(1)} %`;
+    if (painting) painter?.setMirror(unit.mirror);
+  }
+
+  /** The slider is released: save the value and show it. */
+  async function commitSnap(value) {
+    const unit = current();
+    const now = mirrorOf(unit);
+    const before = snapBefore === undefined ? now : snapBefore;
+    snapBefore = undefined;
+    if (!now || isLocked()) return;
+    const saving = saveMirror(unit, { ...now, snap: value }, before);
+    show();
+    if (!(await saving) && host.isCurrent()) show();
   }
 
   async function setLod(lod) {
@@ -316,7 +927,7 @@ export async function showModel3d(modal, host) {
 
   async function reload() {
     try {
-      item = await api.item(card.id);
+      item = adopt(await api.item(card.id));
       if (host.isCurrent()) { pick(); show(); drawBadges(); drawBuild(); watch(); }
     } catch (error) {
       toast(`Reload failed: ${error.message}`);
@@ -354,7 +965,7 @@ export async function showModel3d(modal, host) {
   }
 
   /** What the confirmation shows (and what Approve sends back): the conversion (job) and LOD of every live unit. */
-  const shownUnits = () => Object.fromEntries(liveUnits().map(u => [keyOf(u), { job: u.job, lod: u.lod, saved: !!u.lod_saved }]));
+  const shownUnits = () => Object.fromEntries(liveUnits().map(u => [keyOf(u), { job: u.job, lod: u.lod, saved: !!u.lod_saved, mirror: mirrorSpec(mirrorOf(u)) }]));
 
   /** Differences between two shown maps: [{key, text}] (a unit's LOD, its conversion, a unit that appeared or went). */
   function diffShown(before, now) {
@@ -366,6 +977,7 @@ export async function showModel3d(modal, host) {
       const parts = [];
       if (a.lod !== b.lod) parts.push(`LOD ${lodLabel(a.lod)} -> ${lodLabel(b.lod)}`);
       if (a.job !== b.job) parts.push(`conversion ${shortJob(a.job)} -> ${shortJob(b.job)}`);
+      if ((a.mirror ?? null) !== (b.mirror ?? null)) parts.push(`mirror ${a.mirror ?? 'none'} -> ${b.mirror ?? 'none'}`);
       if (parts.length) out.push({ key, text: `${key}: ${parts.join(', ')}` });
     }
     return out;
@@ -387,7 +999,8 @@ export async function showModel3d(modal, host) {
       const ready = unit && hasLods(unit);
       const cls = [unit && !unit.lod_saved && 'unsaved', changed.has(keyOf({ race, module })) && 'changed'].filter(Boolean).join(' ');
       return h('td', { class: cls, title: ready ? `conversion ${unit.job}${unit.lod_saved ? '' : ' - LOD not saved yet: it is saved with the approval'}` : '' },
-        ready ? [lodLabel(unit.lod) + (unit.lod_saved ? '' : ' *'), h('small', { class: 'job', text: shortJob(unit.job) })] : '-');
+        ready ? [lodLabel(unit.lod) + (unit.lod_saved ? '' : ' *'), h('small', { class: 'job', text: shortJob(unit.job) }),
+          mirrorOf(unit) ? h('small', { class: 'mirror', text: `mirror ${mirrorOf(unit).side}${handText(mirrorOf(unit))} · snap ${Number(mirrorOf(unit).snap).toFixed(1)} %` }) : null] : '-');
     })));
     const box = h('div', { class: 'confirm-box' },
       h('h3', { text: `Approve ${card.title || pretty(card.name)}?` }),
@@ -433,7 +1046,8 @@ export async function showModel3d(modal, host) {
       if (confirm !== mine) return;
       const drift = diffShown(mine.shown, shownUnits());
       if (drift.length) { renderConfirm(drift); return; }    // what the cells show changed behind the dialog: look again
-      const sent = Object.fromEntries(Object.entries(mine.shown).map(([key, v]) => [key, { job: v.job, lod: v.lod }]));
+      // (`mirror` = the choice shown, 'left:1.0' | null: the server refuses the approval when the unit's saved choice is another one)
+      const sent = Object.fromEntries(Object.entries(mine.shown).map(([key, v]) => [key, { job: v.job, lod: v.lod, mirror: v.mirror ?? null }]));
       const lods = Object.fromEntries(Object.entries(mine.shown).filter(([, v]) => !v.saved).map(([key, v]) => [key, v.lod]));
       const result = await api.action(item.id, 'approve', { rev: item.rev, args: { lods, units: sent } });
       done = true;
@@ -462,7 +1076,7 @@ export async function showModel3d(modal, host) {
   /** The server says the set changed since the confirmation was drawn: reload it and show the confirmation again with the differences. */
   async function changedUnderDialog(old, error) {
     try {
-      item = await api.item(card.id);
+      item = adopt(await api.item(card.id));
     } catch (reloadError) {
       closeConfirm();
       toast(`Reload failed: ${reloadError.message}`);
@@ -513,7 +1127,8 @@ export async function showModel3d(modal, host) {
     if (working.length) {
       nodes.push(h('div', { class: 'build-working', text: working.map(u => {
         const b = buildOf(u);
-        return `${pretty(u.race)} ${moduleShort(u.module)}: ${b.task?.state === 'stalled' ? 'stalled' : b.status}${b.task?.elapsed != null ? ` ${Math.round(b.task.elapsed)}s` : ''}`;
+        const ps = b.post_select?.status === 'running' ? ` (post-select: ${b.post_select.step || 'running'})` : '';
+        return `${pretty(u.race)} ${moduleShort(u.module)}: ${b.task?.state === 'stalled' ? 'stalled' : b.status}${ps}${b.task?.elapsed != null ? ` ${Math.round(b.task.elapsed)}s` : ''}`;
       }).join(' · ') }));
     }
     buildPanel.replaceChildren(...nodes);
@@ -527,17 +1142,32 @@ export async function showModel3d(modal, host) {
     try {
       const fresh = await api.item(card.id);
       if (!host.isCurrent()) return;
-      item = fresh;
+      item = adopt(fresh);
       drawBadges();
       drawControls();
       drawGrid();
+      drawNotes();
       drawBuild();
+      const state = item.label_review?.state ?? null;
+      if (reviewSeen === 'running' && (state === 'done' || state === 'failed')) {
+        toast(state === 'done' ? 'Label review done: the edits are in Paint' : `Label review failed: ${item.label_review.error || 'see the summary'}`, { ms: 6000 });
+        if (painting && painter && !painter.dirty) reloadPaint();   // the written edits show at once (unsaved paint is never dropped)
+      }
+      reviewSeen = state;
+      const colour = item.colour_lod;
+      const colourBusyNow = !!(colour && (colour.queued || colour.running));
+      if (colourSeen && !colourBusyNow) {
+        toast(colour?.failed ? 'Colour LODs failed: see the note above or the Queue tab' : 'Colour LODs done: the 0.8C / 0.4C / 0.2C / 0.1C levels are in the LOD menu', { ms: 6000 });
+      }
+      colourSeen = colourBusyNow ? 'busy' : null;
     } catch { /* the next poll tries again */ }
     watch();
   }
 
   function watch() {
-    const busy = !!item?.decisions?.lod_approval && item?.stage === '3d' && liveUnits().some(u => !built(u));
+    const reviewing = ['queued', 'running'].includes(item?.label_review?.state);    // a label review: the note follows its step
+    const colouring = !!(item?.colour_lod && (item.colour_lod.queued || item.colour_lod.running));    // colour LODs: the note follows the tasks
+    const busy = reviewing || colouring || (!!item?.decisions?.lod_approval && item?.stage === '3d' && liveUnits().some(u => !built(u)));
     if (busy && !timer) timer = setInterval(pollItem, 2000);
     if (!busy && timer) { clearInterval(timer); timer = null; }
   }
@@ -548,6 +1178,7 @@ export async function showModel3d(modal, host) {
       else if (event.key === 'Enter' || event.key.toLowerCase() === 'a') return mutationKey(event, doApprove);   // a fresh press, never a repeat
       return true;                          // nothing else (arrows, other shortcuts) reaches the dialog while the confirmation is open
     }
+    if (event.key === 'Tab') { event.preventDefault(); setPainting(!painting); return true; }   // Blender's Edit Mode key
     if (event.key.toLowerCase() === 'a' && !isLocked()) return mutationKey(event, askApprove);   // opens the confirmation once per press
     return false;
   });
@@ -557,17 +1188,22 @@ export async function showModel3d(modal, host) {
     carry.view = viewer.hasModel ? viewer.getView() : carry.view;
     clearInterval(timer);
     timer = null;
+    clearTimeout(prefetchTimer);
+    prefetchGen++;               // a running prefetch stops after its current file
     viewer.dispose();
+    painter?.dispose();          // saves unsaved label edits first
   });
   modal.setBadges([badge(card.stage || tab), ...(card.badges || []).map(b => badge(b.text, b.tone))]);
   setMessage('Loading...');
   try {
-    item = await api.item(card.id);
+    item = adopt(await api.item(card.id));
   } catch (error) {
     if (host.isCurrent()) setMessage(`Details not available: ${error.message}`);
     return;
   }
   if (!host.isCurrent()) return;
+  reviewSeen = item.label_review?.state ?? null;
+  colourSeen = item.colour_lod && (item.colour_lod.queued || item.colour_lod.running) ? 'busy' : null;
   pick();
   drawGrid();
   drawBuild();
@@ -578,5 +1214,5 @@ export async function showModel3d(modal, host) {
     setMessage(noModelMessage());
     return;
   }
-  show();
+  if (carry.paint) setPainting(true); else show();
 }

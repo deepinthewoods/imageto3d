@@ -31,6 +31,11 @@ Opt-in feature label pass (`--feature-labels SPEC` / `params['label_hook']`, fea
 colour, chain-mail ring centres get their own role or are removed. It runs on the final high-poly labels right before the cut field
 is built; without it nothing changes. feature_labels.npz (label_old / label_new per face + the pass's arrays) and feature_labels.json
 are written beside labels.npz, whose `label` is then the label after the pass.
+
+User label edits (`--label-edits FILE` / `params['label_override']`, label_edits.py; post_select.py, 2026-11-27): the faces the user
+repainted on a chosen LOD are mapped to these high-poly faces and override their final labels (base <-> garment allowed), after the
+feature pass and before the cut field; labels.npz then carries them, label_edits_hp.npz lists the changed faces, wearcut.json
+`label_edits` the numbers.
 """
 import argparse
 import json
@@ -50,6 +55,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import face_labels as fl  # noqa: E402
+import lod_levels  # noqa: E402
 import segment_first as sf  # noqa: E402
 import symmetry as sym  # noqa: E402
 import wearcut_rules as R  # noqa: E402
@@ -981,6 +987,7 @@ def run(prep_dir, out_dir, module, palette, plane, levels=('0p4', '0p2', '0p1'),
     Returns the result dict (`fallback`: a reason when the wearable must not be used, e.g. an outfit with no separable footwear)."""
     params = dict(params or {})
     hook = params.pop('label_hook', P['label_hook'])      # scoped to this run, never left in P
+    override = params.pop('label_override', None)        # the user's LOD label edits (label_edits.make_override); scoped like the hook
     if params:
         P.update(params)
     clock = Clock()
@@ -1051,6 +1058,15 @@ def run(prep_dir, out_dir, module, palette, plane, levels=('0p4', '0p2', '0p1'),
         if lab.shape != lab_pre.shape or ((lab_pre == 0) & (lab != 0)).any():
             raise ValueError('label hook must return one label per face and never turn base faces into garment')
         field_sigma_pct = hook_res.get('params', {}).get('sigma_pct', field_sigma_pct)
+    # the user's label edits of a chosen LOD (post_select.py), transferred to these high-poly faces: applied last, so every face the user did
+    # not paint keeps exactly the labels above; unlike the feature hook it may turn base into garment and back (sources stay as they were)
+    edit_res = None
+    if override is not None:
+        edit_res = override(dict(v=v, f=f, lab=lab.copy(), pal=pal, out_dir=out_dir))
+        new_lab = np.asarray(edit_res['lab'], lab.dtype)
+        if new_lab.shape != lab.shape:
+            raise ValueError('label override must return one label per face')
+        lab = new_lab
     src_hp = face_sources(lab_pre, own_arg, pooled_arg, pi, cat, bare_cost >= 1., off_flip, riser)
     clock.lap('C_labels')
     bin_ = (lab > 0).astype(np.float64)
@@ -1094,6 +1110,8 @@ def run(prep_dir, out_dir, module, palette, plane, levels=('0p4', '0p2', '0p1'),
     if hook is None:                                  # a plain re-run must not leave a feature pass's files behind
         for stale in ('feature_labels.npz', 'feature_labels.json'):
             (out_dir / stale).unlink(missing_ok=True)
+    if edit_res is not None:
+        result['label_edits'] = jsonable(edit_res.get('info') or {})
     if hook_res is not None:
         result['feature_labels'] = {'spec': getattr(hook, 'spec', None), **jsonable(hook_res.get('summary') or {})}
         np.savez_compressed(out_dir / 'feature_labels.npz', label_old=lab_pre.astype(np.int8), label_new=lab.astype(np.int8),
@@ -1127,7 +1145,7 @@ def run(prep_dir, out_dir, module, palette, plane, levels=('0p4', '0p2', '0p1'),
     # ---- reduce at each level
     flaps = {'min_height': P['flap_min_height'] * H, 'passes': P['flap_passes']} if P['flaps'] else None
     for lv in levels:
-        frac = dict(LEVELS)[lv]
+        frac = lod_levels.fraction(lv)
         t0 = time.monotonic()
         pieces, rinfo = [], {}
         if pair is None:
@@ -1183,11 +1201,16 @@ def main(argv=None):
     ap.add_argument('--keep-flaps', action='store_true')
     ap.add_argument('--feature-labels', metavar='SPEC', help='opt-in label pass on the high-poly labels before the cut: studs | rings:secondary | rings:void '
                     '(feature_hooks.py; writes feature_labels.npz / .json beside labels.npz)')
+    ap.add_argument('--label-edits', metavar='FILE', help="the user's label edits of a chosen LOD (<module>/reduced/label_edits/lod_<lv>.json, "
+                    'label_edits.py): transferred to the final high-poly labels before the cut (writes label_edits_hp.npz)')
     a = ap.parse_args(argv)
     params = {}
     if a.feature_labels:
         import feature_hooks
         params['label_hook'] = feature_hooks.make_hook(a.feature_labels)
+    if a.label_edits:
+        import label_edits
+        params['label_override'] = label_edits.make_override(a.label_edits)
     if a.pool_mode:
         params['pool_mode'] = a.pool_mode
     if a.sigma is not None:

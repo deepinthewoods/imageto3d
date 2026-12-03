@@ -1833,6 +1833,22 @@ class SeleniumRodin:
                 raise Stop(f'Export checkbox {label!r} did not become {wanted}')
 
     def export_glb(self, out_dir, config):
+        """Set the Pack options, click Download, wait for the file and place it (place_glb): (path, panel text). The two halves
+        are export_begin / export_poll, which the multi-tab lane (lane.py) calls itself so that a download in one tab does not
+        block the other tabs; this method is their serial form, step for step what it was before the split (2026-11-27)."""
+        state = self.export_begin(config)
+        deadline = time.monotonic() + config.get('download_timeout_s', 900)
+        while time.monotonic() < deadline:
+            fresh = self.export_poll(state)
+            if fresh is not None:
+                target, self.export_adopted = place_glb(fresh, Path(out_dir))
+                return target, state['panel_text']
+            time.sleep(3)
+        raise TimeoutError('Download not found; resume to download again without regenerating')
+
+    def export_begin(self, config):
+        """Select the export options in the Pack panel and click Download. Returns the state export_poll needs:
+        {panel_text, before (the names in the download folder before the click), started}."""
         wf = self.wf
         pack = wf.scope(self.driver, wf.PACK)
         if pack is None:
@@ -1859,26 +1875,28 @@ class SeleniumRodin:
         before = {p.name for p in self.downloads.iterdir()}
         started = time.time()
         wf.exact(pack, 'Download').click()
-        deadline = time.monotonic() + config.get('download_timeout_s', 900)
-        while time.monotonic() < deadline:
-            # Firefox leaves an empty <name>.glb placeholder next to <name>.<rand>.glb.part until the download
-            # ends (live: 42 MB), so wait until no .part file remains and the file is non-empty and stable.
-            # Firefox renames those files while we look, so a file listed a moment ago may be gone (2026-10-27 crash).
-            # Only this click's .part counts: one left by an interrupted earlier collect never finishes
-            # (2026-10-27: a finished re-download sat beside a stale .part until the timeout).
-            pending = [p for p in self.downloads.iterdir() if p.name not in before
-                       and p.name.endswith(('.part', '.crdownload'))]
-            fresh = [p for p in self.downloads.iterdir() if p.name not in before
-                     and not p.name.endswith(('.part', '.crdownload')) and (st := stat_or_none(p))
-                     and st.st_size > 0 and st.st_mtime >= started - 1]
-            if fresh and not pending:
-                size = st.st_size if (st := stat_or_none(fresh[0])) else -1
-                time.sleep(3)
-                if (st := stat_or_none(fresh[0])) and st.st_size == size:
-                    target, self.export_adopted = place_glb(fresh[0], Path(out_dir))
-                    return target, panel_text
+        return {'panel_text': panel_text, 'before': before, 'started': started}
+
+    def export_poll(self, state):
+        """One look at the download folder after export_begin: the finished file (complete, non-empty, size stable over 3 s),
+        else None."""
+        before, started = state['before'], state['started']
+        # Firefox leaves an empty <name>.glb placeholder next to <name>.<rand>.glb.part until the download
+        # ends (live: 42 MB), so wait until no .part file remains and the file is non-empty and stable.
+        # Firefox renames those files while we look, so a file listed a moment ago may be gone (2026-10-27 crash).
+        # Only this click's .part counts: one left by an interrupted earlier collect never finishes
+        # (2026-10-27: a finished re-download sat beside a stale .part until the timeout).
+        pending = [p for p in self.downloads.iterdir() if p.name not in before
+                   and p.name.endswith(('.part', '.crdownload'))]
+        fresh = [p for p in self.downloads.iterdir() if p.name not in before
+                 and not p.name.endswith(('.part', '.crdownload')) and (st := stat_or_none(p))
+                 and st.st_size > 0 and st.st_mtime >= started - 1]
+        if fresh and not pending:
+            size = st.st_size if (st := stat_or_none(fresh[0])) else -1
             time.sleep(3)
-        raise TimeoutError('Download not found; resume to download again without regenerating')
+            if (st := stat_or_none(fresh[0])) and st.st_size == size:
+                return fresh[0]
+        return None
 
 
 EXPORT_STAGING = '.export_staging_'    # <out_dir>/.export_staging_<pid>_<random>/: where a ZIP is extracted before placing

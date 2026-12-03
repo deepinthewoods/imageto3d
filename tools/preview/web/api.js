@@ -2,7 +2,18 @@
 // under us (another tab, the pipeline): the conflict handler refreshes state and tells the user, and the caller
 // gets an ApiError with status 409 (and the server's current item, when it sent one) so it can reload its view.
 
-const token = document.querySelector('meta[name="v2-token"]')?.content ?? '';
+let token = document.querySelector('meta[name="v2-token"]')?.content ?? '';
+
+/** The app makes a new token at every start: after a restart a write is refused (403) until the page is reloaded, which lost unsaved work
+ *  (user 2026-11-28). Read the current token from a fresh index.html (same origin only, so no other site can) and let the caller retry once. */
+async function renewToken() {
+  try {
+    const html = await (await fetch('/', { cache: 'no-store' })).text();
+    const fresh = new DOMParser().parseFromString(html, 'text/html').querySelector('meta[name="v2-token"]')?.content;
+    if (fresh && fresh !== token) { token = fresh; return true; }
+  } catch { /* server down: the original error stands */ }
+  return false;
+}
 const BASE = '/api/v2';
 
 export class ApiError extends Error {
@@ -32,7 +43,8 @@ function url(path, query) {
   return out.pathname + out.search;
 }
 
-async function request(path, { method = 'GET', query, json, blob, quiet = false } = {}) {
+async function request(path, options = {}, renewed = false) {
+  const { method = 'GET', query, json, blob, quiet = false } = options;
   const headers = {};
   let body;
   if (method !== 'GET') headers['X-Token'] = token;
@@ -52,6 +64,9 @@ async function request(path, { method = 'GET', query, json, blob, quiet = false 
   const text = await response.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+  if (response.status === 403 && method !== 'GET' && !renewed && /token/i.test(data?.error || '') && await renewToken()) {
+    return request(path, options, true);       // the app was restarted: same request with the new token
+  }
   if (!response.ok) {
     const error = new ApiError(data?.error || `HTTP ${response.status}`, response.status, data);
     if (error.conflict && !quiet) conflictHandler?.(error);   // quiet: the caller shows the 409's own message (the service manager's "off")
@@ -70,6 +85,13 @@ export const api = {
   lod: body => request('/lod', { method: 'POST', json: body }),
   /** Set an Amount: {id, race, group: outfit|body|limbs, value: 0..100, rev}. */
   amount: body => request('/amount', { method: 'POST', json: body }),
+  shoes: body => request('/shoes', { method: 'POST', json: body }),
+  /** The Fit glove hands checkbox of one race of an armour set (Aligned, user 2026-12-01): {id, race, on: true|false, rev}. */
+  handFit: body => request('/hand_fit', { method: 'POST', json: body }),
+  /** The Fit boot feet checkbox of one race (with legs) of an armour set (Aligned, user 2026-12-01): {id, race, on: true|false, rev}. */
+  footFit: body => request('/foot_fit', { method: 'POST', json: body }),
+  /** The Mirror choice of one outfit unit (3D modal, user 2026-11-29): {id, race, module, job, rev, mirror: none|left|right, snap?: % of the height, hand_join?: mirrored|wrist|elbow (Left only)}. */
+  mirror: body => request('/mirror', { method: 'POST', json: body }),
   /** Published layer builds of a race (and the race's bare layers) for the donor dropdowns and the Mix tab. */
   layers: race => request('/layers', { query: { race } }),
   queue: () => request('/queue'),
@@ -80,5 +102,15 @@ export const api = {
    * routed to the global conflict handler (it would toast "Changed elsewhere"): the caller shows the server's message.
    */
   queuePost: body => request('/queue', { method: 'POST', json: body, quiet: true }),
+  /**
+   * Queue the automatic label review of a set in the 3D stage (3D dialog). A refusal (400) carries the reason. `units` = [{race, module, lod}]
+   * reviews only those (Re-review changed LODs, user 2026-11-29); without it the whole set.
+   */
+  colourLods: (set, units) => request('/queue', { method: 'POST', json: { op: 'colour_lod', set, ...(units ? { units } : {}) }, quiet: true }),
+  labelReview: (set, units) => request('/queue', { method: 'POST', json: { op: 'label_review', set, ...(units ? { units } : {}) }, quiet: true }),
+  /** Face label edits of a reduced LOD (3D modal paint mode): {id, race, module, lod} -> roles, triangle counts, GLB sha256, saved edits. */
+  labelEdits: query => request('/label_edits', { query }),
+  /** Save them: {id, race, module, lod, job, source_sha256, base_updated_at, faces, marks}. A 409 (glb / changed / job / locked) is the caller's to word. */
+  saveLabelEdits: body => request('/label_edits', { method: 'POST', json: body, quiet: true }),
   thumbnail: (glbUrl, blob) => request('/thumbnail', { method: 'POST', query: { url: glbUrl }, blob }),
 };

@@ -49,6 +49,7 @@ spec = importlib.util.spec_from_file_location('layers_build', args[args.index('-
 lb = importlib.util.module_from_spec(spec)
 sys.modules['layers_build'] = lb
 spec.loader.exec_module(lb)
+contract = lb.CONTRACT
 
 
 def layer_glb(tag, morph):
@@ -71,18 +72,38 @@ if args[0] == 'bare':
     fp, tag, lod = lb.fingerprint_bare(race), 'bare', None
     slots = lb.required_slots('bare', race)
     kind, ident = 'bare', 'bare:' + race
+    optional, shoes, fit, foot, inside, split = [], None, None, None, None, None
 else:
     module = pathlib.Path(args[1]).resolve()
     lod = args[args.index('--lod') + 1]
     race, kind = module.parts[-2], module.name
     target, out = f'{race}/{kind}', pathlib.Path(args[args.index('--out') + 1])
     fp, tag = lb.fingerprint_module(module, lod), lod
-    slots = lb.required_slots(kind, race)
     ident = lb._rel(module)
+    try:
+        slots, may = lb.required_slots(kind, race), lb.optional_slots(kind, race)
+    except ValueError:              # a made-up race of a queue test (no game body cache): the old single-layer contract, which needs none
+        slots, may, contract = lb.required_slots(kind, race, 1), [], None
+    # an outfit: its shoes (optional slots) unless the control file says this unit is barefoot; `shoes` = the builder's default choice
+    shoes = (cfg.get('shoes') or {}).get(f'{race}/{kind}', {'join': 'ankle', 'barefoot': False, 'reason': 'a shoe (fake)'}) if may and kind == 'outfit' else None
+    optional = sorted(may) if shoes and not shoes.get('barefoot') else []
+    # a gauntlet build: the hand-fitted glove pair (Fit glove hands, user 2026-12-01) and metrics.hand_fit only when `hand_fit` of the control file names this unit
+    fit = (cfg.get('hand_fit') or {}).get(f'{race}/{kind}') if kind == 'right_gauntlet_boot' and contract else None
+    # ... and the foot-fitted boot pair (Fit boot feet) with metrics.foot_fit, when `foot_fit` of the control file names this unit
+    foot = (cfg.get('foot_fit') or {}).get(f'{race}/{kind}') if kind == 'right_gauntlet_boot' and contract else None
+    # the inside curves (metrics.inside, user 2026-12-02: the automatic Amount) when `inside` of the control file names this unit
+    inside = (cfg.get('inside') or {}).get(f'{race}/{kind}')
+    # the shoulder split (metrics.shoulders / inside_shoulders, user 2026-12-03) when `shoulders` of the control file names this unit:
+    # {'region': {slot: stats}, 'inside': {slot: curve}}
+    split = (cfg.get('shoulders') or {}).get(f'{race}/{kind}')
+    if fit or foot:
+        optional = ((['lower_arm_handfit.l', 'lower_arm_handfit.r'] if fit and fit.get('status') == 'ok' else [])
+                    + (['lower_leg_footfit.l', 'lower_leg_footfit.r'] if foot and foot.get('status') == 'ok' else []))
 runs_file = ctl.parent / ('runs-' + hashlib.sha1((target + str(args[1])).encode()).hexdigest()[:10])
 runs = int(runs_file.read_text()) + 1 if runs_file.exists() else 1
 runs_file.write_text(str(runs))
 mode = cfg.get(target, cfg.get('default', 'ok'))
+mode = mode if isinstance(mode, str) else 'ok'
 print('fake build', target, 'mode', mode, 'run', runs, flush=True)
 
 
@@ -125,18 +146,27 @@ if ptr_file.exists() and json.loads(ptr_file.read_text()).get('build_id') == bui
     sys.exit(0)
 (out / build_id).mkdir(parents=True, exist_ok=True)
 entries = {}
-for slot in slots:
+for slot in slots + optional:
     data = layer_glb(build_id + '/' + slot, kind != 'bare')
     (out / build_id / (slot + '.glb')).write_bytes(data)
     (out / build_id / (slot + '.json')).write_text('{}')
     entries[slot] = {'glb': f'{build_id}/{slot}.glb', 'json': f'{build_id}/{slot}.json', 'faces': 1, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
-record = {'build_id': build_id, 'fingerprint': fp, 'lod': lod, 'status': 'ok', 'kind': kind, 'race': race, 'warnings': [], 'metrics': {'wall_crossings_left': 0},
-          'module': ident, 'required': slots, 'slots': entries}
+record = {'build_id': build_id, 'fingerprint': fp, 'lod': lod, 'status': 'ok', 'kind': kind, 'race': race, 'warnings': [],
+          'metrics': {'wall_crossings_left': 0} | ({'shoes': shoes} if shoes else {}) | ({'hand_fit': fit} if fit else {}) | ({'foot_fit': foot} if foot else {})
+                     | ({'inside': inside} if inside else {})
+                     | ({'shoulders': split['region'], 'inside_shoulders': split.get('inside') or {}} if split else {}),
+          'module': ident, 'required': slots, 'optional': optional, 'slots': entries} | ({'contract': contract} if contract else {})
 (out / build_id / 'build.json').write_text(json.dumps(record))
 ptr_file.write_text(json.dumps(record))
 print(json.dumps({'status': 'ok', 'build_id': build_id}), flush=True)
 '''
-BARE_SLOTS = ['head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r']
+BARE_SLOTS = ['head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r']   # (foot.*: the Barefoot option of the ankle join)
+OUTFIT_SLOTS = ['outfit', 'outfit_above_ankle', 'outfit_above_knee']                                              # an outfit on a body with legs
+SHOE_SLOTS = ['foot.l', 'foot.r', 'lower_leg.l', 'lower_leg.r']                                                   # its shoes at the ankle / knee join
+HAND_FIT_SLOTS = ['lower_arm_handfit.l', 'lower_arm_handfit.r']                                                  # a gauntlet build's optional hand-fitted gloves
+FOOT_FIT_SLOTS = ['lower_leg_footfit.l', 'lower_leg_footfit.r']                                                  # ... and foot-fitted boots
+GAUNTLET_SLOTS = ['lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r']
+ARMOUR = ('body_armor', 'right_gauntlet_boot')
 
 
 class Phase3Case(V2Case):
@@ -202,7 +232,7 @@ class Phase3Case(V2Case):
             build_id = f'bare-{fp[:12]}{suffix}'
             (out / build_id).mkdir(parents=True, exist_ok=True)
             record = {'build_id': build_id, 'fingerprint': fp, 'status': 'ok', 'kind': 'bare', 'race': race, 'module': f'bare:{race}', 'lod': None,
-                      'required': BARE_SLOTS, 'slots': {s: write_slot(out / build_id, build_id, s, morph=False) for s in BARE_SLOTS}}
+                      'contract': 2, 'required': BARE_SLOTS, 'slots': {s: write_slot(out / build_id, build_id, s, morph=False) for s in BARE_SLOTS}}
             (out / build_id / 'build.json').write_text(json.dumps(record))
             (out / 'current_bare.json').write_text(json.dumps(record))
 
@@ -219,7 +249,8 @@ class Phase3Case(V2Case):
     def fake_argv(self, task):
         """The REAL dispatcher command (Orchestrator.default_argv on this root: --out included) with the fake builder in place of build.py."""
         argv = orchestrator.Orchestrator.default_argv(types.SimpleNamespace(root=self.root), task)
-        self.assertEqual(argv[1], str(orchestrator.BUILD_PY))
+        # a layers task runs post_select.py (same `module` argument shape as build.py), a bare task build.py
+        self.assertEqual(argv[1], str(orchestrator.POST_SELECT_PY if task['lane'] == 'layers' else orchestrator.BUILD_PY))
         return [argv[0], str(self.fake)] + argv[2:] + ['--ctl', str(self.ctl), '--build-py', str(builds.BUILD_PY)]
 
     def control(self, **modes):
@@ -280,8 +311,8 @@ class Phase3Case(V2Case):
     def aligned_args(self, name='s', amount=None, **override):
         """What the Aligned client sends: every unit's published build id, every race's bare build id, the full amount map."""
         item = self.item(name)
-        groups = ('body', 'limbs') if item['kind'] == 'armour' else ('outfit',)
-        full = {r: {g: (item['decisions']['amount'].get(r) or {}).get(g, 100) for g in groups} for r in item['races']}
+        groups = ('body', 'limbs') if item['kind'] == 'armour' else ('outfit', 'shoes')
+        full = {r: {g: (item['decisions']['amount'].get(r) or {}).get(g, 0) for g in groups} for r in item['races']}
         for race, values in (amount or {}).items():
             full.setdefault(race, {}).update(values)
         args = {'builds': {k: v['build_id'] for k, v in item['builds'].items()}, 'bare': {r: v['build_id'] for r, v in item['bare_builds'].items()},
@@ -1010,8 +1041,9 @@ class ApprovalTests(Phase3Case):
         status, body = post()
         self.assertEqual((status, body['rev'], body['amount']), (200, 2, {'human_male': {'outfit': 50}}))
         for bad in ({'group': 'body'}, {'group': 'limbs'}, {'value': -1}, {'value': 101}, {'value': 5.5}, {'value': True}, {'value': '5'}, {'race': 'elf_male'},
-                    {'group': 7}, {'value': None}):
+                    {'group': 7}):            # (value null is the reset to the automatic Amount since 2026-12-02: AutoAmountTests)
             self.assertEqual(post(**bad)[0], 400, bad)
+        self.assertEqual(self.post('/api/v2/amount', {'id': 'set:s', 'race': 'human_male', 'group': 'outfit', 'rev': self.item()['rev']})[0], 400)  # no value
         self.assertEqual(post(rev=0)[0], 409)
         status, body = post()                                                              # the same value: nothing written
         self.assertEqual((status, body['rev']), (200, 2))
@@ -1030,6 +1062,145 @@ class ApprovalTests(Phase3Case):
         self.assertEqual(self.post('/api/v2/amount', body | {'rev': 2, 'group': 'limbs', 'value': 25})[0], 200)
         self.assertEqual(self.post('/api/v2/amount', body | {'rev': 3, 'group': 'outfit'})[0], 400)           # armour has no `outfit`
         self.assertEqual(self.item('a')['decisions']['amount'], {'human_male': {'body': 40, 'limbs': 25}})
+
+    # ------------------------------------------------------------------------------------------------ outfit shoes (user 2026-11-28)
+    def shoes_post(self, name='s', **body):
+        return self.post('/api/v2/shoes', {'id': f'set:{name}', 'race': 'human_male', 'join': 'knee', 'source': 'own', 'rev': self.item(name)['rev']} | body)
+
+    def test_outfit_builds_carry_both_joins_the_shoes_and_the_auto_pick(self):
+        self.control(shoes={'dwarf_male/outfit': {'join': 'ankle', 'barefoot': True, 'reason': 'barefoot: only 0 % of the right foot is garment'},
+                            'human_male/outfit': {'join': 'knee', 'barefoot': False, 'reason': 'a boot: its colour (secondary) rises 50 % of the way up the shin'}})
+        orch, _ = self.approve_and_build()
+        item = self.item()
+        self.assertEqual(item['stage'], 'aligned', {k: (v['status'], v['error']) for k, v in item['builds'].items()})
+        self.assertEqual(sorted(item['builds']['human_male/outfit']['slots']), sorted(OUTFIT_SLOTS + SHOE_SLOTS))
+        self.assertEqual(sorted(item['builds']['dwarf_male/outfit']['slots']), sorted(OUTFIT_SLOTS))               # barefoot: no shoe layers
+        self.assertEqual(sorted(item['bare']['human_male']), sorted(BARE_SLOTS))
+        human, dwarf = item['shoes']['human_male'], item['shoes']['dwarf_male']
+        self.assertEqual(human['joins'], {'knee': {'outfit': True, 'own': True}, 'ankle': {'outfit': True, 'own': True}})
+        self.assertEqual((human['auto']['join'], human['auto']['source'], human['saved'], human['choice']), ('knee', 'own', None, {'join': 'knee', 'source': 'own'}))
+        self.assertIn('a boot', human['auto']['reason'])                                                       # the tooltip
+        self.assertEqual(dwarf['joins'], {'knee': {'outfit': True, 'own': False}, 'ankle': {'outfit': True, 'own': False}})
+        self.assertEqual((dwarf['auto']['source'], dwarf['choice']), ('bare', {'join': 'ankle', 'source': 'bare'}))
+        # GET /api/v2/layers: the shoes are their own Amount group and every outfit row carries the set's shown choice
+        self.assertEqual(self.post('/api/v2/amount', {'id': 'set:s', 'race': 'human_male', 'group': 'shoes', 'value': 30, 'rev': item['rev']})[0], 200)
+        self.assertEqual(self.post('/api/v2/amount', {'id': 'set:s', 'race': 'human_male', 'group': 'outfit', 'value': 70, 'rev': self.item()['rev']})[0], 200)
+        rows = {r['slot']: r for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == 's'}
+        self.assertEqual(sorted(rows), sorted(OUTFIT_SLOTS + SHOE_SLOTS))
+        self.assertEqual({rows[s]['amount'] for s in SHOE_SLOTS}, {30})
+        self.assertEqual({rows[s]['amount'] for s in OUTFIT_SLOTS}, {70})
+        self.assertEqual({json.dumps(r['shoes'], sort_keys=True) for r in rows.values()}, {json.dumps({'join': 'knee', 'source': 'own'})})
+        self.assertEqual(self.item()['decisions']['amount'], {'human_male': {'shoes': 30, 'outfit': 70}})
+
+    def test_shoes_choice_is_saved_like_an_amount(self):
+        orch, _ = self.approve_and_build()
+        rev = self.item()['rev']
+        self.assertEqual(self.item()['shoes']['human_male']['choice'], {'join': 'ankle', 'source': 'own'})          # the fake builder's default
+        status, body = self.shoes_post()
+        self.assertEqual((status, body['rev'], body['shoes'], body['stage']), (200, rev + 1, {'human_male': {'join': 'knee', 'source': 'own'}}, 'aligned'))
+        self.assertEqual((body['state']['saved'], body['state']['choice'], body['state']['auto']['join']),
+                         ({'join': 'knee', 'source': 'own'}, {'join': 'knee', 'source': 'own'}, 'ankle'))
+        status, body = self.shoes_post()                                                       # the same value: nothing written
+        self.assertEqual((status, body['rev']), (200, rev + 1))
+        self.assertEqual(self.shoes_post(rev=0)[0], 409)                                         # the optimistic rev, as for the amounts
+        self.assertEqual(self.shoes_post(source='bare', join='ankle')[1]['shoes']['human_male'], {'join': 'ankle', 'source': 'bare'})
+        for bad in ({'join': 'shin'}, {'source': 'other'}, {'source': 'set:'}, {'source': 7}, {'race': 'elf_male'}, {'race': 7}, {'source': 'set:nope'},
+                    {'source': 'set:s'}, {'join': 'knee', 'source': None}):
+            self.assertEqual(self.shoes_post(**bad)[0], 400, bad)
+        self.assertEqual(self.post('/api/v2/shoes', {'id': 'set:s', 'race': 'human_male', 'join': 'knee', 'source': 'own'})[0], 400)          # rev required
+        self.assertEqual(self.post('/api/v2/shoes', {'id': 'set:nope', 'race': 'human_male', 'join': 'knee', 'source': 'own', 'rev': 1})[0], 404)
+        self.assertEqual(self.post('/api/v2/shoes', {'id': 'set:s', 'race': 'human_male', 'join': 'knee', 'source': 'own', 'rev': 1}, token=False)[0], 403)
+        data = json.loads((self.root / 'models/s/pipeline_v2.json').read_text())
+        self.assertEqual((data['shoes'], data['history'][-1]['action']), ({'human_male': {'join': 'ankle', 'source': 'bare'}}, 'shoes'))
+        # join null: back to the automatic default
+        status, body = self.shoes_post(join=None, source=None)
+        self.assertEqual((status, body['shoes'], body['state']['saved'], body['state']['choice']), (200, {}, None, {'join': 'ankle', 'source': 'own'}))
+        # another outfit's shoes of the same race at the same join
+        orch2, _ = self.approve_and_build('o2')
+        status, body = self.shoes_post(source='set:o2')
+        self.assertEqual((status, body['shoes']['human_male']), (200, {'join': 'knee', 'source': 'set:o2'}), body)
+        # an armour set has no shoes choice; neither has an outfit before its 3D approval
+        self.full_set('a', 'j1', ('body_armor', 'right_gauntlet_boot'))
+        self.assertEqual(self.approve('a', 0)[0], 200)
+        self.assertEqual(self.shoes_post('a')[0], 400)
+        self.full_set('u', 'j1', ('outfit',))
+        self.assertEqual(self.shoes_post('u')[0], 400)
+
+    def test_shoes_are_sent_with_approve_and_written_to_ready_json(self):
+        orch, _ = self.approve_and_build()
+        orch2, _ = self.approve_and_build('o2')
+        self.assertEqual(self.shoes_post(source='set:o2', join='ankle')[0], 200)
+        args, rev = self.aligned_args(amount={'human_male': {'shoes': 40}})
+        item = self.item()
+        shown = {race: state['choice'] for race, state in item['shoes'].items()}
+        self.assertEqual(shown, {'human_male': {'join': 'ankle', 'source': 'set:o2'}, 'dwarf_male': {'join': 'ankle', 'source': 'own'}})
+        # the races with shoes must be the displayed ones (409 changed); a choice that is not built is a 400
+        status, body = self.act('set:s', 'approve', rev=rev, args=args | {'shoes': {'human_male': shown['human_male']}})
+        self.assertEqual((status, body['code']), (409, 'changed'))
+        for bad in ({'join': 'knee', 'source': 'set:nope'}, {'join': 'hip', 'source': 'own'}, {'join': 'knee'}):
+            self.assertEqual(self.act('set:s', 'approve', rev=rev, args=args | {'shoes': shown | {'dwarf_male': bad}})[0], 400, bad)
+        status, body = self.act('set:s', 'approve', rev=rev, args=args | {'shoes': shown | {'dwarf_male': {'join': 'knee', 'source': 'bare'}}})
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/s/ready.json').read_text())
+        human, dwarf = ready['races']['human_male'], ready['races']['dwarf_male']
+        self.assertEqual(human['amount'], {'outfit': 0, 'shoes': 40})
+        self.assertEqual({k: human['shoes'][k] for k in ('join', 'source', 'outfit_slot', 'slots')},
+                         {'join': 'ankle', 'source': 'set:o2', 'outfit_slot': 'outfit_above_ankle', 'slots': ['foot.l', 'foot.r']})
+        donor = human['shoes']['donor']
+        self.assertEqual((donor['set'], donor['job'], donor['lod'], donor['build_id']), ('o2', 'j1', '0p2', self.item('o2')['builds']['human_male/outfit']['build_id']))
+        for slot, rec in donor['slots'].items():
+            path = self.root / rec['glb']
+            self.assertTrue(rec['glb'].startswith(f'models/o2/j1/human_male/outfit/layers/{donor["build_id"]}/{slot}'), rec['glb'])
+            self.assertEqual(rec['sha256'], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(dwarf['shoes'], {'join': 'knee', 'source': 'bare', 'outfit_slot': 'outfit_above_knee', 'slots': ['lower_leg.l', 'lower_leg.r']})
+        self.assertTrue(all((self.root / ready['bare']['dwarf_male'] / f'{slot}.glb').is_file() for slot in dwarf['shoes']['slots']))
+        self.assertIn('outfit_above_knee', dwarf['units']['outfit']['slots'])
+        data = json.loads((self.root / 'models/s/pipeline_v2.json').read_text())
+        want = {'human_male': {'join': 'ankle', 'source': 'set:o2'}, 'dwarf_male': {'join': 'knee', 'source': 'bare'}}
+        self.assertEqual((data['aligned_approval']['shoes'], data['shoes']), (want, want))                    # frozen, and saved like the amounts
+        self.assertEqual(data['aligned_approval']['amount']['human_male'], {'outfit': 0, 'shoes': 40})
+        # Completed shows the approved combination; a later change is flagged until it is approved again
+        item = self.item()
+        self.assertEqual((item['stage'], item['decisions']['aligned_approval']['shoes']), ('completed', want))
+        self.assertEqual(self.shoes_post(join='ankle', source='own')[0], 200)
+        card = self.get('/api/v2/state')[1]['tabs']['completed'][0]
+        self.assertIn('shoes changed since approval', [b['text'] for b in card['badges']])
+        status, body = self.approve_aligned()                                                # no args.shoes: the saved choice, else the default
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        data = json.loads((self.root / 'models/s/pipeline_v2.json').read_text())
+        self.assertEqual(data['aligned_approval']['shoes'], want | {'human_male': {'join': 'ankle', 'source': 'own'}})
+        self.assertNotIn('donor', json.loads((self.root / 'models/s/ready.json').read_text())['races']['human_male']['shoes'])
+
+    def test_a_build_from_before_the_shoe_joins_is_the_single_outfit_layer(self):
+        """Contract 1 (no `contract` key, slot map {outfit}): still a valid publication; no shoes control, the approval and ready.json as before."""
+        self.sets_ready()
+        self.assertEqual(self.approve('s', 0)[0], 200)
+        for race in RACES:
+            record = self.publish_current('s', 'j1', race, 'outfit')
+            self.assertNotIn('contract', record)
+        self.build_bare(*RACES)
+        item = self.item()
+        self.assertEqual((item['stage'], item['shoes']), ('aligned', {}))
+        self.assertEqual({k: (v['status'], sorted(v['slots'])) for k, v in item['builds'].items()}, {f'{r}/outfit': ('published', ['outfit']) for r in RACES})
+        self.assertEqual(self.shoes_post()[0], 400)                                              # nothing to choose until it is rebuilt
+        args, rev = self.aligned_args()
+        self.assertEqual(self.act('set:s', 'approve', rev=rev, args=args | {'shoes': {'human_male': {'join': 'ankle', 'source': 'own'}}})[1]['code'], 'changed')
+        status, body = self.act('set:s', 'approve', rev=rev, args=args | {'shoes': {}})
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/s/ready.json').read_text())
+        self.assertNotIn('shoes', ready['races']['human_male'])
+        self.assertEqual(sorted(ready['races']['human_male']['units']['outfit']['slots']), ['outfit'])
+        self.assertNotIn('shoes', json.loads((self.root / 'models/s/pipeline_v2.json').read_text())['aligned_approval'])
+        # an old pipeline_v2.json without the `shoes` key reads as "no saved choice"; a malformed one is unreadable, never replaced
+        path = self.root / 'models/s/pipeline_v2.json'
+        data = json.loads(path.read_text())
+        del data['shoes']
+        path.write_text(json.dumps(data))
+        catalog.invalidate()
+        self.assertEqual((self.item()['decisions']['shoes'], self.item()['error']), ({}, None))
+        path.write_text(json.dumps(data | {'shoes': {'human_male': {'join': 'hip', 'source': 'own'}}}))
+        catalog.invalidate()
+        self.assertIn('shoes.human_male', self.item()['error'])
 
     def test_aligned_approve_ready_json_completed_and_unapprove(self):
         orch, _ = self.approve_and_build('a', ('body_armor', 'right_gauntlet_boot'))
@@ -1436,10 +1607,10 @@ class EndpointTests(Phase3Case):
         self.assertEqual(sorted(data['bare']), sorted(BARE_SLOTS))
         rows = {(r['set'], r['module'], r['slot']): r for r in data['layers']}
         self.assertEqual(len(rows), 6)
-        self.assertEqual(rows[('a', 'body_armor', 'torso')]['amount'], 100)
+        self.assertEqual(rows[('a', 'body_armor', 'torso')]['amount'], 0)
         self.assertEqual(rows[('a', 'right_gauntlet_boot', 'lower_arm.r')]['amount'], 40)
         self.assertEqual(rows[('a', 'right_gauntlet_boot', 'lower_leg.l')]['amount'], 40)
-        self.assertEqual(rows[('o', 'outfit', 'outfit')]['amount'], 100)
+        self.assertEqual(rows[('o', 'outfit', 'outfit')]['amount'], 0)
         row = rows[('a', 'body_armor', 'torso')]
         self.assertEqual((row['stage'], row['kind'], row['title'], row['build_id']), ('aligned', 'armour', 'a', '0p2-fp0'))
         self.assertEqual(rows[('o', 'outfit', 'outfit')]['stage'], '3d')
@@ -2310,6 +2481,746 @@ class Phase4ReviewTests(Phase3Case):
         self.assertNotIn(q.by_key('receipt-repair')['state'], taskqueue.ACTIVE)       # settled from its receipt once the builder is gone
         # a receipt whose builder is gone is still skipped by a rebuild
         self.assertEqual(orch.repair_queue()['adopted'], 0)
+
+
+# ======================================================================================================================== Fit glove hands
+
+class HandFitTests(Phase3Case):
+    """The per-race Fit glove hands checkbox of an armour set in Aligned (user 2026-12-01; DESIGN_PHASE3.md section I): saved like the Shoes choice
+    (pipeline_v2.json `hand_fit`, an explicit true / false; absent = on whenever the build has the pair, user 2026-12-02), frozen by the Aligned
+    approval (`aligned_approval.hand_fit`, ready.json `races.<race>.hand_fit`).
+    The builder (tools/layers) publishes the optional slot pair `lower_arm_handfit.l/.r` of a gauntlet build; until its optional_slots names them
+    the tests make the app's contract check allow them (a no-op once the builder does)."""
+    FIT = {'status': 'ok', 'reason': None, 'angle_deg': 12.5, 'capped': False, 'tip_offset_mm': 3.0, 'centre_offset_mm_before': 9.0,
+           'centre_offset_mm_after': 2.0, 'stations': 5}
+
+    def setUp(self):
+        super().setUp()
+        lb = builds.lb()
+        real = lb.optional_slots
+
+        def optional_slots(kind, race, contract=lb.CONTRACT):
+            out = list(real(kind, race, contract))
+            return out + [s for s in HAND_FIT_SLOTS if s not in out] if kind == 'right_gauntlet_boot' and contract >= 2 else out
+        patch = mock.patch.object(lb, 'optional_slots', optional_slots)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def item(self, name='a'):                                                                        # (these tests work on the armour set `a`)
+        return super().item(name)
+
+    def armour(self, name='a', human=True, dwarf=None):
+        """An armour set built through the fake builder: human_male with the hand-fitted pair (`human`: its metrics.hand_fit, or None for a build
+        without it), dwarf_male as `dwarf` says (None: no pair, no metric)."""
+        fit = {}
+        if human:
+            fit['human_male/right_gauntlet_boot'] = human if isinstance(human, dict) else self.FIT
+        if dwarf:
+            fit['dwarf_male/right_gauntlet_boot'] = dwarf
+        self.control(hand_fit=fit)
+        orch, _ = self.approve_and_build(name, ARMOUR)
+        item = self.item(name)
+        self.assertEqual(item['stage'], 'aligned', {k: (v['status'], v['error']) for k, v in item['builds'].items()})
+        return orch
+
+    def fit_post(self, name='a', **body):
+        return self.post('/api/v2/hand_fit', {'id': f'set:{name}', 'race': 'human_male', 'on': True, 'rev': self.item(name)['rev']} | body)
+
+    def approve_fit(self, name='a', fit=None, **override):
+        args, rev = self.aligned_args(name)
+        if fit is not None:
+            args['hand_fit'] = fit
+        return self.act(f'set:{name}', 'approve', rev=rev, args=args | override)
+
+    def test_a_build_with_the_pair_offers_the_checkbox_and_the_layers_are_marked_as_variants(self):
+        self.armour(dwarf={'status': 'skipped', 'reason': 'the hand is already aligned (fake)'})
+        item = self.item('a')
+        human, dwarf = item['hand_fit']['human_male'], item['hand_fit']['dwarf_male']
+        self.assertEqual(sorted(item['builds']['human_male/right_gauntlet_boot']['slots']), sorted(GAUNTLET_SLOTS + HAND_FIT_SLOTS))
+        self.assertEqual(sorted(item['builds']['dwarf_male/right_gauntlet_boot']['slots']), sorted(GAUNTLET_SLOTS))          # skipped: no pair
+        # on by default (user 2026-12-02) where the build has the pair: nothing is saved
+        self.assertEqual((human['on'], human['saved'], human['frozen'], human['available'], human['status'], human['angle_deg'], human['capped']),
+                         (True, None, None, True, 'ok', 12.5, False))
+        self.assertEqual(human['slots'], {'lower_arm.r': 'lower_arm_handfit.r', 'lower_arm.l': 'lower_arm_handfit.l'})
+        self.assertEqual((dwarf['on'], dwarf['saved'], dwarf['available'], dwarf['status'], dwarf['reason'], dwarf['slots']),
+                         (False, None, False, 'skipped', 'the hand is already aligned (fake)', {}))
+        # an outfit set has no such control; neither has a set before its 3D approval
+        self.assertEqual(self.item('a')['shoes'], {})
+        self.sets_ready('o')
+        self.assertEqual(self.item('o')['hand_fit'], {})
+        # GET /api/v2/layers lists the pair as VARIANTS of lower_arm.l/.r (Amount group limbs), never as glove sets of their own
+        self.assertEqual(self.post('/api/v2/amount', {'id': 'set:a', 'race': 'human_male', 'group': 'limbs', 'value': 35, 'rev': item['rev']})[0], 200)
+        rows = {r['slot']: r for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == 'a'}
+        self.assertEqual(sorted(rows), sorted(['torso'] + GAUNTLET_SLOTS + HAND_FIT_SLOTS))
+        self.assertEqual({s: rows[s]['variant_of'] for s in HAND_FIT_SLOTS}, {'lower_arm_handfit.l': 'lower_arm.l', 'lower_arm_handfit.r': 'lower_arm.r'})
+        self.assertTrue(all('variant_of' not in rows[s] for s in ['torso'] + GAUNTLET_SLOTS))
+        self.assertEqual({rows[s]['amount'] for s in HAND_FIT_SLOTS + ['lower_arm.l', 'lower_arm.r']}, {35})
+        self.assertEqual((catalog.slot_group('armour', 'lower_arm_handfit.r'), catalog.slot_group('armour', 'lower_arm_handfit.l')), ('limbs', 'limbs'))
+
+    def test_the_choice_is_saved_like_the_shoes(self):
+        self.armour()
+        rev = self.item()['rev']
+        status, body = self.fit_post()
+        self.assertEqual((status, body['rev'], body['hand_fit'], body['stage']), (200, rev + 1, {'human_male': True}, 'aligned'))
+        self.assertEqual((body['state']['on'], body['state']['available'], body['state']['angle_deg']), (True, True, 12.5))
+        self.assertEqual(self.item()['hand_fit']['human_male']['on'], True)
+        status, body = self.fit_post()                                                           # the same value: nothing written
+        self.assertEqual((status, body['rev']), (200, rev + 1))
+        self.assertEqual(self.fit_post(rev=0)[0], 409)                                           # the optimistic rev, as for the amounts
+        status, body = self.fit_post(on=False)
+        self.assertEqual((status, body['rev'], body['hand_fit']), (200, rev + 2, {'human_male': False}))   # off = an explicit false (absent = on)
+        self.assertEqual((body['state']['on'], body['state']['saved']), (False, False))
+        status, body = self.fit_post(on=False)
+        self.assertEqual((status, body['rev']), (200, rev + 2))                                  # off again: nothing written
+        self.assertEqual(self.fit_post()[0], 200)
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['hand_fit'], data['history'][-1]['action'], data['history'][-1]['detail']), ({'human_male': True}, 'hand_fit', {'race': 'human_male', 'on': True}))
+        for bad in ({'on': 'yes'}, {'on': 1}, {'on': None}, {'race': 7}, {'race': 'elf_male'}):
+            self.assertEqual(self.fit_post(**bad)[0], 400, bad)
+        self.assertEqual(self.post('/api/v2/hand_fit', {'id': 'set:a', 'race': 'human_male', 'on': True})[0], 400)          # rev required
+        self.assertEqual(self.post('/api/v2/hand_fit', {'id': 'set:nope', 'race': 'human_male', 'on': True, 'rev': 1})[0], 404)
+        self.assertEqual(self.post('/api/v2/hand_fit', {'id': 'set:a', 'race': 'human_male', 'on': True, 'rev': 1}, token=False)[0], 403)
+        self.assertEqual(self.post('/api/v2/hand_fit', {'race': 'human_male', 'on': True, 'rev': 1})[0], 400)                 # no set
+        # `set` (the plain name) is accepted for `id`
+        self.assertEqual(self.post('/api/v2/hand_fit', {'set': 'a', 'race': 'human_male', 'on': False, 'rev': self.item()['rev']})[1]['hand_fit'], {'human_male': False})
+
+    def test_refused_for_an_outfit_before_the_3d_approval_and_without_the_pair(self):
+        self.armour()
+        # a build without the pair (the dwarf's): ON is refused with the reason, OFF is fine
+        status, body = self.fit_post(race='dwarf_male')
+        self.assertEqual(status, 400)
+        self.assertIn('rebuild', body['error'])
+        self.assertEqual(self.fit_post(race='dwarf_male', on=False)[0], 200)
+        self.assertEqual(self.item()['hand_fit']['dwarf_male']['reason'], 'rebuild to get the hand-fitted gloves')
+        # an outfit set has no gloves to fit
+        self.approve_and_build('o')
+        self.assertEqual(self.fit_post('o')[0], 400)
+        # nor has an armour set before its 3D approval
+        self.full_set('u', 'j1', ARMOUR)
+        self.assertEqual(self.fit_post('u')[0], 400)
+        self.assertEqual(self.item('u')['hand_fit'], {})
+
+    def test_approve_sends_it_and_ready_json_and_the_approval_record_it(self):
+        self.armour()
+        self.assertEqual(self.fit_post()[0], 200)
+        args, rev = self.aligned_args('a')
+        item = self.item()
+        # the displayed value must be the saved one, for every race with gloves (409 changed); a value that is not true / false is a 400
+        for wrong in ({'human_male': False, 'dwarf_male': False}, {'human_male': True}, {'human_male': True, 'dwarf_male': False, 'elf_male': False}):
+            status, body = self.act('set:a', 'approve', rev=rev, args=args | {'hand_fit': wrong})
+            self.assertEqual((status, body['code']), (409, 'changed'), wrong)
+        self.assertEqual(self.act('set:a', 'approve', rev=rev, args=args | {'hand_fit': {'human_male': 'on', 'dwarf_male': False}})[0], 400)
+        self.assertEqual(self.act('set:a', 'approve', rev=rev, args=args | {'hand_fit': [True]})[0], 400)
+        self.assertEqual(self.item()['stage'], 'aligned')
+        status, body = self.act('set:a', 'approve', rev=rev, args=args | {'hand_fit': {'human_male': True, 'dwarf_male': False}})
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/a/ready.json').read_text())
+        human, dwarf = ready['races']['human_male'], ready['races']['dwarf_male']
+        self.assertEqual(human['hand_fit'], {'on': True, 'slots': {'lower_arm.r': 'lower_arm_handfit.r', 'lower_arm.l': 'lower_arm_handfit.l'}})
+        self.assertEqual(dwarf['hand_fit'], {'on': False})
+        # the variant slots are in the unit's slot list with their digests (the plain gloves stay: the app and the exporter pick by `hand_fit`)
+        slots = human['units']['right_gauntlet_boot']['slots']
+        self.assertEqual(sorted(slots), sorted(GAUNTLET_SLOTS + HAND_FIT_SLOTS))
+        for slot in HAND_FIT_SLOTS:
+            self.assertEqual(slots[slot]['sha256'], hashlib.sha256((self.root / slots[slot]['glb']).read_bytes()).hexdigest())
+        self.assertEqual(sorted(dwarf['units']['right_gauntlet_boot']['slots']), sorted(GAUNTLET_SLOTS))
+        self.assertNotIn('hand_fit', human['units']['body_armor'])
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['aligned_approval']['hand_fit'], data['hand_fit']), ({'human_male': True, 'dwarf_male': False}, {'human_male': True}))
+        self.assertEqual(self.item()['hand_fit']['human_male']['frozen'], True)
+        self.assertEqual(self.item()['hand_fit']['dwarf_male']['frozen'], False)
+
+    def test_approve_without_the_argument_uses_the_saved_value_and_changes_are_flagged_in_completed(self):
+        self.armour()
+        status, body = self.approve_aligned('a')            # a client from before the control: the effective values (nothing saved: on where built)
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['aligned_approval']['hand_fit'], data['hand_fit']), ({'human_male': True, 'dwarf_male': False}, {}))   # (the default stays unsaved)
+        self.assertEqual(json.loads((self.root / 'models/a/ready.json').read_text())['races']['human_male']['hand_fit']['on'], True)
+        card = lambda: self.get('/api/v2/state')[1]['tabs']['completed'][0]                          # noqa: E731
+        self.assertNotIn('glove hand fit changed since approval', [b['text'] for b in card()['badges']])
+        # like the shoes and the Amount, the choice is not locked by the approval: a later change is flagged until it is approved again
+        self.assertEqual(self.fit_post(on=False)[0], 200)
+        self.assertIn('glove hand fit changed since approval', [b['text'] for b in card()['badges']])
+        item = self.item()
+        self.assertEqual((item['stage'], item['hand_fit']['human_male']['on'], item['hand_fit']['human_male']['frozen']), ('completed', False, True))
+        status, body = self.approve_aligned('a')
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        self.assertEqual(json.loads((self.root / 'models/a/ready.json').read_text())['races']['human_male']['hand_fit'], {'on': False})
+        self.assertNotIn('glove hand fit changed since approval', [b['text'] for b in card()['badges']])
+        self.assertEqual(self.item()['hand_fit']['human_male']['frozen'], False)
+        self.assertEqual(json.loads((self.root / 'models/a/pipeline_v2.json').read_text())['hand_fit'], {'human_male': False})
+
+    def test_a_saved_on_whose_build_lost_the_pair_cannot_be_approved(self):
+        self.armour()
+        self.assertEqual(self.fit_post()[0], 200)
+        # the gauntlet build is rebuilt without the pair (a build from before the feature: no pair, no metric)
+        key = 'human_male/right_gauntlet_boot'
+        module = self.root / 'models/a/j1/human_male/right_gauntlet_boot'
+        for pointer in (module / 'layers').glob('current_*.json'):
+            pointer.unlink()
+        self.publish_current('a', 'j1', 'human_male', 'right_gauntlet_boot')
+        self.build_bare('human_male', 'dwarf_male')
+        catalog.invalidate()
+        item = self.item()
+        self.assertEqual(sorted(item['builds'][key]['slots']), sorted(['lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r']))
+        state = item['hand_fit']['human_male']
+        self.assertEqual((state['on'], state['available'], state['reason']), (True, False, 'rebuild to get the hand-fitted gloves'))
+        status, body = self.approve_fit('a')                                                         # no args.hand_fit: the saved (on) value
+        self.assertEqual((status, body['code']), (409, 'changed'), body)
+        self.assertIn('rebuild', body['error'])
+        self.assertEqual(self.item()['stage'], 'aligned')
+        # an UNSAVED race whose build has no pair is simply off (the default needs the pair)
+        status, body = self.post('/api/v2/hand_fit', {'id': 'set:a', 'race': 'dwarf_male', 'on': False, 'rev': self.item()['rev']})
+        self.assertEqual(self.item()['hand_fit']['dwarf_male']['on'], False)
+        self.assertEqual(self.fit_post(on=False)[0], 200)                                           # untick: approvable again
+        status, body = self.approve_fit('a')
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        self.assertEqual(json.loads((self.root / 'models/a/ready.json').read_text())['races']['human_male']['hand_fit'], {'on': False})
+
+    def test_an_outfit_set_is_unaffected(self):
+        self.completed_set('o')
+        ready = json.loads((self.root / 'models/o/ready.json').read_text())
+        self.assertTrue(all('hand_fit' not in race for race in ready['races'].values()))
+        data = json.loads((self.root / 'models/o/pipeline_v2.json').read_text())
+        self.assertEqual((data['hand_fit'], 'hand_fit' in data['aligned_approval']), ({}, False))
+        self.assertEqual(self.approve_fit('o', fit={'human_male': False})[0], 409)                  # an outfit set has no races with gloves
+
+    def test_the_decisions_file_validates_hand_fit(self):
+        self.armour()
+        path = self.root / 'models/a/pipeline_v2.json'
+        data = json.loads(path.read_text())
+        del data['hand_fit']
+        path.write_text(json.dumps(data))                                                            # an older file without the key: nothing saved
+        catalog.invalidate()
+        self.assertEqual((self.item()['decisions']['hand_fit'], self.item()['error']), ({}, None))
+        for bad in ({'human_male': 'yes'}, {'human_male': 1}, [True]):
+            path.write_text(json.dumps(data | {'hand_fit': bad}))
+            catalog.invalidate()
+            self.assertIn('hand_fit', self.item()['error'], bad)
+        path.write_text(json.dumps(data | {'hand_fit': {'human_male': True}}))
+        catalog.invalidate()
+        self.assertEqual((self.item()['error'], self.item()['hand_fit']['human_male']['on']), (None, True))
+        path.write_text(json.dumps(data | {'hand_fit': {'human_male': False}}))                     # an explicit off (2026-12-02)
+        catalog.invalidate()
+        self.assertEqual((self.item()['error'], self.item()['hand_fit']['human_male']['on'], self.item()['hand_fit']['human_male']['saved']), (None, False, False))
+
+
+# ======================================================================================================================== Fit boot feet
+
+class FootFitTests(Phase3Case):
+    """The per-race Fit boot feet checkbox of an armour set in Aligned (user 2026-12-01; DESIGN_PHASE3.md section J): the boot counterpart of Fit glove
+    hands, saved like it (pipeline_v2.json `foot_fit`), frozen by the Aligned approval (`aligned_approval.foot_fit`, ready.json `races.<race>.foot_fit`).
+    The builder publishes the optional slot pair `lower_leg_footfit.l/.r` of a gauntlet build on a race with legs."""
+    FIT = {'status': 'ok', 'reason': None, 'yaw_deg': -4.5, 'along_mm': -12.0, 'across_mm': 5.0, 'up_mm': 3.0, 'stretch': 1.1, 'capped': ['stretch'],
+           'foot_out_pct': {'before': 34.0, 'after': 12.0}}
+
+    def item(self, name='a'):                                                                        # (these tests work on the armour set `a`)
+        return super().item(name)
+
+    def armour(self, name='a', human=True, dwarf=None, hand=None):
+        """An armour set built through the fake builder: human_male with the foot-fitted pair (`human`: its metrics.foot_fit, or None for a build
+        without it), dwarf_male as `dwarf` says (None: no pair, no metric); `hand` = the human's glove fit metrics (None: no glove pair)."""
+        foot = {}
+        if human:
+            foot['human_male/right_gauntlet_boot'] = human if isinstance(human, dict) else self.FIT
+        if dwarf:
+            foot['dwarf_male/right_gauntlet_boot'] = dwarf
+        self.control(foot_fit=foot, **({'hand_fit': {'human_male/right_gauntlet_boot': hand}} if hand else {}))
+        orch, _ = self.approve_and_build(name, ARMOUR)
+        item = self.item(name)
+        self.assertEqual(item['stage'], 'aligned', {k: (v['status'], v['error']) for k, v in item['builds'].items()})
+        return orch
+
+    def fit_post(self, name='a', **body):
+        return self.post('/api/v2/foot_fit', {'id': f'set:{name}', 'race': 'human_male', 'on': True, 'rev': self.item(name)['rev']} | body)
+
+    def approve_fit(self, name='a', fit=None, **override):
+        args, rev = self.aligned_args(name)
+        if fit is not None:
+            args['foot_fit'] = fit
+        return self.act(f'set:{name}', 'approve', rev=rev, args=args | override)
+
+    def test_a_build_with_the_pair_offers_the_checkbox_and_the_layers_are_marked_as_variants(self):
+        self.armour(dwarf={'status': 'skipped', 'reason': 'already fits: the fit would gain 0.10 mm (need 0.3)'})
+        item = self.item('a')
+        human, dwarf = item['foot_fit']['human_male'], item['foot_fit']['dwarf_male']
+        self.assertEqual(sorted(item['builds']['human_male/right_gauntlet_boot']['slots']), sorted(GAUNTLET_SLOTS + FOOT_FIT_SLOTS))
+        self.assertEqual(sorted(item['builds']['dwarf_male/right_gauntlet_boot']['slots']), sorted(GAUNTLET_SLOTS))          # skipped: no pair
+        self.assertEqual((human['on'], human['saved'], human['frozen'], human['available'], human['status']), (True, None, None, True, 'ok'))   # on by default
+        self.assertEqual((human['yaw_deg'], human['shift_mm'], human['stretch'], human['capped'], human['foot_out_pct']),
+                         (-4.5, 13.0, 1.1, ['stretch'], {'before': 34.0, 'after': 12.0}))
+        self.assertEqual(human['slots'], {'lower_leg.r': 'lower_leg_footfit.r', 'lower_leg.l': 'lower_leg_footfit.l'})
+        self.assertEqual((dwarf['on'], dwarf['available'], dwarf['status'], dwarf['reason'], dwarf['slots']),
+                         (False, False, 'skipped', 'already fits: the fit would gain 0.10 mm (need 0.3)', {}))
+        self.assertEqual((dwarf['yaw_deg'], dwarf['shift_mm'], dwarf['stretch'], dwarf['capped'], dwarf['foot_out_pct']), (None, None, None, None, None))
+        # the glove control is separate: this build has no glove pair
+        self.assertFalse(item['hand_fit']['human_male']['available'])
+        # an outfit set has no such control; neither has a set before its 3D approval
+        self.sets_ready('o')
+        self.assertEqual(self.item('o')['foot_fit'], {})
+        # GET /api/v2/layers lists the pair as VARIANTS of lower_leg.l/.r (Amount group limbs), never as boot sets of their own
+        self.assertEqual(self.post('/api/v2/amount', {'id': 'set:a', 'race': 'human_male', 'group': 'limbs', 'value': 35, 'rev': item['rev']})[0], 200)
+        rows = {r['slot']: r for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == 'a'}
+        self.assertEqual(sorted(rows), sorted(['torso'] + GAUNTLET_SLOTS + FOOT_FIT_SLOTS))
+        self.assertEqual({s: rows[s]['variant_of'] for s in FOOT_FIT_SLOTS}, {'lower_leg_footfit.l': 'lower_leg.l', 'lower_leg_footfit.r': 'lower_leg.r'})
+        self.assertTrue(all('variant_of' not in rows[s] for s in ['torso'] + GAUNTLET_SLOTS))
+        self.assertEqual({rows[s]['amount'] for s in FOOT_FIT_SLOTS + ['lower_leg.l', 'lower_leg.r']}, {35})
+        self.assertEqual((catalog.slot_group('armour', 'lower_leg_footfit.r'), catalog.slot_group('armour', 'lower_leg_footfit.l')), ('limbs', 'limbs'))
+
+    def test_the_glove_pair_and_the_boot_pair_are_independent(self):
+        self.armour(hand={'status': 'ok', 'reason': None, 'angle_deg': 12.5, 'capped': False})
+        item = self.item('a')
+        self.assertEqual(sorted(item['builds']['human_male/right_gauntlet_boot']['slots']), sorted(GAUNTLET_SLOTS + HAND_FIT_SLOTS + FOOT_FIT_SLOTS))
+        self.assertEqual((item['hand_fit']['human_male']['available'], item['foot_fit']['human_male']['available']), (True, True))
+        self.assertEqual(self.fit_post(on=False)[0], 200)
+        self.assertEqual((self.item()['hand_fit']['human_male']['on'], self.item()['foot_fit']['human_male']['on']), (True, False))
+        self.assertEqual(self.fit_post()[0], 200)
+        status, body = self.post('/api/v2/hand_fit', {'id': 'set:a', 'race': 'human_male', 'on': True, 'rev': self.item()['rev']})
+        self.assertEqual((status, body['hand_fit']), (200, {'human_male': True}))
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['hand_fit'], data['foot_fit']), ({'human_male': True}, {'human_male': True}))
+        status, body = self.approve_aligned('a')
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        human = json.loads((self.root / 'models/a/ready.json').read_text())['races']['human_male']
+        self.assertEqual(human['hand_fit']['slots'], {'lower_arm.r': 'lower_arm_handfit.r', 'lower_arm.l': 'lower_arm_handfit.l'})
+        self.assertEqual(human['foot_fit']['slots'], {'lower_leg.r': 'lower_leg_footfit.r', 'lower_leg.l': 'lower_leg_footfit.l'})
+        self.assertEqual(sorted(human['units']['right_gauntlet_boot']['slots']), sorted(GAUNTLET_SLOTS + HAND_FIT_SLOTS + FOOT_FIT_SLOTS))
+
+    def test_the_choice_is_saved_like_the_shoes(self):
+        self.armour()
+        rev = self.item()['rev']
+        status, body = self.fit_post()
+        self.assertEqual((status, body['rev'], body['foot_fit'], body['stage']), (200, rev + 1, {'human_male': True}, 'aligned'))
+        self.assertEqual((body['state']['on'], body['state']['available'], body['state']['yaw_deg']), (True, True, -4.5))
+        self.assertEqual(self.item()['foot_fit']['human_male']['on'], True)
+        self.assertEqual(self.item()['hand_fit']['human_male']['on'], False)                          # the glove choice is not touched
+        status, body = self.fit_post()                                                           # the same value: nothing written
+        self.assertEqual((status, body['rev']), (200, rev + 1))
+        self.assertEqual(self.fit_post(rev=0)[0], 409)                                           # the optimistic rev, as for the amounts
+        status, body = self.fit_post(on=False)
+        self.assertEqual((status, body['rev'], body['foot_fit']), (200, rev + 2, {'human_male': False}))   # off = an explicit false (absent = on)
+        status, body = self.fit_post(on=False)
+        self.assertEqual((status, body['rev']), (200, rev + 2))                                  # off again: nothing written
+        self.assertEqual(self.fit_post()[0], 200)
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['foot_fit'], data['hand_fit'], data['history'][-1]['action'], data['history'][-1]['detail']),
+                         ({'human_male': True}, {}, 'foot_fit', {'race': 'human_male', 'on': True}))
+        for bad in ({'on': 'yes'}, {'on': 1}, {'on': None}, {'race': 7}, {'race': 'elf_male'}):
+            self.assertEqual(self.fit_post(**bad)[0], 400, bad)
+        self.assertEqual(self.post('/api/v2/foot_fit', {'id': 'set:a', 'race': 'human_male', 'on': True})[0], 400)          # rev required
+        self.assertEqual(self.post('/api/v2/foot_fit', {'id': 'set:nope', 'race': 'human_male', 'on': True, 'rev': 1})[0], 404)
+        self.assertEqual(self.post('/api/v2/foot_fit', {'id': 'set:a', 'race': 'human_male', 'on': True, 'rev': 1}, token=False)[0], 403)
+        self.assertEqual(self.post('/api/v2/foot_fit', {'race': 'human_male', 'on': True, 'rev': 1})[0], 400)                 # no set
+        # `set` (the plain name) is accepted for `id`
+        self.assertEqual(self.post('/api/v2/foot_fit', {'set': 'a', 'race': 'human_male', 'on': False, 'rev': self.item()['rev']})[1]['foot_fit'], {'human_male': False})
+
+    def test_refused_for_an_outfit_before_the_3d_approval_without_the_pair_and_without_legs(self):
+        self.armour()
+        # a build without the pair (the dwarf's): ON is refused with the reason, OFF is fine
+        status, body = self.fit_post(race='dwarf_male')
+        self.assertEqual(status, 400)
+        self.assertIn('rebuild', body['error'])
+        self.assertEqual(self.fit_post(race='dwarf_male', on=False)[0], 200)
+        self.assertEqual(self.item()['foot_fit']['dwarf_male']['reason'], 'rebuild to get the foot-fitted boots')
+        # a race whose game body has no legs has no control at all (the gnome): no entry, 400 for either value
+        with mock.patch.object(catalog, '_race_has_legs', lambda race: race != 'dwarf_male'):
+            catalog.invalidate()
+            self.assertEqual(sorted(self.item()['foot_fit']), ['human_male'])
+            self.assertEqual(sorted(self.item()['hand_fit']), ['dwarf_male', 'human_male'])          # (the gloves are not about legs)
+            for on in (True, False):
+                status, body = self.fit_post(race='dwarf_male', on=on)
+                self.assertEqual((status, 'legs' in body['error']), (400, True), body)
+        catalog.invalidate()
+        # an outfit set has no boots to fit
+        self.approve_and_build('o')
+        self.assertEqual(self.fit_post('o')[0], 400)
+        # nor has an armour set before its 3D approval
+        self.full_set('u', 'j1', ARMOUR)
+        self.assertEqual(self.fit_post('u')[0], 400)
+        self.assertEqual(self.item('u')['foot_fit'], {})
+
+    def test_approve_sends_it_and_ready_json_and_the_approval_record_it(self):
+        self.armour()
+        self.assertEqual(self.fit_post()[0], 200)
+        args, rev = self.aligned_args('a')
+        # the displayed value must be the saved one, for every race with legs (409 changed); a value that is not true / false is a 400
+        for wrong in ({'human_male': False, 'dwarf_male': False}, {'human_male': True}, {'human_male': True, 'dwarf_male': False, 'elf_male': False}):
+            status, body = self.act('set:a', 'approve', rev=rev, args=args | {'foot_fit': wrong})
+            self.assertEqual((status, body['code']), (409, 'changed'), wrong)
+        self.assertEqual(self.act('set:a', 'approve', rev=rev, args=args | {'foot_fit': {'human_male': 'on', 'dwarf_male': False}})[0], 400)
+        self.assertEqual(self.act('set:a', 'approve', rev=rev, args=args | {'foot_fit': [True]})[0], 400)
+        self.assertEqual(self.item()['stage'], 'aligned')
+        status, body = self.act('set:a', 'approve', rev=rev, args=args | {'foot_fit': {'human_male': True, 'dwarf_male': False}})
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/a/ready.json').read_text())
+        human, dwarf = ready['races']['human_male'], ready['races']['dwarf_male']
+        self.assertEqual(human['foot_fit'], {'on': True, 'slots': {'lower_leg.r': 'lower_leg_footfit.r', 'lower_leg.l': 'lower_leg_footfit.l'}})
+        self.assertEqual(dwarf['foot_fit'], {'on': False})
+        # the variant slots are in the unit's slot list with their digests (the plain boots stay: the app and the exporter pick by `foot_fit`)
+        slots = human['units']['right_gauntlet_boot']['slots']
+        self.assertEqual(sorted(slots), sorted(GAUNTLET_SLOTS + FOOT_FIT_SLOTS))
+        for slot in FOOT_FIT_SLOTS:
+            self.assertEqual(slots[slot]['sha256'], hashlib.sha256((self.root / slots[slot]['glb']).read_bytes()).hexdigest())
+        self.assertEqual(sorted(dwarf['units']['right_gauntlet_boot']['slots']), sorted(GAUNTLET_SLOTS))
+        self.assertNotIn('foot_fit', human['units']['body_armor'])
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['aligned_approval']['foot_fit'], data['foot_fit']), ({'human_male': True, 'dwarf_male': False}, {'human_male': True}))
+        self.assertEqual(self.item()['foot_fit']['human_male']['frozen'], True)
+        self.assertEqual(self.item()['foot_fit']['dwarf_male']['frozen'], False)
+
+    def test_a_race_without_legs_is_not_part_of_the_approval(self):
+        self.armour()
+        with mock.patch.object(catalog, '_race_has_legs', lambda race: race != 'dwarf_male'):
+            catalog.invalidate()
+            args, rev = self.aligned_args('a')
+            self.assertEqual(self.act('set:a', 'approve', rev=rev, args=args | {'foot_fit': {'human_male': True, 'dwarf_male': False}})[0], 409)
+            self.assertEqual(self.act('set:a', 'approve', rev=rev, args=args | {'foot_fit': {'human_male': False}})[0], 409)   # (the default is on)
+            status, body = self.act('set:a', 'approve', rev=rev, args=args | {'foot_fit': {'human_male': True}})
+            self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+            ready = json.loads((self.root / 'models/a/ready.json').read_text())
+            self.assertEqual((ready['races']['human_male']['foot_fit']['on'], 'foot_fit' in ready['races']['dwarf_male']), (True, False))
+            data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+            self.assertEqual((data['aligned_approval']['foot_fit'], data['foot_fit']), ({'human_male': True}, {}))
+        catalog.invalidate()
+
+    def test_approve_without_the_argument_uses_the_saved_value_and_changes_are_flagged_in_completed(self):
+        self.armour()
+        status, body = self.approve_aligned('a')            # a client from before the control: the effective values (nothing saved: on where built)
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['aligned_approval']['foot_fit'], data['foot_fit']), ({'human_male': True, 'dwarf_male': False}, {}))
+        card = lambda: self.get('/api/v2/state')[1]['tabs']['completed'][0]                          # noqa: E731
+        self.assertNotIn('boot foot fit changed since approval', [b['text'] for b in card()['badges']])
+        # like the shoes and the Amount, the choice is not locked by the approval: a later change is flagged until it is approved again
+        self.assertEqual(self.fit_post(on=False)[0], 200)
+        badges = [b['text'] for b in card()['badges']]
+        self.assertIn('boot foot fit changed since approval', badges)
+        self.assertNotIn('glove hand fit changed since approval', badges)
+        item = self.item()
+        self.assertEqual((item['stage'], item['foot_fit']['human_male']['on'], item['foot_fit']['human_male']['frozen']), ('completed', False, True))
+        status, body = self.approve_aligned('a')
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        self.assertEqual(json.loads((self.root / 'models/a/ready.json').read_text())['races']['human_male']['foot_fit'], {'on': False})
+        self.assertNotIn('boot foot fit changed since approval', [b['text'] for b in card()['badges']])
+        self.assertEqual(self.item()['foot_fit']['human_male']['frozen'], False)
+
+    def test_a_saved_on_whose_build_lost_the_pair_cannot_be_approved(self):
+        self.armour()
+        self.assertEqual(self.fit_post()[0], 200)
+        # the gauntlet build is rebuilt without the pair (a build from before the feature: no pair, no metric)
+        key = 'human_male/right_gauntlet_boot'
+        module = self.root / 'models/a/j1/human_male/right_gauntlet_boot'
+        for pointer in (module / 'layers').glob('current_*.json'):
+            pointer.unlink()
+        self.publish_current('a', 'j1', 'human_male', 'right_gauntlet_boot')
+        self.build_bare('human_male', 'dwarf_male')
+        catalog.invalidate()
+        item = self.item()
+        self.assertEqual(sorted(item['builds'][key]['slots']), sorted(['lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r']))
+        state = item['foot_fit']['human_male']
+        self.assertEqual((state['on'], state['available'], state['reason']), (True, False, 'rebuild to get the foot-fitted boots'))
+        status, body = self.approve_fit('a')                                                         # no args.foot_fit: the saved (on) value
+        self.assertEqual((status, body['code']), (409, 'changed'), body)
+        self.assertIn('rebuild', body['error'])
+        self.assertEqual(self.item()['stage'], 'aligned')
+        self.assertEqual(self.fit_post(on=False)[0], 200)                                           # untick: approvable again
+        status, body = self.approve_fit('a')
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        self.assertEqual(json.loads((self.root / 'models/a/ready.json').read_text())['races']['human_male']['foot_fit'], {'on': False})
+
+    def test_an_outfit_set_is_unaffected(self):
+        self.completed_set('o')
+        ready = json.loads((self.root / 'models/o/ready.json').read_text())
+        self.assertTrue(all('foot_fit' not in race for race in ready['races'].values()))
+        data = json.loads((self.root / 'models/o/pipeline_v2.json').read_text())
+        self.assertEqual((data['foot_fit'], 'foot_fit' in data['aligned_approval']), ({}, False))
+        self.assertEqual(self.approve_fit('o', fit={'human_male': False})[0], 409)                  # an outfit set has no races with boots to fit
+
+    def test_the_decisions_file_validates_foot_fit(self):
+        self.armour()
+        path = self.root / 'models/a/pipeline_v2.json'
+        data = json.loads(path.read_text())
+        del data['foot_fit']
+        path.write_text(json.dumps(data))                                                            # an older file without the key: nothing saved
+        catalog.invalidate()
+        self.assertEqual((self.item()['decisions']['foot_fit'], self.item()['error']), ({}, None))
+        for bad in ({'human_male': 'yes'}, {'human_male': 1}, [True]):
+            path.write_text(json.dumps(data | {'foot_fit': bad}))
+            catalog.invalidate()
+            self.assertIn('foot_fit', self.item()['error'], bad)
+        path.write_text(json.dumps(data | {'foot_fit': {'human_male': True}}))
+        catalog.invalidate()
+        self.assertEqual((self.item()['error'], self.item()['foot_fit']['human_male']['on']), (None, True))
+
+
+# ======================================================================================================================== automatic Amount
+
+def inside_metric(first, area=100.0, p90=12.0, steps=21):
+    """A slot's inside metric (layers.inside_curve) whose share falls linearly from `first` at Amount 0 to 0 at Amount 100, the same at every depth."""
+    curve = [round(max(0.0, first * (1 - i / (steps - 1))), 4) for i in range(steps)]
+    return {'depth_mm': 5, 'curve': curve, 'curves': {str(d): curve for d in (0, 2, 5, 10, 15, 20, 30)}, 'p90_mm': [p90] * steps,
+            'garment_cm2': area, 'samples': 1500}
+
+
+class AutoAmountTests(Phase3Case):
+    """The automatic Amount and the worst-fit-first order (user 2026-12-02; DESIGN_PHASE3.md section K): the builds' inside curves (`metrics.inside`)
+    give an automatic Amount per race and group that is shown while nothing is saved; a saved Amount wins and `value: null` resets it; Approve freezes the
+    displayed value; `card.fit` orders the Aligned tab. The rule's constants are fixed here (AUTO_DEPTH_MM 10, AUTO_SHARE 0.05) so the numbers are exact."""
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (('AUTO_DEPTH_MM', 10), ('AUTO_SHARE', 0.05), ('FROM_FLOOR', True)):
+            patch = mock.patch.object(catalog.auto_amount, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    # human_male: torso 0.30 -> first <= 0.05 at t = 0.85 (85); gloves 0.10 -> 0.5 (50); boots 0.20 -> 0.75 (75); the hand-fitted gloves 0.25 -> 0.80 (80)
+    ARMOUR_INSIDE = {'human_male/body_armor': {'torso': inside_metric(0.30, area=300.0)},
+                     'human_male/right_gauntlet_boot': {'lower_arm.l': inside_metric(0.10), 'lower_arm.r': inside_metric(0.10),
+                                                        'lower_leg.l': inside_metric(0.20), 'lower_leg.r': inside_metric(0.20),
+                                                        'lower_arm_handfit.l': inside_metric(0.25), 'lower_arm_handfit.r': inside_metric(0.25)}}
+
+    def item(self, name='a'):                                                                        # (the armour tests work on the set `a`)
+        return super().item(name)
+
+    def armour(self, name='a', hand=True):
+        self.control(inside=self.ARMOUR_INSIDE, **({'hand_fit': {'human_male/right_gauntlet_boot': HandFitTests.FIT}} if hand else {}))
+        self.approve_and_build(name, ARMOUR)
+        item = self.item(name)
+        self.assertEqual(item['stage'], 'aligned', {k: (v['status'], v['error']) for k, v in item['builds'].items()})
+        return item
+
+    def amount_post(self, name='a', **body):
+        return self.post('/api/v2/amount', {'id': f'set:{name}', 'race': 'human_male', 'group': 'body', 'value': 70, 'rev': self.item(name)['rev']} | body)
+
+    def rows(self, name='a'):
+        return {r['slot']: r['amount'] for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == name}
+
+    def test_the_slot_rule(self):
+        aa = catalog.auto_amount
+        self.assertEqual(aa.slot_auto(inside_metric(0.30)), 85)
+        self.assertEqual(aa.slot_auto(inside_metric(0.04)), 0)                        # already fine at Amount 0
+        self.assertEqual(aa.slot_auto(inside_metric(0.0)), 0)
+        stuck = inside_metric(0.30)
+        stuck['curves'] = {k: [0.3] * 21 for k in stuck['curves']}
+        self.assertEqual(aa.slot_auto(stuck), 0)                                      # FROM_FLOOR: what the slider never moves out does not count
+        floor = inside_metric(0.30)
+        floor['curves'] = {k: [round(0.3 - 0.2 * i / 20, 4) for i in range(21)] for k in floor['curves']}     # 0.30 -> 0.10
+        self.assertEqual(aa.slot_auto(floor), 75)                                     # 0.2 * (1 - t) <= 0.05 above the floor of 0.10
+        with mock.patch.object(aa, 'FROM_FLOOR', False):
+            self.assertEqual(aa.slot_auto(stuck), 100)                                # never below the share: all the way
+            self.assertEqual(aa.slot_auto(floor), 100)
+        self.assertIsNone(aa.slot_auto({}))                                           # an old build: no curve
+        self.assertIsNone(aa.slot_auto({'curves': {'5': [0.1] * 21}}))                 # not the rule's depth
+        self.assertEqual(aa.slot_auto(inside_metric(0.30), share=0.2), 35)             # (0.3 * (1 - 0.35) = 0.195)
+        self.assertEqual(aa.group_auto({'a': inside_metric(0.1, area=100), 'b': inside_metric(0.3, area=300)}, ['a', 'b']),
+                         {'value': 85, 'share_at_0': 0.25, 'p90_at_0': 12.0, 'from_slot': 'b'})
+        self.assertIsNone(aa.group_auto({'a': inside_metric(0.1)}, ['a', 'b']))
+        self.assertEqual(aa.race_score([inside_metric(0.1, area=100), inside_metric(0.3, area=300)]), 0.25)
+        # the review score counts the share ABOVE each curve's floor (what the slider can fix), like the auto Amount; raw = the plain share at 0
+        self.assertEqual((aa.race_score([stuck]), aa.race_score([stuck], raw=True)), (0.0, 0.3))          # 30 % inside at every Amount: nothing to fix
+        self.assertEqual((aa.race_score([floor, stuck], raw=False), aa.race_score([floor, stuck], raw=True)), (0.1, 0.3))
+        with mock.patch.object(aa, 'FROM_FLOOR', False):
+            self.assertEqual(aa.race_score([floor]), 0.3)
+
+    def test_the_auto_amount_is_exposed_and_used_while_nothing_is_saved(self):
+        item = self.armour()
+        auto = item['auto_amount']
+        # Fit glove hands is on by default: the limbs group is measured on the hand-fitted gloves
+        self.assertEqual(auto['human_male']['body'], {'value': 85, 'share_at_0': 0.3, 'p90_at_0': 12.0, 'from_slot': 'torso'})
+        self.assertEqual((auto['human_male']['limbs']['value'], auto['human_male']['limbs']['from_slot']), (80, 'lower_arm_handfit.r'))
+        self.assertEqual(auto['dwarf_male'], {'body': None, 'limbs': None})              # a build without curves: rebuild for auto
+        self.assertEqual(item['auto_rule'], {'depth_mm': 10, 'share': 0.05})
+        self.assertEqual(item['fit_scores']['dwarf_male'], {'score': None, 'raw': None, 'auto': None})
+        # the race's badness: the area-weighted share at Amount 0 over every shown slot (torso 300 cm2 at 0.30, four 100 cm2 limbs at 0.25 / 0.20)
+        score = round((300 * 0.3 + 2 * 100 * 0.25 + 2 * 100 * 0.2) / 700, 4)                       # (these curves reach 0: no floor, raw = score)
+        self.assertEqual(item['fit_scores']['human_male'], {'score': score, 'raw': score, 'auto': 85})
+        # GET /api/v2/layers and the card use the shown (automatic) value
+        rows = self.rows()
+        self.assertEqual((rows['torso'], rows['lower_arm.r'], rows['lower_arm_handfit.r']), (85, 80, 80))
+        card = next(c for c in self.get('/api/v2/state')[1]['tabs']['aligned'] if c['name'] == 'a')
+        self.assertEqual((card['fit']['race'], card['fit']['auto']), ('human_male', 85))
+        self.assertIn(f'inside {round(card["fit"]["score"] * 100)}% · auto 85', [b['text'] for b in card['badges']])
+        # with the hand fit off, the plain gloves count again
+        status, _ = self.post('/api/v2/hand_fit', {'id': 'set:a', 'race': 'human_male', 'on': False, 'rev': self.item()['rev']})
+        self.assertEqual(status, 200)
+        limbs = self.item()['auto_amount']['human_male']['limbs']
+        self.assertEqual((limbs['value'], limbs['from_slot']), (75, 'lower_leg.r'))
+
+    def test_a_saved_amount_wins_and_null_resets_it_to_auto(self):
+        self.armour()
+        rev = self.item()['rev']
+        status, body = self.amount_post()
+        self.assertEqual((status, body['rev'], body['amount']['human_male']), (200, rev + 1, {'body': 70}))
+        self.assertEqual(body['auto']['body']['value'], 85)
+        self.assertEqual(self.rows()['torso'], 70)
+        status, body = self.amount_post(value=None)
+        self.assertEqual((status, body['rev'], body['amount']), (200, rev + 2, {}))           # deleted: the automatic value is shown again
+        self.assertEqual(self.rows()['torso'], 85)
+        status, body = self.amount_post(value=None)
+        self.assertEqual((status, body['rev']), (200, rev + 2))                                # nothing saved: nothing written
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['amount'], data['history'][-1]['action'], data['history'][-1]['detail']),
+                         ({}, 'amount', {'race': 'human_male', 'group': 'body', 'value': None}))
+        for bad in ('70', 101, -1, True, 7.5):
+            self.assertEqual(self.amount_post(value=bad)[0], 400, bad)
+        self.assertEqual(self.amount_post(value=None, rev=0)[0], 409)
+
+    def test_approve_freezes_the_displayed_auto_value(self):
+        self.armour()
+        # what the client shows: the automatic values (85 / 80) for the human, the default 0 for the dwarf (no curves)
+        shown = {'human_male': {'body': 85, 'limbs': 80}, 'dwarf_male': {'body': 0, 'limbs': 0}}
+        status, body = self.approve_aligned('a', amount=shown)
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/a/ready.json').read_text())
+        self.assertEqual({r: ready['races'][r]['amount'] for r in ('human_male', 'dwarf_male')}, shown)
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['aligned_approval']['amount'], data['amount']), (shown, {}))   # frozen whole; the auto values stay unsaved (auto)
+        card = lambda: next(c for c in self.get('/api/v2/state')[1]['tabs']['completed'] if c['name'] == 'a')    # noqa: E731
+        self.assertNotIn('amount changed since approval', [b['text'] for b in card()['badges']])
+        # a saved change is flagged; back to auto (= the frozen value) clears the flag again
+        self.assertEqual(self.amount_post(value=60)[0], 200)
+        self.assertIn('amount changed since approval', [b['text'] for b in card()['badges']])
+        self.assertEqual(self.amount_post(value=None)[0], 200)
+        self.assertNotIn('amount changed since approval', [b['text'] for b in card()['badges']])
+        # a displayed value that is not the automatic one (a slider moved but not saved yet) is approved AND saved
+        status, body = self.approve_aligned('a', amount={'human_male': {'body': 55, 'limbs': 80}, 'dwarf_male': {'body': 0, 'limbs': 0}})
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
+        self.assertEqual((data['aligned_approval']['amount']['human_male'], data['amount']), ({'body': 55, 'limbs': 80}, {'human_male': {'body': 55}}))
+        self.assertEqual(json.loads((self.root / 'models/a/ready.json').read_text())['races']['human_male']['amount'], {'body': 55, 'limbs': 80})
+
+    def test_an_outfit_measures_the_layer_above_the_join_and_its_own_shoes(self):
+        self.control(inside={'human_male/outfit': {'outfit': inside_metric(0.5), 'outfit_above_ankle': inside_metric(0.2), 'outfit_above_knee': inside_metric(0.6),
+                                                   'foot.l': inside_metric(0.1), 'foot.r': inside_metric(0.1),
+                                                   'lower_leg.l': inside_metric(0.3), 'lower_leg.r': inside_metric(0.3)}})
+        self.approve_and_build('o')
+        auto = self.item('o')['auto_amount']['human_male']
+        self.assertEqual((auto['outfit']['value'], auto['outfit']['from_slot'], auto['shoes']['value']), (75, 'outfit_above_ankle', 50))    # the ankle join
+        rev = self.item('o')['rev']
+        self.assertEqual(self.post('/api/v2/shoes', {'id': 'set:o', 'race': 'human_male', 'join': 'knee', 'source': 'own', 'rev': rev})[0], 200)
+        auto = self.item('o')['auto_amount']['human_male']
+        self.assertEqual((auto['outfit']['value'], auto['shoes']['value'], auto['shoes']['from_slot']), (95, 85, 'lower_leg.l'))
+        rev = self.item('o')['rev']
+        self.assertEqual(self.post('/api/v2/shoes', {'id': 'set:o', 'race': 'human_male', 'join': 'knee', 'source': 'bare', 'rev': rev})[0], 200)
+        self.assertEqual(self.item('o')['auto_amount']['human_male']['shoes'], catalog.BAREFOOT)                 # barefoot: nothing to fit
+
+    def test_the_worst_race_orders_the_sets(self):
+        info = {'fit_scores': {'human_male': {'score': 0.1, 'auto': 40}, 'dwarf_male': {'score': 0.3, 'auto': 90}, 'elf_male': {'score': None, 'auto': None}}}
+        self.assertEqual(catalog.fit_summary(info), {'score': 0.3, 'race': 'dwarf_male', 'auto': 90,
+                                                     'races': {'human_male': {'score': 0.1, 'auto': 40}, 'dwarf_male': {'score': 0.3, 'auto': 90}}})
+        self.assertIsNone(catalog.fit_summary({'fit_scores': {'human_male': {'score': None, 'auto': None}}}))
+        self.assertIsNone(catalog.fit_summary({}))
+
+
+
+class ShoulderAmountTests(Phase3Case):
+    """The Shoulders slider (user 2026-12-03; DESIGN_PHASE3.md L): a race whose shown outfit / torso layer has the 'fill_shoulders' target
+    (build.json metrics.shoulders[slot]) gets the amount group 'shoulders' with its own automatic value (metrics.inside_shoulders), save / reset,
+    approval into ready.json and the "amount changed" flag; every other race keeps exactly its kind's groups."""
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (('AUTO_DEPTH_MM', 10), ('AUTO_SHARE', 0.05), ('FROM_FLOOR', True)):
+            patch = mock.patch.object(catalog.auto_amount, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    REGION = {'target': 'fill_shoulders', 'w_mean': 0.3, 'folds': {'left': 0}}
+    OUTFIT_INSIDE = {slot: inside_metric(0.2) for slot in ('outfit', 'outfit_above_ankle', 'outfit_above_knee', 'foot.l', 'foot.r', 'lower_leg.l', 'lower_leg.r')}
+
+    def outfit(self, name='o', curve=True):
+        # human_male has the split on every outfit layer (as the builder writes it for a split race); dwarf_male has none
+        split = {'region': {s: self.REGION for s in ('outfit', 'outfit_above_ankle', 'outfit_above_knee')},
+                 'inside': {s: inside_metric(0.4, area=50.0) for s in ('outfit', 'outfit_above_ankle', 'outfit_above_knee')} if curve else {}}
+        self.control(inside={'human_male/outfit': self.OUTFIT_INSIDE, 'dwarf_male/outfit': self.OUTFIT_INSIDE}, shoulders={'human_male/outfit': split})
+        self.approve_and_build(name)
+        item = self.item(name)
+        self.assertEqual(item['stage'], 'aligned', {k: (v['status'], v['error']) for k, v in item['builds'].items()})
+        return item
+
+    def post_amount(self, name='o', **body):
+        return self.post('/api/v2/amount', {'id': f'set:{name}', 'race': 'human_male', 'group': 'shoulders', 'value': 30, 'rev': self.item(name)['rev']} | body)
+
+    def test_the_group_is_there_only_with_the_target(self):
+        item = self.outfit()
+        self.assertEqual(item['amount_groups'], {'human_male': ['outfit', 'shoes', 'shoulders'], 'dwarf_male': ['outfit', 'shoes']})
+        auto = item['auto_amount']
+        self.assertEqual(auto['human_male']['shoulders'], {'value': 90, 'share_at_0': 0.4, 'p90_at_0': 12.0, 'from_slot': 'outfit_above_ankle'})
+        self.assertEqual(auto['human_male']['outfit']['value'], 75)                       # (the rest's own curve: 0.2 -> 75)
+        self.assertNotIn('shoulders', auto['dwarf_male'])
+        # the review score counts the region's curve too (area-weighted with the rest and the shoes: 50 cm2 at 0.4, 3 x 100 cm2 at 0.2)
+        self.assertEqual(item['fit_scores']['human_male']['score'], round((50 * 0.4 + 3 * 100 * 0.2) / 350, 4))
+        self.assertEqual(item['fit_scores']['dwarf_male']['score'], 0.2)
+        # GET /api/v2/layers: the split layers carry the race's Shoulders Amount (Mix moves them with its one slider; the viewer's default)
+        rows = {r['slot']: r for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == 'o'}
+        self.assertEqual((rows['outfit_above_ankle']['amount'], rows['outfit_above_ankle']['amount_shoulders']), (75, 90))
+        self.assertNotIn('amount_shoulders', rows['foot.l'])
+        self.assertNotIn('amount_shoulders', next(r for r in self.get('/api/v2/layers?race=dwarf_male')[1]['layers'] if r['slot'] == 'outfit_above_ankle'))
+
+    def test_a_split_without_a_curve_has_the_slider_but_no_auto_value(self):
+        item = self.outfit(curve=False)
+        self.assertEqual(item['amount_groups']['human_male'], ['outfit', 'shoes', 'shoulders'])
+        self.assertIsNone(item['auto_amount']['human_male']['shoulders'])
+        self.assertIsNotNone(item['fit_scores']['human_male']['score'])                  # (a missing region curve does not void the score)
+
+    def test_save_reset_and_the_other_races(self):
+        self.outfit()
+        rev = self.item('o')['rev']
+        status, body = self.post_amount()
+        self.assertEqual((status, body['rev'], body['amount']['human_male']), (200, rev + 1, {'shoulders': 30}))
+        self.assertEqual(body['auto']['shoulders']['value'], 90)
+        rows = {r['slot']: r for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == 'o'}
+        self.assertEqual(rows['outfit_above_ankle']['amount_shoulders'], 30)
+        status, body = self.post_amount(value=None)
+        self.assertEqual((status, body['amount']), (200, {}))
+        self.assertEqual(self.post_amount(race='dwarf_male')[0], 400)                    # no split: no such group for that race
+        self.assertEqual(self.post_amount(group='elbows')[0], 400)
+
+    def test_approve_freezes_the_shoulders_into_ready_json(self):
+        self.outfit()
+        # a map without the human's shoulders (an old client) is refused; the dwarf may not send one
+        status, body = self.approve_aligned('o', amount={'human_male': {'outfit': 75, 'shoes': 0}})
+        self.assertEqual(status, 400, body)
+        status, body = self.approve_aligned('o', amount={'human_male': {'outfit': 75, 'shoes': 0, 'shoulders': 90}, 'dwarf_male': {'shoulders': 50}})
+        self.assertEqual(status, 400, body)
+        status, body = self.approve_aligned('o', amount={'human_male': {'outfit': 75, 'shoes': 0, 'shoulders': 40}, 'dwarf_male': {'outfit': 75, 'shoes': 0}})
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/o/ready.json').read_text())
+        self.assertEqual(ready['races']['human_male']['amount'], {'outfit': 75, 'shoes': 0, 'shoulders': 40})
+        self.assertEqual(ready['races']['dwarf_male']['amount'], {'outfit': 75, 'shoes': 0})
+        data = json.loads((self.root / 'models/o/pipeline_v2.json').read_text())
+        self.assertEqual(data['aligned_approval']['amount']['human_male'], {'outfit': 75, 'shoes': 0, 'shoulders': 40})
+        self.assertEqual(data['amount']['human_male']['shoulders'], 40)                 # (not the automatic 90: saved too)
+        card = lambda: next(c for c in self.get('/api/v2/state')[1]['tabs']['completed'] if c['name'] == 'o')    # noqa: E731
+        self.assertNotIn('amount changed since approval', [b['text'] for b in card()['badges']])
+        self.assertEqual(self.post_amount(value=55)[0], 200)
+        self.assertIn('amount changed since approval', [b['text'] for b in card()['badges']])
+
+    def test_an_approval_from_before_the_split_counts_the_main_value(self):
+        frozen = {'amount': {'gnome_female': {'outfit': 60}}}
+        self.assertEqual(catalog.frozen_amount(frozen, 'gnome_female', 'shoulders', 'outfit'), 60)
+        self.assertEqual(catalog.frozen_amount({'amount': {'gnome_female': {'body': 35, 'limbs': 0}}}, 'gnome_female', 'shoulders', 'armour'), 35)
+        self.assertEqual(catalog.frozen_amount({'amount': {'gnome_female': {'outfit': 60, 'shoulders': 20}}}, 'gnome_female', 'shoulders', 'outfit'), 20)
+        dec = {'aligned_approval': {'amount': {'gnome_female': {'outfit': 60}}}, 'amount': {'gnome_female': {'outfit': 60}}}
+        # unsaved shoulders show the auto value 90 != the frozen 60: changed; saved at 60: not changed
+        self.assertTrue(catalog._amount_changed(dec, 'outfit', ['gnome_female'], {'gnome_female': {'shoulders': {'value': 90}}},
+                                                {'gnome_female': ('outfit', 'shoes', 'shoulders')}))
+        dec['amount']['gnome_female']['shoulders'] = 60
+        self.assertFalse(catalog._amount_changed(dec, 'outfit', ['gnome_female'], {'gnome_female': {'shoulders': {'value': 90}}},
+                                                 {'gnome_female': ('outfit', 'shoes', 'shoulders')}))
+
+    def test_an_armour_torso_with_the_split(self):
+        self.control(inside={'human_male/body_armor': {'torso': inside_metric(0.30, area=300.0)},
+                             'human_male/right_gauntlet_boot': {s: inside_metric(0.1) for s in ('lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r')}},
+                     shoulders={'human_male/body_armor': {'region': {'torso': self.REGION}, 'inside': {'torso': inside_metric(0.1, area=100.0)}}})
+        self.approve_and_build('a', ('body_armor', 'right_gauntlet_boot'))
+        item = self.item('a')
+        self.assertEqual(item['amount_groups'], {'human_male': ['body', 'limbs', 'shoulders'], 'dwarf_male': ['body', 'limbs']})
+        self.assertEqual((item['auto_amount']['human_male']['shoulders']['value'], item['auto_amount']['human_male']['body']['value']), (50, 85))
+        status, body = self.post('/api/v2/amount', {'id': 'set:a', 'race': 'human_male', 'group': 'shoulders', 'value': 20, 'rev': item['rev']})
+        self.assertEqual(status, 200, body)
 
 
 if __name__ == '__main__':

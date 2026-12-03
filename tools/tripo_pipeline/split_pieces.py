@@ -432,8 +432,9 @@ def attach_parts(level, full_glb, npz):
     names = [str(n) for n in z['body_part_names']]
     info = {'method': 'none', 'wearable_faces': level.n}
     wear_arr = z['wearable_body_part_glb_order'] if 'wearable_body_part_glb_order' in z.files else None
-    if (wear_arr is not None and len(wear_arr) == level.n and 'wearable_method' in z.files and str(z['wearable_method']) == 'cut'):
-        # a wearable cut from the high-poly mesh (wearcut.py): its faces are not faces of the labelled level, so a centroid match against
+    if (wear_arr is not None and len(wear_arr) == level.n and 'wearable_method' in z.files and str(z['wearable_method']) in ('cut', 'colour')):
+        # a wearable cut from the high-poly mesh (wearcut.py; or a colour level's, colour_lod.py, whose mirrored faces are not level faces
+        # either): its faces are not faces of the labelled level, so a centroid match against
         # the full GLB is only approximate; the sidecar arrays are exact per face (GLB order) there
         level.part = wear_arr.astype(np.int64)
         if 'wearable_label_source_glb_order' in z.files and 'label_source_names' in z.files:

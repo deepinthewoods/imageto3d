@@ -305,6 +305,7 @@ def _job_set(name: str, races: list[str]) -> str:
 
 
 LOD_LEVELS = ('0p4', '0p2', '0p1')
+COLOUR_LOD_LEVELS = ('0p8c', '0p4c', '0p2c', '0p1c')   # opt-in colour-guided levels (tools/tripo_pipeline/lod_levels.py); never part of LOD_LEVELS (a unit is `reduced` without them)
 LOD_CHOICE = 'chosen_lod.json'  # the LOD the user picked in the viewer for the final model
 # Variants written beside the originals: body_fit.py --method full | vertex (`_fitted`, `_fitted_vertex`), align_body.py (`_aligned`: the wearable
 # deformed so the Tripo body sits on the game base) and body_fit.py --source aligned (`_aligned_fitted`); the same suffixes name the piece folders.
@@ -381,7 +382,7 @@ def _module_scan(root: Path, module: str, race: str, name: str, job: str, deps: 
     if top.get('chosen_lod.json') is False:
         _stamp(f'{module}/{LOD_CHOICE}', deps)
         lod = read_json(Path(module) / LOD_CHOICE).get('lod')
-    chosen = f'lod_error_{lod if lod in LOD_LEVELS else "0p4"}'
+    chosen = f'lod_error_{lod if lod in LOD_LEVELS or lod in COLOUR_LOD_LEVELS else "0p4"}'
     model, preview = f'{chosen}.glb', None
     if reduced.get(model) is False:
         thumb = f'{chosen}.thumb.png'

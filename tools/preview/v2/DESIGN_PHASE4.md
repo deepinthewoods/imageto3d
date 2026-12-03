@@ -8,7 +8,7 @@ Extends DESIGN_ORCHESTRATOR.md §1. The principle: **adopt and manage** the thre
     `run`.
   - `views`: `python -u tools/view_batch.py run --parallel <settings.view_parallel, default 8>`. Matched by `view_batch.py` and `run`.
   - `convert`: `python -X utf8 -u tools/convert_queue.py --sets-file .codex_jobs/_batch/convert_sets.txt --worker 1` plus `--no-tripo`
-    when `settings.tripo == "off"` (2026-11-26: `pixal3d` adds `--backend pixal3d`, `auto_pixal3d` adds `--fallback pixal3d`, `auto` adds nothing). Tripo is off in November 2026: there are no credits. Matched by `convert_queue.py`.
+    when `settings.tripo == "off"` (2026-11-26: `pixal3d` adds `--backend pixal3d`, `auto_pixal3d` adds `--fallback pixal3d`, `pixal3d_colab` adds `--backend pixal3d_colab`, `auto` adds nothing). Tripo is off in November 2026: there are no credits. Matched by `convert_queue.py`.
 - **Adopt before start.** Every 30 s, scan processes with psutil for python processes whose cmdline matches. A match is recorded in
   `.codex_jobs/_app/services/<name>.json` as `{pid, create_time, cmdline, adopted: true|false, since}`.
   - A service is started only when `settings.services.<name>` is true and no instance runs.
@@ -119,6 +119,7 @@ Adds these keys:
 | `release` | `{set}` | `convert_list.add_sets` |
 | `view_retry` | `{name}` | status -> pending, attempts 0, jobs kept |
 | `convert_reset` | `{job}` | deletes `convert_locks/<job>.fails` |
+| `convert_with_views`, `view_exclude`, `view_regenerate` | `{set, race, module[, view]}` | the user's view choices (H.2, 2026-11-28) |
 
 Every op uses the existing token/host rules and is logged as an event.
 
@@ -140,9 +141,56 @@ Every op uses the existing token/host rules and is logged as an event.
   5. Conversions: current, events tail, fails with Reset, held jobs with Release.
   6. Holds.
   7. Settings: an editable form for `view_parallel`, `layer_workers_present`, `layer_workers_away`, `build_stall_minutes`,
-     `tripo` (off/auto/pixal3d/auto_pixal3d, 2026-11-26) and the services toggles.
+     `tripo` (off/auto/pixal3d/auto_pixal3d/pixal3d_colab, 2026-11-26) and the services toggles (supervisor, views, convert, colab; `colab` defaults to off).
 - **Header.** A compact status chip (`mode · paused? · services ok/n problems`) that links to Queue.
 - **Approved modal.** Shows `progress` per unit, plus Release when a set is held as not in the convert list.
+
+### H.2 View choices in the Approved modal (user request 2026-11-28; `actions.py` "view choices", `progress.view_choices`)
+The USER decides per race/module what happens with its views; agents never call these ops. Three more ops of POST /api/v2/queue (token /
+host rules and the event log as for every op; refusals are 409 `views` with the reason, `busy` while a Codex job launches, 400 for a
+malformed request, 404 for an unknown set / unit):
+
+| op | args | effect |
+| --- | --- | --- |
+| `convert_with_views` | `{set, race, module}` | convert with the views that exist: three (one non-front view missing) or two (front + back) |
+| `view_exclude` | `{set, race, module, view}` | "Don't use": set a non-front view aside, then as `convert_with_views` with what remains |
+| `view_regenerate` | `{set, race, module, view}` | set the view aside and have the module's views task generate it again |
+
+- **Allowed** only while the set is in Approved, the unit's job is in `processing_views/`, no Codex job of the module is `launching` /
+  `running`, and nothing of the module's conversion exists under `models/`. A job in `multiview_ready/` is refused: `workflow.py ready`
+  froze its `view_hashes` and each `views_omitted.json` sha256 in the job record, so nothing may change under it. The supported view sets
+  are exactly the ones of `tools/tripo_pipeline/views_omitted.py` (`progress.omission_for`); e.g. front + one three-quarter is refused.
+- **What `convert_with_views` / `view_exclude` write** (all under the set's decision lock; a failure before the marker puts everything back,
+  and the op is safe to repeat):
+  1. the module's live views task(s) are withdrawn the view runner's own way: the descriptor moves from `tasks/` to
+     `.codex_jobs/_batch/tasks_withdrawn/` (a task without its descriptor is never launched), the status file stays with its `jobs` history
+     and becomes `{state: "cancelled", reason: "task withdrawn: user chose to convert with N views (Approved tab)", state_before, replaced_by}`.
+     After the move the statuses are read again: a `running` task (or a `launching` one that did not settle in 3 s) puts the descriptors back
+     and answers 409 `busy` (the runner writes `launching` before it re-reads the descriptor, so one of the two sides always sees the other);
+  2. `view_exclude` only: `<view>.png` moves to `<race>/.concept_notes/<module>_<view>.excluded-<stamp>.png` (never deleted, never a view);
+  3. `views_omitted.json` `{omitted, reason: "user chose to convert with N views (Approved tab)", date, chosen_by, views}` (validated by
+     `views_omitted.parse` before it is written);
+  4. a stand-in task `views--<job prefix>--<race>--<module>-chosen<N>v`: outputs = exactly the views used, the original prompt with a note
+     not to generate the omitted view(s), `chosen_views` = what was chosen. Its status is written `done` BEFORE the descriptor (the runner
+     never sees it pending) with `checks` = the framing flags of each view (`tools/check_framing.py` against the job's frozen base, what
+     `view_batch.complete` records).
+- **Why a stand-in and no supervisor change:** gate 2 of `pipeline_supervisor.py` only acts on jobs that have task descriptors (the set
+  trash relies on it) and reads the framing record from a task's status. With the stand-in the module is an ordinary finished module with
+  a `views_omitted.json`: no "views task failed" hold (the failed task has no descriptor any more), the usual image / framing / colour
+  checks on the views that are used, `workflow.py ready`, then the convert list and the worker as always. The set trash withdraws the
+  stand-in like every descriptor. Tests: `tools/test_pipeline_supervisor.py` (`choose_views`), `test_phase4b.py` `ViewChoicesTest`.
+- **`view_regenerate`** moves `<view>.png` to `.concept_notes/<module>_<view>.regenerated-<stamp>.png` and sets the status of the module's
+  newest live views task to `pending`, attempts 0, jobs kept (the `view_retry` rule for any state but launching / running). The runner's
+  resume path then starts a normal Codex job for the missing outputs only, with the other views as references; gate 2 clears the job's hold
+  while a task is not done and evaluates the job again (framing, colour drift: accepted drift is hash-bound, so a new image is checked
+  anew) when it is. On a three- / two-view module the task is the stand-in, so an omitted view is never generated again. Refused when the
+  task has no prompt or does not write that view.
+- **`unit.progress`** (units whose job is in `processing_views/` or `multiview_ready/`, else null): `convert_with` `{views, omitted}` |
+  null, `convert_with_blocked` (the reason, when the views are incomplete and cannot be converted as they are), `view_actions`
+  `{view: {exclude: {views, omitted} | null, exclude_blocked, regenerate: bool, regenerate_blocked}}`, `views_blocked` (a reason that blocks
+  every choice), `views_omitted` (the marker's views). The same function (`progress.view_choices`) decides in the op.
+- **Frontend** (`approved.js`): "Convert with N views" in the unit's progress line; "Don't use" / "Regenerate" as hover buttons on each
+  view image (click on the image is still full size); each asks with `confirmDialog`; a blocked button is dimmed and says why.
 
 ### H.1 Backend as built (phase 4B; additive: nothing above changes meaning, these are the exact shapes)
 - **`--manage-services`** (server flag, default OFF; `create_server(manage_services=...)`). Only a writer server with the flag runs the services thread
@@ -557,3 +605,37 @@ check and the signal is not killed: the outcome is `gone`. Both the generic path
 `convert_job.py` / `studio.mjs` / `rodin_backend.py` children, which start fresh per job) and the v2 server all run this code, an
 old process still uses `gate_mutex/` and a new one `gate.lock`: the two do not exclude each other. Restart all three together.
 An old supervisor still overwrites a foreign PAUSE.
+
+### I.12 Colab backend in the app (2026-11-26; contract: `tools/pixal3d_colab_pipeline/DESIGN.md`)
+- **Setting**: `tripo` = `pixal3d_colab` -> convert worker flags `--backend pixal3d_colab` (`services.CONVERT_TRIPO_FLAGS`); the saved change restarts a running
+  convert worker like every other mode. It does NOT switch the `colab` service on.
+- **Service `colab`** (4th managed service): `python -X utf8 -u tools/pixal3d_colab_pipeline/colab_manager.py run`, logs `colab_win.out/err.log`, events
+  `colab_events.log`, default `services.colab = false` (a name missing from a settings dict takes its default). It does not wait for the supervisor's tick (the manager honours
+  `CONVERT_HOLD` and the manual pause modes itself). Stop = the manager process by its verified handle; the Colab runtimes keep running until the manager
+  stops them or the Queue tab's **Stop Colab instances** (`POST /api/v2/queue {op: "colab_stop_instances"}` -> `colab_manager.py stop-instances` on a worker thread, `colab_status.StopInstances`;
+  refused on a read-only server) is pressed.
+- **GET /api/v2/queue `colab`** (`colab_status.view`): `.codex_jobs/_batch/colab_status.json` normalised (missing / corrupt / partial files never raise:
+  `file` missing|corrupt|ok, `manager` running|stale|not running after 120 s without an update), `show` (file exists or service enabled), instances
+  with heartbeat age and `stale`, backlog counts, downloads, backoff, the last 10 events, `stop` (the last Stop run). The Queue tab shows it as the Colab section.
+- **Per-module labels**: a module's `colab_state.json` -> `colab: uploading inputs | queued | generating | generated, waiting for download | downloading | failed (<error>)`
+  in `module_step` and in the unit progress (`colab_state`, `colab_step`; shown without a module lock); `downloaded` falls through to reducing / post-processing.
+- **Run estimate**: `pixal3d_colab` = every module on Colab, 0 Tripo / Hyper3D credits, ~0.13 compute units and ~207 s per module divided by `max_instances`
+  (tools/pixal3d_colab_pipeline/config.json, default 2); the download time is not included and says so.
+- **Colab settings (user, 2026-11-26)**: `colab_downloads` (bool, default false: finished results stay in Drive, a `generated` module is labelled
+  `colab: generated, in Drive (download later)` and the Colab section says "Downloads paused (results kept in Drive): N waiting") and `colab_max_instances`
+  (1 to 32, default 2; also the instance count of the run estimate). The manager reads both from `.codex_jobs/_app/settings.json` itself.
+  The `colab` service has `lock_file` `colab_manager.lock` (probed before a start); its Stop first creates `.codex_jobs/_batch/colab_manager.stop` and terminates
+  by the verified handle only after `services.COLAB_STOP_GRACE` (20 s). The instances table folds into a summary by state above 8 runtimes.
+
+### I.13 Hyper3D multi-tab lane (2026-11-27; design: `tools/hyper3d_pipeline/LANE.md`; shipped inert)
+- **Setting**: `hyper3d_parallel` (1 to 10, default 1). `tools/convert_queue.py` reads it from `.codex_jobs/_app/settings.json` itself, every loop (no worker
+  restart for a change, no worker flag in `services.py`). 1 = the serial Hyper3D path, unchanged.
+- **Not a managed service.** Above 1 the convert worker starts `tools/hyper3d_pipeline/lane.py run` (detached; `hyper3d_lane/lane.lock` = one lane per checkout)
+  when modules are queued for it and the gate is open; the lane leaves by itself (nothing queued, the gate closed for 60 s, its stop file). A graceful stop of
+  the worker asks the lane to drain (no new tab; its open tabs run to their end). The worker's lane lines go to its own log, never to `convert_events.log`
+  (I.2 / I.10 read that log to tell whether a worker sleeps).
+- **Interlocks of section I, per tab**: the click-time gate (I.8: `_step` / `_click` under the transition lock, with the lane's own `$IMAGETO3D_PAID_GATE`), no new
+  tab and no stage action while CONVERT_HOLD / CONVERT_DRAIN / a pause closes the gate, the receipt before every click, each module's `.record.lock` (I.7) for
+  its tab only, the Hyper3D browser lock (I.4) for as long as the window is open. A module in a tab also holds `convert_job.py`'s module lock, so the set
+  actions' "is being converted" checks see it. A module waits like a Colab module (`convert_job.py` exit 5, `WAITING`).
+- **Not yet in the app**: the Queue tab does not show the lane (`hyper3d_lane/status.json`, `python tools/hyper3d_pipeline/lane.py status`).

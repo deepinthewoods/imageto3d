@@ -14,7 +14,10 @@
     id_claims(root, ids) / claim_problem(set, id, families, claims)        existing jobs / model folders that already use an id (I.10)
     owner_refusal(root, job, record, patterns)                             the worker's dispatch check of a job's recorded owner (I.10)
 
-Nothing here ever removes or reorders an existing line; `add_sets` only appends (atomic replace of the whole file). It never writes a wildcard
+    add_excludes(root, ids) / remove_excludes(root, lines)                 the exact `!<id>` lines of a trashed set (DESIGN.md section 7)
+
+Nothing here ever reorders an existing line, and the only lines ever removed are the exact `!<id>` excludes a set's trash added itself
+(`remove_excludes`, on its Restore); `add_sets` only appends (atomic replace of the whole file). It never writes a wildcard
 (phase 4 review F3 / DESIGN_PHASE4.md I.6): a set id `S` (literal, the approval grammar `serve.NAME`) is written as `S`, `S_<race>` for every race
 of `base_views/*/palette.json` and `S_<family>` for the gnome race families (`S_gnome`, the historical gnome-only job name); existing user
 patterns stay as they are.
@@ -64,13 +67,29 @@ def patterns(root) -> list[str]:
         return []
 
 
+_COMPILED: dict[str, object] = {}   # pattern -> compiled regex (fnmatch's own cache holds 256: the list is longer, so it recompiled every call)
+_WILD = re.compile(r'[*?\[]')
+
+
+def _fnmatch(name: str, pattern: str) -> bool:
+    """= fnmatch.fnmatchcase(name, pattern), with literal patterns compared directly and wildcard ones compiled once."""
+    if not _WILD.search(pattern):
+        return name == pattern
+    rx = _COMPILED.get(pattern)
+    if rx is None:
+        if len(_COMPILED) > 4096:
+            _COMPILED.clear()
+        rx = _COMPILED[pattern] = re.compile(fnmatch.translate(pattern))
+    return rx.match(name) is not None
+
+
 def excluded_by(set_id: str, patterns_: list[str]) -> list[str]:
     """The `!` patterns that match `set_id` (as written, with the `!`)."""
-    return [p for p in patterns_ if p.startswith('!') and fnmatch.fnmatchcase(set_id, p[1:])]
+    return [p for p in patterns_ if p.startswith('!') and _fnmatch(set_id, p[1:])]
 
 
 def allowed_by(set_id: str, patterns_: list[str]) -> list[str]:
-    return [p for p in patterns_ if not p.startswith('!') and fnmatch.fnmatchcase(set_id, p)]
+    return [p for p in patterns_ if not p.startswith('!') and _fnmatch(set_id, p)]
 
 
 def matches(set_id: str, patterns_: list[str]) -> bool:
@@ -441,6 +460,82 @@ def add_sets(root, set_ids, extra=()) -> dict:
         if found:
             excluded[set_id] = found
     return {'added': added, 'present': present, 'excluded': excluded, 'skipped': skipped}
+
+
+# ---------------------------------------------------------------------------------------------------- excludes of a trashed set (DESIGN.md 7)
+
+def exclude_lines(ids) -> list[str]:
+    """The exact `!<id>` exclude lines of the given ids (set ids of the registration grammar only: never a wildcard)."""
+    ids = [ids] if isinstance(ids, str) else list(ids)
+    bad = [s for s in ids if not isinstance(s, str) or not NAME.fullmatch(s)]
+    if bad:
+        raise ValueError(f'invalid set id(s): {bad}')
+    out = []
+    for set_id in ids:
+        if f'!{set_id}' not in out:
+            out.append(f'!{set_id}')
+    return out
+
+
+def _exclude_line(line) -> bool:
+    return isinstance(line, str) and line.startswith('!') and NAME.fullmatch(line[1:]) is not None
+
+
+def lines_present(root, lines) -> list[str]:
+    """Which of the exact lines the file holds now (stripped, as the worker reads them)."""
+    try:
+        have = {line.strip() for line in list_path(root).read_text(encoding='utf-8', errors='replace').splitlines()}
+    except OSError:
+        have = set()
+    return [line for line in lines if line in have]
+
+
+def add_excludes(root, ids) -> dict:
+    """Append the exact `!<id>` line of every id (the trash of a claimed set: the worker then takes no job of those ids, whatever allow
+    pattern matches them). Under the file lock, idempotent, nothing else in the file changes. Returns {"added": [lines], "present": [lines
+    that were there already]}: only the `added` ones belong to the caller (remove_excludes)."""
+    wanted = exclude_lines(ids)
+    path = list_path(root)
+    with guard.os_lock(lock_path(root)):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            raw = b''
+        text = raw.decode('utf-8', errors='replace')
+        newline = '\r\n' if '\r\n' in text else '\n'
+        have = {line.strip() for line in text.splitlines()}
+        added = [line for line in wanted if line not in have]
+        if added:
+            body = raw if not raw or raw.endswith(b'\n') else raw + newline.encode()
+            guard.write_atomic(path, body + ''.join(line + newline for line in added).encode('utf-8'))
+    return {'added': added, 'present': [line for line in wanted if line not in added]}
+
+
+def remove_excludes(root, lines) -> list[str]:
+    """Remove exactly the given `!<id>` lines (the ones a trash added, on its Restore); every other line, comment and byte of the file stays as
+    it is. Only exact exclude lines of the set-id grammar are accepted (never an allow line, never a wildcard). Returns the lines removed."""
+    lines = [lines] if isinstance(lines, str) else list(lines)
+    bad = [line for line in lines if not _exclude_line(line)]
+    if bad:
+        raise ValueError(f'only exact !<set id> lines can be removed: {bad}')
+    path = list_path(root)
+    removed: list[str] = []
+    with guard.os_lock(lock_path(root)):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return removed
+        kept = []
+        for chunk in raw.splitlines(keepends=True):
+            text = chunk.decode('utf-8', errors='replace').strip()
+            if text in lines:
+                if text not in removed:
+                    removed.append(text)
+                continue
+            kept.append(chunk)
+        if removed:
+            guard.write_atomic(path, b''.join(kept))
+    return removed
 
 
 # ---------------------------------------------------------------------------------------------------------------------- staged jobs

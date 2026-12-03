@@ -26,16 +26,23 @@ for _p in (HERE.parent, HERE):
         sys.path.insert(0, str(_p))
 import serve  # noqa: E402  (tools/preview/serve.py, used as a library)
 import guard  # noqa: E402
+import lod_levels  # noqa: E402  (tools/tripo_pipeline/lod_levels.py, on sys.path through guard)
 from guard import AlreadyApproved, Changed, Conflict, JobMismatch, LodLocked, Recovering, RevConflict, StaleBuild, StaleChoice, Unreadable  # noqa: E402,F401
 
 FILENAME = 'pipeline_v2.json'
 LOCKNAME = '.pipeline_v2.lock'
 SCHEMA = 1
 HISTORY_LIMIT = 500
-LOD_LEVELS = serve.LOD_LEVELS            # ('0p4', '0p2', '0p1')
+LOD_LEVELS = serve.LOD_LEVELS            # ('0p4', '0p2', '0p1'): the levels every module has (a module is `reduced` with them alone)
+ALL_LODS = lod_levels.ALL                # + the colour levels ('0p8c', '0p4c', '0p2c', '0p1c', user 2026-11-29): what a pick / approval may name
 READY = 'ready.json'
 UNIT_KEY = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 SHA256 = re.compile(r'^[0-9a-f]{64}$')
+MIRROR_FILE = 'mirror_choice.json'                     # <module>/mirror_choice.json: an outfit unit's Mirror choice (user 2026-11-29; outfit_mirror.py)
+MIRROR_SIDES = ('left', 'right')
+MIRROR_HAND_JOINS = ('mirrored', 'elbow')            # the hand joins a stored choice carries (Left only; the default wrist is no key: user 2026-11-29)
+SHOE_JOINS = ('knee', 'ankle')                         # where an outfit's shoes join it (tools/layers/layers.py JOINS; user 2026-11-28)
+SHOE_SOURCE = re.compile(r'^(?:own|bare|set:[A-Za-z0-9][A-Za-z0-9_.-]*)$')   # this set's shoes, barefoot, or another outfit's shoes
 now = guard.now
 
 
@@ -49,7 +56,7 @@ def set_lock(root: Path, set_name: str) -> guard.OsLock:
 
 
 def defaults(set_name: str) -> dict:
-    return {'schema': SCHEMA, 'set': set_name, 'rev': 0, 'dropped': {}, 'lod_approval': None, 'amount': {},
+    return {'schema': SCHEMA, 'set': set_name, 'rev': 0, 'dropped': {}, 'lod_approval': None, 'amount': {}, 'shoes': {}, 'hand_fit': {}, 'foot_fit': {},
             'aligned_approval': None, 'history': []}
 
 
@@ -69,6 +76,55 @@ def _amount_problem(where: str, amount: object) -> str | None:
     return None
 
 
+def shoe_choice_problem(choice: object) -> str | None:
+    """Why `choice` is not a shoe choice `{"join": "knee" | "ankle", "source": "own" | "bare" | "set:<name>"}` (None = it is one)."""
+    if not isinstance(choice, dict) or sorted(choice) != ['join', 'source']:
+        return 'is not {join, source}'
+    if choice['join'] not in SHOE_JOINS:
+        return f'join {choice["join"]!r} is not one of {", ".join(SHOE_JOINS)}'
+    if not isinstance(choice['source'], str) or not SHOE_SOURCE.match(choice['source']):
+        return f'source {choice["source"]!r} is not own, bare or set:<name>'
+    return None
+
+
+def _shoes_problem(where: str, shoes: object) -> str | None:
+    """`shoes` = {race: shoe choice} (the per-race Shoes control of an outfit set in Aligned; an absent race = the automatic default)."""
+    if not isinstance(shoes, dict):
+        return f'{where} is not an object'
+    for race, choice in shoes.items():
+        problem = 'is not a race' if not isinstance(race, str) else shoe_choice_problem(choice)
+        if problem:
+            return f'{where}.{race} {problem}'
+    return None
+
+
+def _fit_problem(where: str, fit: object) -> str | None:
+    """`hand_fit` / `foot_fit` = {race: bool} (the per-race Fit glove hands / Fit boot feet checkbox of an armour set in Aligned, user 2026-12-01;
+    an absent race = the default: on whenever the race's build has the fitted pair, user 2026-12-02)."""
+    if not isinstance(fit, dict):
+        return f'{where} is not an object'
+    for race, on in fit.items():
+        if not isinstance(race, str):
+            return f'{where}.{race} is not a race'
+        if not isinstance(on, bool):
+            return f'{where}.{race} is not true or false'
+    return None
+
+
+def mirror_problem(choice: object) -> str | None:
+    """Why `choice` is not a Mirror choice `{"side": "left" | "right", "snap": number >= 0}` (+ `"hand_join": "mirrored" | "elbow"` for Left; None =
+    it is one; the builder's own outfit_mirror.normalise decides the limits, the action layer calls it before anything is written)."""
+    if not isinstance(choice, dict) or sorted(choice) not in (['side', 'snap'], ['hand_join', 'side', 'snap']):
+        return 'is not {side, snap[, hand_join]}'
+    if choice['side'] not in MIRROR_SIDES:
+        return f'side {choice["side"]!r} is not left or right'
+    if 'hand_join' in choice and (choice['side'] != 'left' or choice['hand_join'] not in MIRROR_HAND_JOINS):
+        return f'hand_join {choice["hand_join"]!r} is not mirrored or elbow (Left only)'
+    if isinstance(choice['snap'], bool) or not isinstance(choice['snap'], (int, float)) or not 0 <= choice['snap'] <= 100:
+        return f'snap {choice["snap"]!r} is not a number'
+    return None
+
+
 def _units_problem(where: str, units: object, fields: dict) -> str | None:
     """`units` = {"race/module": {field: kind}} with every field of `fields` (a kind of None = optional text)."""
     if not isinstance(units, dict):
@@ -82,12 +138,14 @@ def _units_problem(where: str, units: object, fields: dict) -> str | None:
             value = entry.get(field)
             if value is None and not required:
                 continue
-            if field == 'lod' and value not in LOD_LEVELS:
+            if field == 'lod' and value not in ALL_LODS:
                 return f'{where}.units.{key}.lod {value!r} is not a LOD'
             if not isinstance(value, str) or not value:
                 return f'{where}.units.{key}.{field} is missing or not text'
             if field == 'glb_sha256' and not SHA256.match(value):
                 return f'{where}.units.{key}.glb_sha256 is not a sha256'
+        if entry.get('mirror') is not None and mirror_problem(entry['mirror']):          # the frozen Mirror choice of an outfit unit (optional)
+            return f'{where}.units.{key}.mirror {mirror_problem(entry["mirror"])}'
     return None
 
 
@@ -101,7 +159,7 @@ def validate(raw: object) -> str | None:
     rev = raw.get('rev', 0)
     if not _is_int(rev) or rev < 0:
         return f'invalid rev {rev!r}'
-    for key, kind in (('dropped', dict), ('amount', dict), ('history', list)):
+    for key, kind in (('dropped', dict), ('amount', dict), ('shoes', dict), ('hand_fit', dict), ('foot_fit', dict), ('history', list)):
         if key in raw and not isinstance(raw[key], kind):
             return f'{key} is not a {kind.__name__}'
     for key in ('lod_approval', 'aligned_approval'):
@@ -114,6 +172,15 @@ def validate(raw: object) -> str | None:
         problem = _amount_problem('amount', raw['amount'])
         if problem:
             return problem
+    if 'shoes' in raw:
+        problem = _shoes_problem('shoes', raw['shoes'])
+        if problem:
+            return problem
+    for key in ('hand_fit', 'foot_fit'):
+        if key in raw:
+            problem = _fit_problem(key, raw[key])
+            if problem:
+                return problem
     lod = raw.get('lod_approval')
     if lod is not None:
         problem = _units_problem('lod_approval', lod.get('units'), {'job': True, 'lod': True, 'glb_sha256': False})
@@ -133,6 +200,15 @@ def validate(raw: object) -> str | None:
             problem = _amount_problem('aligned_approval.amount', aligned['amount'])
             if problem:
                 return problem
+        if aligned.get('shoes') is not None:
+            problem = _shoes_problem('aligned_approval.shoes', aligned['shoes'])
+            if problem:
+                return problem
+        for key in ('hand_fit', 'foot_fit'):
+            if aligned.get(key) is not None:
+                problem = _fit_problem(f'aligned_approval.{key}', aligned[key])
+                if problem:
+                    return problem
         bare = aligned.get('bare')
         if bare is not None and (not isinstance(bare, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in bare.items())):
             return 'aligned_approval.bare is not a {race: build id} map'
@@ -347,7 +423,7 @@ def module_dir(root: Path, set_name: str, job: str, race: str, module: str) -> P
 
 def read_chosen(folder: Path) -> str | None:
     lod = serve.read_json(folder / serve.LOD_CHOICE).get('lod')
-    return lod if lod in LOD_LEVELS else None
+    return lod if lod in ALL_LODS else None
 
 
 def lod_record(lod: str) -> dict:
@@ -373,7 +449,7 @@ def write_lods(root: Path, set_name: str, rev: object, writes: list[tuple[str, s
         plan: list[tuple[Path, bytes | None]] = []
         previous: dict[str, str | None] = {}
         for model_set, job, race, module, lod in writes:
-            if lod is not None and lod not in LOD_LEVELS:
+            if lod is not None and lod not in ALL_LODS:
                 raise ValueError(f'Invalid LOD {lod!r}')
             folder = module_dir(root, model_set, job, race, module)
             if folder.is_symlink() or not folder.is_dir():
@@ -388,11 +464,49 @@ def write_lods(root: Path, set_name: str, rev: object, writes: list[tuple[str, s
         return {'previous': previous, 'rev': data['rev']}
 
 
+def read_mirror(folder: Path) -> dict | None:
+    """The Mirror choice stored in a module folder ({'side', 'snap'} + 'hand_join' when Left has the mirrored / elbow join; the default wrist is
+    no key), or None (no file / unreadable / not a choice)."""
+    raw = serve.read_json(folder / MIRROR_FILE)
+    choice = {'side': raw.get('mirror'), 'snap': raw.get('snap')}
+    if choice['side'] == 'left' and raw.get('hand_join') in MIRROR_HAND_JOINS:
+        choice['hand_join'] = raw['hand_join']
+    return None if mirror_problem(choice) else choice
+
+
+def write_mirror(root: Path, set_name: str, rev: object, model_set: str, job: str, race: str, module: str, choice: dict | None) -> dict:
+    """Save the Mirror choice of ONE outfit unit (user 2026-11-29): `<module>/mirror_choice.json` = {"mirror": side, "snap": %, "hand_join" (Left only), "updated"}, or the
+    file removed for `choice` None, and the set's rev bumped, as ONE transaction (the pattern of the LOD picks: the choice is a build input like
+    chosen_lod.json's LOD, so it lives beside it). Refused (409) at another rev, and once the set is approved in 3D: the choice is frozen with the
+    LODs. The same value writes nothing (the rev stays). Returns {"previous": choice | None, "rev": rev, "mirror": choice | None}."""
+    if choice is not None and mirror_problem(choice):
+        raise ValueError(f'mirror {mirror_problem(choice)}')
+    with set_lock(root, set_name):
+        guard.check_recovering(root, set_name)
+        data = load(root, set_name)
+        check_rev(data, rev)
+        if data['lod_approval']:
+            raise LodLocked('approved; send it back to 3D first')
+        folder = module_dir(root, model_set, job, race, module)
+        if folder.is_symlink() or not folder.is_dir():
+            raise ValueError(f'Model folder not found: {race}/{module} (job {job})')
+        previous = read_mirror(folder)
+        if previous == choice and (choice is not None or not (folder / MIRROR_FILE).exists()):
+            return {'previous': previous, 'rev': data['rev'], 'mirror': choice}
+        record = None if choice is None else json.dumps({'mirror': choice['side'], 'snap': choice['snap'],
+                                                         **({'hand_join': choice.get('hand_join', 'wrist')} if choice['side'] == 'left' else {}),
+                                                         'updated': datetime.now(timezone.utc).isoformat()}, indent=1).encode('utf-8')
+        data = bumped(data, 'mirror', {'unit': f'{race}/{module}', 'mirror': choice})
+        guard.apply_transaction(root, f'mirror {set_name}', [(folder / MIRROR_FILE, record), (path_of(root, set_name), dump(data))], set_name)
+        return {'previous': previous, 'rev': data['rev'], 'mirror': choice}
+
+
 # ------------------------------------------------------------------------------------------------------- phase 3 approvals
 
 def approve_3d(root: Path, set_name: str, rev: object, writes: list[tuple[str, str, str, str, str]], units: dict, required_races: list[str]) -> dict:
     """The 3D approval, ONE transaction: the unsaved LOD picks (`writes` = [(model_set, job, race, module, lod)] -> chosen_lod.json) and
-    pipeline_v2.json with `lod_approval = {time, units, required_races}` (`units` = {"race/module": {job, lod, glb_sha256}}), rev bumped.
+    pipeline_v2.json with `lod_approval = {time, units, required_races}` (`units` = {"race/module": {job, lod, glb_sha256}}, an outfit unit
+    with a Mirror choice also `mirror: {side, snap}`: the choice is frozen with the LOD, user 2026-11-29), rev bumped.
     Refused (409) when the file is at another rev or the set is already approved."""
     with set_lock(root, set_name):
         guard.check_recovering(root, set_name)
@@ -405,7 +519,7 @@ def approve_3d(root: Path, set_name: str, rev: object, writes: list[tuple[str, s
             if not isinstance(entry.get('glb_sha256'), str) or not SHA256.match(entry['glb_sha256']):
                 raise ValueError(f'{key}: a 3D approval pins the source digest (glb_sha256) of every unit')
         for model_set, job, race, module, lod in writes:
-            if lod not in LOD_LEVELS:
+            if lod not in ALL_LODS:
                 raise ValueError(f'Invalid LOD {lod!r}')
             folder = module_dir(root, model_set, job, race, module)
             if folder.is_symlink() or not (folder / 'reduced' / f'lod_error_{lod}.glb').is_file():
@@ -418,10 +532,12 @@ def approve_3d(root: Path, set_name: str, rev: object, writes: list[tuple[str, s
         return data
 
 
-def approve_aligned(root: Path, set_name: str, rev: object, aligned: dict, amount: dict, ready_path: Path, ready: bytes) -> dict:
+def approve_aligned(root: Path, set_name: str, rev: object, aligned: dict, amount: dict, ready_path: Path, ready: bytes,
+                    shoes: dict | None = None, hand_fit: dict | None = None, foot_fit: dict | None = None) -> dict:
     """The Aligned approval, ONE transaction: pipeline_v2.json (`aligned_approval` with its `approval_id` and `ready_sha256` = the sha256 of `ready`,
-    `amount` merged per race, rev bumped), `ready.json` (exactly the bytes `ready`, carrying the same `approval_id`) and, when an older ready.json
-    exists, its revoked copy."""
+    `amount` merged per race, `shoes` (an outfit's approved shoe choice per race) saved per race, `hand_fit` / `foot_fit` (an armour set's approved Fit glove hands / Fit boot feet
+    per race) saved per race, rev bumped), `ready.json` (exactly the bytes
+    `ready`, carrying the same `approval_id`) and, when an older ready.json exists, its revoked copy."""
     if aligned.get('ready_sha256') != ready_digest(ready):
         raise ValueError('aligned_approval.ready_sha256 is not the digest of the ready.json written with it')
     with set_lock(root, set_name):
@@ -435,6 +551,12 @@ def approve_aligned(root: Path, set_name: str, rev: object, aligned: dict, amoun
         for race, groups in amount.items():
             merged.setdefault(race, {}).update(groups)
         data['amount'] = merged
+        if shoes:
+            data['shoes'] = {r: dict(c) for r, c in data['shoes'].items() if isinstance(c, dict)} | {r: dict(c) for r, c in shoes.items()}
+        if hand_fit:
+            data['hand_fit'] = _fit_saved(data['hand_fit'] | dict(hand_fit))
+        if foot_fit:
+            data['foot_fit'] = _fit_saved(data['foot_fit'] | dict(foot_fit))
         data = bumped(data, 'approve_aligned', {'units': {k: v['build_id'] for k, v in aligned['units'].items()}, 'approval_id': aligned.get('approval_id')})
         steps, _revoked = revoke_plan(root, set_name)
         steps = [s for s in steps if s[0] != ready_path]                     # the old manifest is kept as a revoked copy, then replaced
@@ -442,20 +564,82 @@ def approve_aligned(root: Path, set_name: str, rev: object, aligned: dict, amoun
         return data
 
 
-def set_amount(root: Path, set_name: str, rev: object, race: str, group: str, value: int) -> dict:
-    """Save one Amount (0..100) of a race. The same value writes nothing (the rev stays). Returns the decisions."""
+def set_amount(root: Path, set_name: str, rev: object, race: str, group: str, value: int | None) -> dict:
+    """Save one Amount (0..100) of a race; `value` None deletes the saved one (back to the automatic Amount, user 2026-12-02). The same value
+    (None: nothing saved) writes nothing (the rev stays). Returns the decisions."""
     with set_lock(root, set_name):
         guard.check_recovering(root, set_name)
         data = load(root, set_name)
         check_rev(data, rev)
         groups = data['amount'].get(race)
-        if isinstance(groups, dict) and groups.get(group) == value:
+        if (groups.get(group) if isinstance(groups, dict) else None) == value:
             return data
         data['amount'] = {r: dict(g) for r, g in data['amount'].items() if isinstance(g, dict)}
-        data['amount'].setdefault(race, {})[group] = value
+        if value is None:
+            del data['amount'][race][group]
+            if not data['amount'][race]:
+                del data['amount'][race]
+        else:
+            data['amount'].setdefault(race, {})[group] = value
         data = bumped(data, 'amount', {'race': race, 'group': group, 'value': value})
         guard.write_atomic(path_of(root, set_name), dump(data))
         return data
+
+
+def set_shoes(root: Path, set_name: str, rev: object, race: str, choice: dict | None) -> dict:
+    """Save the shoe choice of a race ({join, source}; None = back to the automatic default). The same value writes nothing (the rev stays).
+    Returns the decisions."""
+    if choice is not None:
+        problem = shoe_choice_problem(choice)
+        if problem:
+            raise ValueError(f'shoes {problem}')
+    with set_lock(root, set_name):
+        guard.check_recovering(root, set_name)
+        data = load(root, set_name)
+        check_rev(data, rev)
+        if data['shoes'].get(race) == choice:
+            return data
+        data['shoes'] = {r: dict(c) for r, c in data['shoes'].items() if isinstance(c, dict)}
+        if choice is None:
+            del data['shoes'][race]
+        else:
+            data['shoes'][race] = dict(choice)
+        data = bumped(data, 'shoes', {'race': race, 'choice': choice})
+        guard.write_atomic(path_of(root, set_name), dump(data))
+        return data
+
+
+def _fit_saved(fit: dict) -> dict:
+    """The stored form of a Fit glove hands / Fit boot feet map: the races with a saved choice, true or false (user 2026-12-02: an absent race is
+    the default, on whenever its build has the fitted pair; before that only ON races were stored and absent meant off)."""
+    return {race: on for race, on in fit.items() if isinstance(on, bool)}
+
+
+def _set_fit(root: Path, set_name: str, rev: object, key: str, race: str, on: bool) -> dict:
+    """Save one per-race fit checkbox (`key` = 'hand_fit' | 'foot_fit') as an explicit true / false. The same SAVED value writes nothing (the rev
+    stays); an absent race (the default) gets the value written."""
+    if not isinstance(on, bool):
+        raise ValueError(f'{key} on must be true or false')
+    with set_lock(root, set_name):
+        guard.check_recovering(root, set_name)
+        data = load(root, set_name)
+        check_rev(data, rev)
+        if data[key].get(race) is on:
+            return data
+        data[key] = _fit_saved(data[key] | {race: on})
+        data = bumped(data, key, {'race': race, 'on': on})
+        guard.write_atomic(path_of(root, set_name), dump(data))
+        return data
+
+
+def set_hand_fit(root: Path, set_name: str, rev: object, race: str, on: bool) -> dict:
+    """Save the Fit glove hands checkbox of a race (user 2026-12-01). The same saved value writes nothing (the rev stays). Returns the decisions."""
+    return _set_fit(root, set_name, rev, 'hand_fit', race, on)
+
+
+def set_foot_fit(root: Path, set_name: str, rev: object, race: str, on: bool) -> dict:
+    """Save the Fit boot feet checkbox of a race (user 2026-12-01), exactly like `set_hand_fit` (key `foot_fit`)."""
+    return _set_fit(root, set_name, rev, 'foot_fit', race, on)
 
 
 # --------------------------------------------------------------------------------------------------------------- monsters

@@ -31,7 +31,9 @@ import time
 
 APP = Path('.codex_jobs') / '_app'
 DB_NAME = 'queue.sqlite3'
-LANES = ('bare', 'layers', 'monster_convert')        # monster_convert: monster_lane.py (DESIGN_PHASE5.md E), its own limit and gate
+# monster_convert: monster_lane.py (DESIGN_PHASE5.md E), its own limit and gate; label_review: label_review_lane.py (one at a time);
+# colour_lod: colour_lod_lane.py (colour-guided LODs of one unit, one at a time, user 2026-11-29)
+LANES = ('bare', 'layers', 'monster_convert', 'label_review', 'colour_lod')
 STATES = ('queued', 'starting', 'running', 'orphan', 'done', 'failed', 'cancelled')
 ACTIVE = ('starting', 'running', 'orphan')         # rows that hold a worker slot
 OPEN = ('queued',) + ACTIVE

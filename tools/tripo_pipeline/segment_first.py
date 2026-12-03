@@ -46,6 +46,7 @@ from scipy.spatial import cKDTree
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import lod_levels  # noqa: E402
 import seam_metrics  # noqa: E402
 import split_pieces as sp  # noqa: E402
 from palette import Palette, hsv, ramp  # noqa: E402
@@ -743,7 +744,7 @@ def hp_inert_snap(level, label, spec, a, b, info):
 
 def process(concept_dir, out_dir, levels=('0p4', '0p2', '0p1'), render=False, blend=True, palette_dir=None, overlap=False,
             cross_joint=None, prep_dir=None, fill=True, smooth_cuts=True, smooth_border=True, cut_band_pct=1.5, sliver_width_pct=1.0,
-            reduced_dir=None, source=None, label_hook=None):
+            reduced_dir=None, source=None, label_hook=None, label_override=None):
     """Whole split for one module. concept_dir: the folder with reduced/manifest.json of the reduction (reduced_dir overrides the
     reduced/ folder; source = the source GLB, recorded only); out_dir/prep/ (or prep_dir) from segment_first_prep.py. palette_dir:
     palette folder/JSON, default the palette prep.json recorded (what the reduction used). Overlap strips are off unless `overlap`; cross_joint False switches the
@@ -752,6 +753,8 @@ def process(concept_dir, out_dir, levels=('0p4', '0p2', '0p1'), render=False, bl
     (feature_hooks.make_hook: studs / rings) on the cleaned high-poly labels, before the sections are cut; it gets ctx (v, f, lab, area, part,
     part_names, ev, pal, colors, cos, module, out_dir, log) and returns {lab, info, summary, arrays, params}; its arrays go to
     out_dir/feature_labels.npz (in this prep's face order, not wearcut's) and its summary into segment_first.json `feature_labels`.
+    `label_override`: the user's LOD label edits (label_edits.make_override), applied to the final high-poly labels after the hook; unlike a
+    hook it may turn base faces into garment and back; its info goes into segment_first.json `label_edits` (label_edits_hp.npz beside it).
     Writes out_dir/pieces/ (lod_<lv>/..., pieces.json) and out_dir/segment_first.json."""
     concept_dir, out_dir = Path(concept_dir), Path(out_dir)
     reduced_dir = Path(reduced_dir) if reduced_dir else concept_dir / 'reduced'
@@ -806,6 +809,14 @@ def process(concept_dir, out_dir, levels=('0p4', '0p2', '0p1'), render=False, bl
         out_dir.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(out_dir / 'feature_labels.npz', label_old=lab_pre.astype(np.int8), label_new=lab.astype(np.int8),
                             **{k: np.asarray(a_) for k, a_ in (hook_res.get('arrays') or {}).items()})
+    edit_res = None
+    if label_override is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        edit_res = label_override(dict(v=v, f=f, lab=lab.copy(), pal=pal2, out_dir=out_dir))
+        new_lab = np.asarray(edit_res['lab'], lab.dtype)
+        if new_lab.shape != lab.shape:
+            raise ValueError('label override must return one label per face')
+        lab = new_lab
     lap('clean_labels_on_high_poly', t)
     t = time.monotonic()
     mf = {k: meta[k] for k in ('normalization_scale', 'normalization_origin_rotated', 'rotation_to_review', 'parts', 'module')}
@@ -849,7 +860,8 @@ def process(concept_dir, out_dir, levels=('0p4', '0p2', '0p1'), render=False, bl
     result = {'source': str(concept_dir), 'source_glb': str(source) if source else None, 'reduced': str(reduced_dir), 'module': 'body_armor', 'method': 'segment_first', 'style': 'roles', 'piece': 'pauldron',
               'rigid_method': 'given', 'overlap': bool(overlap), 'cross_joint': cj_info, 'levels': {}}
     seg = {'timing_s': timing, 'palette_hue_fit': hue_rep,
-           **({'feature_labels': {'spec': getattr(label_hook, 'spec', None), **hook_res.get('summary', {})}} if hook_res is not None else {}), 'potts': potts_info, 'reflood_unseen': reflood_info,
+           **({'feature_labels': {'spec': getattr(label_hook, 'spec', None), **hook_res.get('summary', {})}} if hook_res is not None else {}),
+           **({'label_edits': edit_res.get('info')} if edit_res is not None else {}), 'potts': potts_info, 'reflood_unseen': reflood_info,
            'absorb_small': absorb_info, 'fill_slivers': sliver_info, 'smooth_cuts': smooth_info, 'highpoly_seams': hp_seams, 'high_poly': {'faces': int(len(f)), 'wear_faces': int(wear.sum()),
                                                       'wear_area_share': float(area[wear].sum() / area.sum()),
                                                       'pieces': {names[l]: int((piece == l).sum()) for l in names},
@@ -860,7 +872,7 @@ def process(concept_dir, out_dir, levels=('0p4', '0p2', '0p1'), render=False, bl
         seg['knee_cops'] = meta['parts']['knee_cops']
     (out_dir / 'levels').mkdir(exist_ok=True)
     for lv in levels:
-        fraction = dict(LEVELS)[lv]
+        fraction = lod_levels.fraction(lv)          # a colour level (0p2c) splits at its standard level's error
         t = time.monotonic()
         faces_by, rinfo, v_lv = reduce_sections(v, fw, piece, fraction, {} if smooth_border else None, True)
         tr = time.monotonic() - t
@@ -933,15 +945,21 @@ def main(argv=None):
     ap.add_argument('--cut-band', type=float, default=1.5, help="cut straightening: faces within this %% of the height of a cut may move (default 1.5)")
     ap.add_argument('--no-smooth-border', action='store_true', help='keep the kept border polylines where the Douglas-Peucker pass left them')
     ap.add_argument('--feature-labels', metavar='SPEC', help='opt-in label pass on the cleaned high-poly labels: studs | rings:secondary | rings:void (feature_hooks.py)')
+    ap.add_argument('--label-edits', metavar='FILE', help="the user's LOD label edits (<module>/reduced/label_edits/lod_<lv>.json, label_edits.py), "
+                    'transferred to the high-poly labels before the sections are cut')
     a = ap.parse_args(argv)
     label_hook = None
     if a.feature_labels:
         import feature_hooks
         label_hook = feature_hooks.make_hook(a.feature_labels)
+    label_override = None
+    if a.label_edits:
+        import label_edits
+        label_override = label_edits.make_override(a.label_edits)
     process(a.concept_dir, a.out_dir, a.levels.split(','), a.render and not a.no_render, not a.no_blend, palette_dir=a.palette, overlap=a.overlap,
             cross_joint=False if a.no_cross_joint else None, prep_dir=a.prep_dir, fill=not a.no_fill_slivers,
             smooth_cuts=not a.no_smooth_cuts, smooth_border=not a.no_smooth_border, cut_band_pct=a.cut_band,
-            sliver_width_pct=a.sliver_width, reduced_dir=a.reduced, source=a.source, label_hook=label_hook)
+            sliver_width_pct=a.sliver_width, reduced_dir=a.reduced, source=a.source, label_hook=label_hook, label_override=label_override)
 
 
 if __name__ == '__main__':

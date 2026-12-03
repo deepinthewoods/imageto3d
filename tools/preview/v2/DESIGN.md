@@ -32,6 +32,7 @@ tools/preview/v2/
   actions.py     concept-stage verbs (wraps serve.action + new 'provisional' and direct 'approve'), unit decisions
   decisions.py   models/<set>/pipeline_v2.json read/write (rev, cross-process lock), chosen_lod.json writes (transactional), ready.json
   guard.py       (phase 1 review fixes, section 6) conflict errors, OS locks, single-writer server lock, intents, multi-file transaction
+  set_trash.py   (2026-11-27, section 7) a claimed set to the trash and back, in place: marker, excludes, withdrawn tasks, enforce
   queue.py       (phase 3) SQLite queue  .codex_jobs/_app/queue.sqlite3   -- NAME CLASH: server.py puts this folder first on sys.path, so a
                  file called queue.py would shadow the stdlib `queue` (concurrent.futures needs it). Call it taskqueue.py.
   orchestrator.py (phase 3/4) reconciler loop + lanes;  lanes/*.py
@@ -110,7 +111,9 @@ tools/preview/     (after phase 6) serve.py = library only (name rules, scan cac
  "history": [{"time": "...", "action": "approve_3d", "detail": {}}]}
 ```
 - `amount` groups: outfit sets `{"outfit": n}`; armour sets `{"body": n, "limbs": n}` (body = torso layer, limbs = gloves and
-  boots layers). Integers 0..100, default 100 (the prototype mixer default).
+  boots layers). Integers 0..100, default 100 (the prototype mixer default). Since 2026-11-28 outfit sets also have `"shoes": n`, and the file
+  has `"shoes": {race: {"join": "knee|ankle", "source": "own|bare|set:<name>"}}` (the per-race Shoes choice; absent race = the builder's default;
+  frozen as `aligned_approval.shoes`): DESIGN_PHASE3.md section G.
 - Every mutation bumps `rev` **including LOD picks** (their `chosen_lod.json` files and the bumped `pipeline_v2.json` are one transaction, section 6);
   mutating requests carry the `rev` the client saw and get **409** + the current item on mismatch. `lod_approval.required_races` (list) is
   written by the phase 3 approve and freezes the required races of the set.
@@ -157,6 +160,9 @@ while `model` is set (the client then renders the visible model once, one at a t
 provisional `approve, unapprove`; approved (unclaimed folder) `unapprove`; archive `approve, unarchive`; trash `restore`;
 3d / aligned / completed: none on hover in phase 1 (phase 3 adds them). The Trash tab also lists **Recovery** cards (`kind: "recovery"`, id
 `intent:<id>`, actions `complete`, `rollback`; section 6) for interrupted multi-step changes.
+Since 2026-11-27 (section 7) every claimed set card (`set:S` in approved / 3d / aligned / completed) has the hover action `trash` (none while the
+set is `recovering`), and the Trash tab lists the trashed sets as `set:S` cards with `stage: "trash"`, the action `restore`, `model: null` and
+a `trashed from <stage>` badge.
 
 ### GET /api/v2/item?id=<id>
 Concept-stage ids: the card plus `detail.races` exactly as `serve.set_card` races (`{name, images:{module:url}, info:{module:
@@ -190,7 +196,8 @@ job's record (`conversion_errors` entry of the unit such as the doubled interior
 **Allowlist.** Only these (id type, verb) pairs exist; anything else is a 400 (there is no fallthrough to `serve.action`, so the old site's
 `model:` / `approvedmodel:` branches are unreachable): concepts: provisional, approve, reject, archive; archive: provisional, approve, unarchive;
 provisional: approve, unapprove; approved: unapprove; legacy: approve, reject, archive; archlegacy: approve, unarchive; trash / trashlegacy:
-restore; set: drop_race, undrop_race, unapprove, approve, rebuild; intent: complete, rollback. v2 performs every move itself (section 6).
+restore; set: drop_race, undrop_race, unapprove, approve, rebuild, trash, restore (the last two: section 7, no `rev`); intent: complete, rollback.
+v2 performs every move itself (section 6).
 Concept verbs: `provisional` (concepts|archive -> provisional = old first hop), `approve` (concepts|archive -> approved directly,
 provisional -> approved, legacy flat -> `workflow.py promote --approve` as today), `reject`, `unapprove`, `archive`, `unarchive`,
 `restore`. Direct approve = rename into `approved/` (refuse when `provisional/<S>` or `approved/<S>` exists) then
@@ -233,6 +240,11 @@ Undo never turns an absent pick into a saved default). All writes are **transact
 restores the replaced ones and answers 400; after a crash the next server start completes the rollback. Every successful write bumps the set's
 `rev`. Response `{"ok": true, "written": n, "previous": {"race/module": lod|null}, "rev": new}`. The client's Undo of All sends `previous` once
 with the rev "All" returned and stops on a conflict.
+
+### POST /api/v2/mirror  (2026-11-29)
+
+`{id: "set:S", race, module, job, rev, mirror: "none" | "left" | "right", snap?}`: the Mirror choice of one OUTFIT unit, saved like a LOD pick
+(`<module>/mirror_choice.json` + the set's rev in one transaction; 409 `rev` / `job` / `locked`). `DESIGN_PHASE3.md` section H.
 
 ### POST /api/v2/thumbnail?url=<glb url>  (PNG body <= 8 MB) -> `serve.write_thumb`.
 A card's `thumbnail` for 3d/aligned/completed is the first reduced unit's fresh `lod_error_<lod>.thumb.png?v=<mtime>` when present, else the
@@ -314,6 +326,70 @@ read-only server. JSON bodies <= 4 KB, thumbnail <= 8 MB; JSON over 4 KB is gzip
   resolved every write of the set is 409 `recovering`.
 - **Promotions (phase 1 review #3, #4)**: a legacy approve marks `approved/<set>/.preview-promotion.json` with a `promotion_id` that the origin sidecar
   and the intent also record; an Undo withdraws only that promotion, and Recovery `complete` accepts a promotion that was already claimed.
+
+## 7. Trash for claimed sets (2026-11-27, user: "the ability to put different kinds of stuff in trash"; `set_trash.py`, `test_set_trash.py`)
+Until now only concept folders could be rejected into `trash/concepts/`. A **claimed** set (`set:S` in Approved in progress, 3D, Aligned or
+Completed) now has the set verbs `trash` and `restore`.
+
+**Design choice: trashed IN PLACE, by a marker; nothing of the set moves.** `trash/sets/<S>/trashed.json` is the trash. Moving the set's folders
+(`<stage>/<S>--<job>/`, `models/<S>/`, `models/<S>_<race>/`, `post_select/...`) into `trash/sets/` was rejected because it is the less safe
+of the two with the code as it is:
+- `models/` holds symlinks (`source.glb` -> `D:\godot_characters_3d\...`) and hard links, and the offload drive mirrors modules **by their relative
+  path** (`offload_models.py`, the copy-back before `rewear.py` / `relabel_module.py`): a moved module no longer matches its offloaded half.
+- absolute job and module paths are recorded elsewhere (`supervisor_state.json` `sets[].path`, task descriptors' `outputs`, queue rows'
+  `module_dir`, `ready.json` slot paths): a move leaves them all dangling until Restore.
+- a daemon pass that is already running (a gate-2 `workflow.py ready`, `finish_sets.py`, a layer build) would meet half-moved folders, and on
+  Windows a directory with one open file cannot be renamed at all, so a six-folder move regularly ends half done.
+In place, every such race is harmless (the file simply stays where everybody expects it), Restore is exact by construction (the stage is
+derived from the same untouched files), and "nothing is deleted" needs no proof.
+
+**What the marker does in the app.** `catalog.derive_all` keeps a trashed set out of `sets` (it is in `derived['trashed']` = `{S: {marker,
+info}}`) and `catalog.derive_one` answers None for it. Everything else follows from that: no card in a stage tab, no leftover concept card of
+its race fronts, no set verb / LOD / Amount write or Release (409 `code: trashed`), no label edit (404), no reconcile step (nothing queued, nothing revoked: a
+Completed set keeps its `ready.json` untouched), no Mix / donor layer (`/api/v2/layers`), no Rebuild stale. `actions.task_approved` refuses
+its layers tasks. A marker that exists but cannot be read keeps the set trashed (fail closed; the card has no Restore until the file is
+repaired). An approval (direct, provisional -> approved, legacy) of a concept with the id of a trashed set is refused (409 `trashed`): its
+job would vanish into the trashed set.
+**An exporter must skip a set that has `trash/sets/<S>/trashed.json`**, even though its `models/<S>/ready.json` is still there.
+
+**What stops the pipeline (existing mechanisms only; no daemon code changed).**
+| Processing | Mechanism | Lifted by Restore |
+| --- | --- | --- |
+| conversions (convert worker) | exact `!<id>` lines in `convert_sets.txt` for the set id, the prefix of each of its job folders and its own family ids `S_<race>` / `S_gnome` (`convert_list.add_excludes`; never a wildcard, never an id that is a set of its own) | exactly the lines this trash added (`remove_excludes`); a `!` line that was there before stays (warning) |
+| views, fronts (view runner) | the set's `views--` / `fronts--` task descriptors move from `.codex_jobs/_batch/tasks/` to `trash/sets/<S>/tasks/` (`view_batch.py`'s own withdrawal: no descriptor, no launch); status files stay | descriptors move back; a status the runner set to `cancelled` / `task withdrawn` becomes `pending` again |
+| claims of further races, `workflow.py ready` (supervisor gates 1 and 2) | both gates only act on sets that have task descriptors (`tools/test_pipeline_supervisor.py` pins this) | with the descriptors |
+| layer builds (orchestrator) | queued tasks cancelled (no `cancel_gen`); not in `derive_all()['sets']`; `task_approved` False | reconcile queues what is missing again |
+`set_trash.enforce` runs in every orchestrator pass (cheap while the trash is empty): a descriptor of a trashed set that appears later (a
+supervisor pass that was already running, a retried `add-views`) is withdrawn unless its Codex job is in flight, a missing exclude line is put
+back, the id of a new job folder is excluded too; what it adds is recorded in the marker so Restore lifts it. Sets with an unresolved intent
+are left alone. `finish_sets.py` may still move a fully converted trashed set from `processing/` to `completed/` (harmless: the stage is
+derived, the marker's `jobs` list is information only).
+
+**Refusals (nothing changes).** 409 `active` with the reasons (`changes`) while something of the set runs that none of the above can stop:
+a live `convert_locks/<job>.lock` or `.module_locks/*.lock` holder, a Colab module in flight (any `colab_state.json` / `colab_reduce.json`
+state but `failed` / `generated` / `processed` / `downloaded`), a `running` / `launching` view or fronts task, a starting / running layer
+build. 409 `busy` while the set's claim lock is held; 409 `recovering` while it has an unresolved intent. The excludes are written BEFORE the
+second activity check (after `set_trash.SETTLE` seconds when a job of the set is staged), so a worker that read the list just before is
+seen by its job lock and the trash rolls back; a conversion that already runs is never interrupted. A module with a submission record
+(`studio_submission.json`) and no reduced model, with nothing running for it (a paid generation waiting at the provider), does not refuse:
+the answer's `warning` names it, because it is only collected and reduced after a Restore.
+
+**Steps and recovery.** Under `serve.LOCK`, the set's decision lock and its claim lock: intent (`kind: set_trash`, `verb`, `set`, `plan`) ->
+excludes -> second check -> descriptors -> queued builds -> the marker LAST; Restore: descriptors -> excludes -> the marker retired LAST
+(renamed `restored-<time>.json`; the folder is the set's trash history). Both directions are idempotent. A failure rolls back and removes the
+intent; a failed rollback (or a crash) leaves a Recovery card (`complete` = finish it, `rollback` = undo it; ending in the trash checks the
+activity again) and the set read-only (`recovering`). A descriptor that was created again while the set was trashed is never overwritten: the
+old one is kept under `trash/sets/<S>/superseded/<time>/` and Restore reports it.
+
+**Marker** `trash/sets/<S>/trashed.json`: `{"schema": 1, "set", "trashed_at", "stage" (where it was), "kind", "excludes": [lines this trash
+added], "excludes_present": [lines that were there], "tasks": [withdrawn descriptor names], "queue_cancelled", "jobs": [job folders, in place],
+"models": [model folders, in place], "note"}`. Responses: `trash` -> `{"ok", "stage": "trash", "stage_before", "excludes", "tasks_withdrawn",
+"queue_cancelled", "undo": {"verb": "restore", "id": "set:S"}}`; `restore` -> `{"ok", "stage", "stage_before", "tasks_restored", "superseded",
+"excludes_removed", "undo": null, "warning"?}`.
+
+**Not covered.** Unclaimed concept folders keep their own verbs (`approved:S` / `provisional:S`: Unapprove, then Reject); monsters and
+legacy flat entries are unchanged. The client offers Trash on the card (hover) in Approved / 3D / Aligned / Completed and in the Approved
+dialog, always behind a confirmation (`actions.js trashSet`).
 
 ### CUTOVER notes (phase 1 review #2 and #9: legacy writers; resolved in phase 6: the old site's handlers were removed)
 The two remaining partial findings are coexistence issues with the OLD site (`tools/preview/serve.py` on :8765), not v2 defects: its Unapprove handler

@@ -9,17 +9,21 @@ is the whole write surface. What the moves guarantee:
 * a trash move writes the origin sidecar into the folder BEFORE renaming it (removed again when the rename fails);
 * a flat (several files) move first writes an intent record (guard.py), rolls back on failure and leaves the intent as a
   "Recovery" card (Complete / Roll back) when even that fails;
+* a claimed set goes to the trash IN PLACE (`set:<S>` `trash` / `restore`, set_trash.py): no folder of it moves; the same intent /
+  Recovery rules apply to its steps (DESIGN.md section 7);
 * responses carry POSIX paths.
 """
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import datetime
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -32,9 +36,12 @@ import catalog  # noqa: E402
 import convert_list  # noqa: E402
 import decisions  # noqa: E402
 import guard  # noqa: E402
+import label_review_lane  # noqa: E402  (the label_review lane: 3D dialog, Queue label review)
+import colour_lod_lane  # noqa: E402  (the colour_lod lane: 3D dialog, Colour LODs)
 import modes  # noqa: E402
 import monster_lane  # noqa: E402  (phase 5: the monster_convert lane)
 import monsters_v2  # noqa: E402  (phase 5: mconcept: / monster: verbs, their own allowlist monsters_v2.ALLOWED)
+import set_trash  # noqa: E402  (the set verbs `trash` / `restore`: DESIGN.md section 7)
 import settings as app_settings  # noqa: E402
 import taskqueue  # noqa: E402
 from claim_lock import ClaimBusy, claim_lock  # noqa: E402  (tools/tripo_pipeline on sys.path through guard.py)
@@ -54,8 +61,10 @@ ALLOWED = frozenset({
     ('trash', 'restore'), ('trashlegacy', 'restore'),
     ('intent', 'complete'), ('intent', 'rollback'),
     ('set', 'drop_race'), ('set', 'undrop_race'), ('set', 'unapprove'), ('set', 'approve'), ('set', 'rebuild'),
+    ('set', 'trash'), ('set', 'restore'),
 })
-SET_VERBS = ('drop_race', 'undrop_race', 'unapprove', 'approve', 'rebuild')
+SET_VERBS = ('drop_race', 'undrop_race', 'unapprove', 'approve', 'rebuild', 'trash', 'restore')
+TRASH_VERBS = ('trash', 'restore')            # a claimed set to / from the trash (set_trash.py): no rev, the set's files stay in place
 FLAT_TYPES = ('legacy', 'archlegacy', 'trashlegacy')
 WITHDRAWN = guard.APP / 'withdrawn'
 PROMOTION_MARK = '.preview-promotion.json'       # written into approved/<set>/ by a legacy approve; travels with the folder into its job when claimed
@@ -425,6 +434,7 @@ def legacy_approve(root: Path, kind: str, parts: list[str]) -> dict:
     approved_set = f'{batch.name}_{key}'               # workflow.promote's default set id
     if (root / 'approved' / approved_set).exists():
         raise FileExistsError(f'approved/{approved_set} already exists')
+    set_trash.refuse_trashed(root, approved_set, 'approving a set with this id')
     check_namespace(root, approved_set)
     dst = serve.unique(root / 'trash' / 'concepts' / batch.name)
     result: dict = {}
@@ -548,6 +558,8 @@ def resolve_intent(root: Path, intent_id: str, verb: str) -> dict:
                 raise guard.Conflict('A file of this write was changed again since; choose Complete (keep) or Roll back (restore the backups)')
         elif kind == 'flat_move':
             (_complete_flat if verb == 'complete' else _rollback_flat)(root, rec)
+        elif kind == set_trash.KIND:
+            set_trash.resolve(root, rec, verb)                  # complete = finish the trash / restore, rollback = undo it (both idempotent)
         else:
             raise ValueError('This recovery entry cannot be resolved here; its file is in .codex_jobs/_app/intents/')
         guard.finish_intent(root, intent_id)
@@ -613,6 +625,7 @@ def concept_action(root: Path, verb: str, item_id: str, args: dict) -> dict:
         # approval = the processing request (DESIGN_PHASE4.md B / H): once the set is in approved/, it goes on the convert list; the set id's
         # family namespace is reserved first (phase 5 review row 3)
         if kind in ('concepts', 'archive', 'provisional'):
+            set_trash.refuse_trashed(root, name, 'approving a set with this id')     # its new job would vanish into the trashed set
             check_namespace(root, name)
         if kind in ('concepts', 'archive'):
             result = add_to_convert_list(root, name, direct_approve(root, kind, name))
@@ -789,6 +802,10 @@ def task_approved(root: Path, task: dict, derived: dict | None = None) -> bool:
     the variant is not approved)."""
     if task.get('lane') == monster_lane.LANE:
         return monster_lane.task_wanted(root, task)[0]
+    if task.get('lane') == label_review_lane.LANE:              # an unapproved set in the 3D stage, not in the trash
+        return label_review_lane.wanted(root, task)[0]
+    if task.get('lane') == colour_lod_lane.LANE:                # a reduced unit of an unapproved set in the 3D stage, not in the trash
+        return colour_lod_lane.wanted(root, task)[0]
     args = task.get('args') if isinstance(task.get('args'), dict) else {}
     if task.get('lane') == 'bare':
         race = args.get('race') or task.get('unit')
@@ -797,6 +814,8 @@ def task_approved(root: Path, task: dict, derived: dict | None = None) -> bool:
         return any((info['locked'] and race in info['races']) or info.get('derive_error') for info in derived['sets'].values())
     set_name = task.get('set_name')
     if not isinstance(set_name, str) or not NAME.fullmatch(set_name):
+        return False
+    if set_trash.is_trashed(root, set_name):                    # in the trash: nothing of it is built (DESIGN.md section 7)
         return False
     try:
         dec = decisions.load(root, set_name)
@@ -843,8 +862,8 @@ def _units_arg(args: dict) -> tuple[dict[str, dict], dict[str, str]]:
     lods = args.get('lods') if args.get('lods') is not None else {}
     if not isinstance(lods, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in lods.items()):
         raise ValueError('args.lods must map "race/module" to a LOD')
-    bad = sorted({v['lod'] for v in units.values()} | set(lods.values()) - set(decisions.LOD_LEVELS))
-    bad = [b for b in bad if b not in decisions.LOD_LEVELS]
+    bad = sorted({v['lod'] for v in units.values()} | set(lods.values()) - set(decisions.ALL_LODS))
+    bad = [b for b in bad if b not in decisions.ALL_LODS]
     if bad:
         raise ValueError(f'Invalid LOD {bad[0]!r}')
     wrong = sorted(k for k, v in lods.items() if k in units and units[k]['lod'] != v)
@@ -885,6 +904,10 @@ def approve_3d(root: Path, set_name: str, rev: object, args: dict) -> dict:
             raise ValueError(f'{set_name} is not ready for approval: ' + (', '.join(missing) if missing else 'every race is dropped'))
         now = {_unit_key(u): {'job': u['job'], 'lod': u['lod']} for u in live}
         diffs = _diff('unit', {k: {'job': v['job'], 'lod': v['lod']} for k, v in shown.items()}, now, lambda v: f'job {v["job"]} lod {v["lod"]}')
+        # the Mirror choice the client displayed (user 2026-11-29; `mirror` = the spec 'left:1.0' or null, only checked when sent)
+        spec_now = {_unit_key(u): builds.lb().mirror_spec(u.get('mirror')) for u in live}
+        diffs += [f'unit {k}: mirror {v["mirror"] or "none"} displayed, {spec_now[k] or "none"} now' for k, v in sorted(shown.items())
+                  if 'mirror' in v and k in spec_now and v['mirror'] != spec_now[k]]
         saved = {_unit_key(u) for u in live if u['lod_saved']}
         # args.lods must name EXACTLY the never-saved units (re-check R15): a saved one, an unknown one or a missing one is a change
         diffs += [f'unit {k}: its LOD was saved meanwhile' for k in sorted(set(unsaved) & saved)]
@@ -902,6 +925,8 @@ def approve_3d(root: Path, set_name: str, rev: object, args: dict) -> dict:
             if not glb.is_file():
                 raise ValueError(f'{key} has no {lod} model')
             approved[key] = {'job': unit['job'], 'lod': lod, 'glb_sha256': builds.file_sha256(glb)}
+            if unit.get('mirror'):                             # frozen with the LOD (user 2026-11-29); the build reads <module>/mirror_choice.json
+                approved[key]['mirror'] = dict(unit['mirror'])
         data = decisions.approve_3d(root, set_name, rev, writes, approved, info['required_races'])
         queue_error = None
         try:
@@ -915,20 +940,40 @@ def approve_3d(root: Path, set_name: str, rev: object, args: dict) -> dict:
     return out | ({'queue_error': queue_error} if queue_error else {})
 
 
-def _amount_arg(raw: object, kind: str, races: list[str]) -> dict[str, dict[str, int]]:
-    """args.amount = {race: {group: 0..100}}: the client's FULL map (every live race, every group of the kind). Another set of races is a 409
-    `changed`; a missing / unknown group or a bad value a 400."""
+def _amount_arg(raw: object, kind: str, races: list[str], groups_of: dict | None = None) -> dict[str, dict[str, int]]:
+    """args.amount = {race: {group: 0..100}}: the client's FULL map (every live race, every group of the kind; `groups_of` = {race: groups}
+    where a race has more, the Shoulders: catalog.amount_groups). Another set of races is a 409 `changed`; a missing / unknown group or a bad
+    value a 400."""
     if not isinstance(raw, dict):
         raise ValueError('args.amount is required: {race: {group: 0..100}} for every race the client displayed')
     diffs = _diff('race', {r: True for r in raw}, {r: True for r in races}, str)
     if diffs:
         raise guard.Changed('the races changed since the set was displayed (' + '; '.join(diffs[:6]) + ')', changes=diffs)
-    groups = catalog.AMOUNT_GROUPS.get(kind, ('outfit',))
     out: dict[str, dict[str, int]] = {}
     for race, values in raw.items():
+        groups = (groups_of or {}).get(race) or catalog.AMOUNT_GROUPS.get(kind, ('outfit',))
         if not isinstance(values, dict) or sorted(values) != sorted(groups):
             raise ValueError(f'amount.{race}: a {kind} set has exactly the groups {", ".join(groups)}')
         out[race] = {group: _percent(value) for group, value in values.items()}
+    return out
+
+
+def _amount_to_save(root: Path, info: dict, given: dict[str, dict[str, int]]) -> dict[str, dict[str, int]]:
+    """The part of an approved amount map (`given`, every race and group, frozen whole in aligned_approval.amount and ready.json) that is SAVED
+    into `amount` (user 2026-12-02, DESIGN_PHASE3.md K): a group that has a saved Amount, or whose approved value is not the automatic one the
+    server shows (a slider moved but not saved yet). An unsaved group approved at its automatic value stays unsaved (auto), so its "auto" mark and
+    reset stay; `amount changed since approval` compares the shown (saved, else automatic) value with the frozen one."""
+    if info['kind'] == 'outfit' and any(str(s.get('choice', {}).get('source', '')).startswith('set:') for s in catalog.shoes_of_set(info).values()):
+        try:                         # another set's shoes: their curve is in that set's build (catalog._derive_all does the same)
+            catalog.apply_auto(info, catalog.derive_all(root)['sets'])
+        except Exception:  # noqa: BLE001  (then such a value is simply saved)
+            pass
+    dec, auto = info['decisions'], info.get('auto_amount') or {}
+    out: dict[str, dict[str, int]] = {}
+    for race, groups in given.items():
+        keep = {g: v for g, v in groups.items() if catalog.saved_amount(dec, race, g) is not None or v != catalog.effective_amount(dec, auto, race, g)}
+        if keep:
+            out[race] = keep
     return out
 
 
@@ -946,9 +991,89 @@ def _ids_arg(args: dict, name: str) -> dict[str, str | None]:
     return raw
 
 
+def _shoe_donor(root: Path, set_name: str, race: str, join: str, donor: str) -> dict:
+    """The published shoe pair of ANOTHER outfit set for `race` at `join` (the Shoes dropdown's `set:<name>`): {set, module (dir), lod,
+    build_id}. ValueError when that set has no such published pair (same race, same join: the seams differ per race and per join)."""
+    low = catalog.SHOE_JOINS[join][1]
+    other = catalog.derive_one(root, donor) if donor != set_name else None
+    rec = other['builds'].get(f'{race}/outfit') if other and other['kind'] == 'outfit' and other['locked'] else None
+    unit = next((u for u in other['units'] if u['race'] == race and u['module'] == 'outfit' and u['status'] == 'reduced'), None) if rec else None
+    if not unit or rec['status'] not in builds.BUILT or not all(f'{low}.{side}' in rec['slots'] for side in 'lr'):
+        raise ValueError(f'{donor} has no published shoes for {race} at the {join}')
+    return {'set': donor, 'module': builds.module_dir(root, unit['model_set'], unit['job'], race, 'outfit'), 'job': unit['job'], 'lod': rec['lod'],
+            'build_id': rec['build_id']}
+
+
+def _shoe_choice(root: Path, set_name: str, race: str, state: dict, choice: object) -> tuple[dict, dict | None]:
+    """Check one shoe choice against what is built (catalog.shoes_state): ({join, source}, the donor record | None). ValueError otherwise."""
+    problem = decisions.shoe_choice_problem(choice)
+    if problem:
+        raise ValueError(f'shoes.{race} {problem}')
+    join, source = choice['join'], choice['source']
+    if not state['joins'][join]['outfit']:
+        raise ValueError(f'shoes.{race}: the {join} join is not built for this race')
+    if source == 'own' and not state['joins'][join]['own']:
+        raise ValueError(f'shoes.{race}: this set has no shoes of its own at the {join} (barefoot, or the footwear ends above it)')
+    donor = _shoe_donor(root, set_name, race, join, source.removeprefix('set:')) if source.startswith('set:') else None
+    return {'join': join, 'source': source}, donor
+
+
+def _shoes_arg(root: Path, raw: object, set_name: str, states: dict) -> dict[str, tuple[dict, dict | None]]:
+    """args.shoes = {race: {join, source}} of an outfit set: the shoe choice the client displayed for every race that has shoe joins
+    (catalog.shoes_of_set). Another set of races is a 409 `changed`, a choice that is not built a 400. Absent (a client from before the
+    Shoes control): the saved choice, else the automatic default, is approved."""
+    if raw is None:
+        raw = {race: state['choice'] for race, state in states.items()}
+    if not isinstance(raw, dict):
+        raise ValueError('args.shoes must be {race: {join, source}} for every race with shoes')
+    diffs = _diff('shoes', {r: True for r in raw}, {r: True for r in states}, str)
+    if diffs:
+        raise guard.Changed('the races with shoes changed since the set was displayed (' + '; '.join(diffs[:6]) + ')', changes=diffs)
+    return {race: _shoe_choice(root, set_name, race, states[race], choice) for race, choice in raw.items()}
+
+
+# the per-race fit checkboxes of an armour set (user 2026-12-01): key -> the words its messages use
+FIT_WORDS = {'hand_fit': {'arg': 'for every race with gloves', 'name': 'hand fit', 'what': 'the glove hand fit', 'control': 'Fit glove hands',
+                          'pieces': 'hand-fitted gloves', 'pair': 'hand-fitted pair', 'gloves': 'gloves', 'has': 'gloves to fit'},
+             'foot_fit': {'arg': 'for every race with legs', 'name': 'foot fit', 'what': 'the boot foot fit', 'control': 'Fit boot feet',
+                          'pieces': 'foot-fitted boots', 'pair': 'foot-fitted pair', 'gloves': 'boots', 'has': 'boots to fit'}}
+
+
+def _fit_arg(key: str, raw: object, states: dict) -> dict[str, bool]:
+    """args.hand_fit / args.foot_fit = {race: bool} of an armour set (`key`): the Fit glove hands / Fit boot feet checkbox the client displayed for
+    every race with a gauntlet build (catalog.hand_fit_of_set / foot_fit_of_set: the latter only races with legs). Another set of races, or a value
+    that is not the saved one, is a 409 `changed`; a value that is not true / false a 400; an ON race whose published build has no fitted pair a 409
+    asking for a rebuild. Absent (a client from before the control): the saved values."""
+    w = FIT_WORDS[key]
+    if raw is None:
+        raw = {race: state['on'] for race, state in states.items()}
+    if not isinstance(raw, dict) or not all(isinstance(on, bool) for on in raw.values()):
+        raise ValueError(f'args.{key} must be {{race: true | false}} {w["arg"]}')
+    diffs = _diff(w['name'], raw, {race: state['on'] for race, state in states.items()}, lambda on: 'on' if on else 'off')
+    if diffs:
+        raise guard.Changed(f'{w["what"]} changed since the set was displayed (' + '; '.join(diffs[:6]) + '); review it again', changes=diffs)
+    missing = [race for race, on in raw.items() if on and not states[race]['available']]
+    if missing:
+        text = [f'{w["name"]} {race}: on, but the published gauntlet build has no {w["pieces"]} ({states[race]["reason"] or "rebuild it"})' for race in missing]
+        raise guard.Changed(f'{w["control"]} is on for ' + ', '.join(missing) + f' but its published {w["gloves"]} have no {w["pair"]}: rebuild the set '
+                            '(or turn the option off)', changes=text)
+    return dict(raw)
+
+
+def _hand_fit_arg(raw: object, states: dict) -> dict[str, bool]:
+    return _fit_arg('hand_fit', raw, states)
+
+
+def _foot_fit_arg(raw: object, states: dict) -> dict[str, bool]:
+    return _fit_arg('foot_fit', raw, states)
+
+
 def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
     """`approve` in aligned / completed (DESIGN_PHASE3.md A, D.5, E). The request carries what the client displayed: `args.builds` =
-    {"race/module": build_id}, `args.bare` = {race: bare build_id}, `args.amount` (full map); under the set lock they must be the published ids
+    {"race/module": build_id}, `args.bare` = {race: bare build_id}, `args.amount` (full map) and, for an outfit, `args.shoes` (the shoe choice
+    per race, `_shoes_arg`; frozen into `aligned_approval.shoes` and written to ready.json as `races.<race>.shoes`) and, for an armour set, `args.hand_fit` (the Fit glove hands checkbox per race, `_hand_fit_arg`; frozen into
+    `aligned_approval.hand_fit` and written as `races.<race>.hand_fit`) and `args.foot_fit` (the Fit boot feet checkbox per race with legs, `_foot_fit_arg`,
+    the same way: `aligned_approval.foot_fit`, `races.<race>.foot_fit`); under the set lock they must be the published ids
     (409 `changed`, review F1). Every displayed build is then re-checked synchronously: the module and bare fingerprints are recomputed and the
     approved source GLB rehashed; a stale build or a changed source is a 409 `stale` (review F2). ONE transaction writes `aligned_approval`
     (units, bare ids, amount, a new `approval_id`) and `models/<set>/ready.json` (same approval_id; every path relative to the project root and
@@ -979,7 +1104,12 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
         diffs = _diff('build', shown_builds, now_builds, str) + _diff('bare', shown_bare, now_bare, str)
         if diffs:
             raise guard.Changed('the layers changed since they were displayed (' + '; '.join(diffs[:6]) + '); review them again', changes=diffs)
-        given = _amount_arg(args.get('amount'), info['kind'], races)
+        given = _amount_arg(args.get('amount'), info['kind'], races, {race: catalog.amount_groups(info, race) for race in races})
+        shoes = _shoes_arg(root, args.get('shoes'), set_name, catalog.shoes_of_set(info))
+        fit_states, foot_states = catalog.hand_fit_of_set(info), catalog.foot_fit_of_set(info)
+        fit = _hand_fit_arg(args.get('hand_fit'), fit_states)
+        foot = _foot_fit_arg(args.get('foot_fit'), foot_states)
+        to_save = _amount_to_save(root, info, given)
         changed = [k for k, rec in info['builds'].items() if rec['status'] == builds.SOURCE_CHANGED]
         if changed:
             raise guard.StaleBuild(f'the approved LOD file of {", ".join(changed)} changed since the 3D approval; send the set back to 3D',
@@ -1000,8 +1130,10 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
             module = builds.module_dir(root, unit['model_set'], unit['job'], unit['race'], unit['module'])
             modules[key] = (unit, module, rec['lod'])
             try:
-                if builds.lb().fingerprint_module(module, rec['lod']) != (builds.module_snapshot(module, rec['lod'])[0] or {}).get('fingerprint'):
+                if builds.source_fingerprint(module, rec['lod']) != (builds.module_snapshot(module, rec['lod'])[0] or {}).get('fingerprint'):
                     stale.append(f'{key} (code or inputs changed since the build)')
+                if builds.mirror_choice(module) != approved[key].get('mirror'):
+                    stale.append(f'{key} (the mirror choice is not the one the 3D approval froze; send the set back to 3D)')
                 if builds.file_sha256(builds.source_glb(module, rec['lod'])) != approved[key].get('glb_sha256'):
                     stale.append(f'{key} (the approved LOD file changed)')
             except OSError as exc:
@@ -1038,7 +1170,12 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                     glb = builds.contained(out_root / ptr['slots'][slot]['glb'], folder)
                     slots[slot] = {'glb': builds.rel_path(root, glb), 'sha256': ptr['slots'][slot]['sha256']}     # (verified just now)
                 units[key] = {'job': approved[key]['job'], 'lod': lod, 'build_id': ptr['build_id']}
-                ready_units[unit['race']][unit['module']] = units[key] | {'slots': slots}
+                # the unit's Mirror choice (user 2026-11-29): what the 3D approval froze must be what this build was made with
+                frozen = builds.lb().mirror_spec(approved[key].get('mirror'))
+                if ptr.get('mirror') != frozen:
+                    changes.append(f'build {key}: built with mirror {ptr.get("mirror") or "none"}, the approval says {frozen or "none"}')
+                    continue
+                ready_units[unit['race']][unit['module']] = units[key] | {'slots': slots} | ({'mirror': dict(approved[key]['mirror'])} if frozen else {})
             for race in races:
                 ptr, problem = builds.bare_snapshot(root, race, fresh=True)
                 if not ptr or ptr['build_id'] != shown_bare.get(race):
@@ -1049,6 +1186,40 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                     continue
                 out_root = builds.bare_root(root) / race
                 bare_dirs[race] = builds.rel_path(root, builds.contained(out_root / ptr['build_id'], out_root))
+                if race in shoes and shoes[race][0]['source'] == 'bare':
+                    low = catalog.SHOE_JOINS[shoes[race][0]['join']][1]
+                    if not all(f'{low}.{side}' in ptr['slots'] for side in 'lr'):       # a bare build from before the foot layers
+                        raise ValueError(f'the bare layers of {race} have no {low} layers: rebuild them')
+            # the shoes of every race (an outfit set): which layers of the manifest make the approved combination. Own shoes and bare feet
+            # are slots of the unit / bare build above; a donor's pair is re-read now (full validation, bytes rehashed) and named in full
+            ready_shoes = {}
+            for race, (choice, donor) in shoes.items():
+                above, low = catalog.SHOE_JOINS[choice['join']]
+                entry = choice | {'outfit_slot': above, 'slots': [f'{low}.l', f'{low}.r']}
+                if donor:
+                    ptr, problem = builds.module_snapshot(donor['module'], donor['lod'], fresh=True)
+                    if not ptr or ptr['build_id'] != donor['build_id'] or not all(slot in ptr['slots'] for slot in entry['slots']):
+                        changes.append(f'shoes {race}: the build of {donor["set"]} changed ({problem or "republished"})')
+                        continue
+                    folder = donor['module'] / 'layers' / ptr['build_id']
+                    entry['donor'] = {'set': donor['set'], 'job': donor['job'], 'lod': donor['lod'], 'build_id': ptr['build_id'],
+                                      'slots': {slot: {'glb': builds.rel_path(root, builds.contained(donor['module'] / 'layers' / ptr['slots'][slot]['glb'], folder)),
+                                                       'sha256': ptr['slots'][slot]['sha256']} for slot in entry['slots']}}
+                ready_shoes[race] = entry
+            # Fit glove hands (user 2026-12-01): the race's own gloves are the variant pair `lower_arm_handfit.r/.l` of the gauntlet unit's slots
+            # (their sha256 is in the unit's slot list above); the pair must be in the build that is approved now
+            # Fit boot feet (user 2026-12-01) works the same way with the boot pair `lower_leg_footfit.r/.l`
+            ready_fit, ready_foot = {}, {}
+            for ready_map, chosen_fit, variants, words in ((ready_fit, fit, catalog.HAND_FIT_SLOTS, 'hand fit'), (ready_foot, foot, catalog.FOOT_FIT_SLOTS, 'foot fit')):
+                for race, on in chosen_fit.items():
+                    entry = {'on': on}
+                    if on:
+                        have = (ready_units[race].get('right_gauntlet_boot') or {}).get('slots', {})
+                        if not all(variant in have for variant in variants.values()):
+                            changes.append(f'{words} {race}: the approved gauntlet build has no {"hand-fitted gloves" if variants is catalog.HAND_FIT_SLOTS else "foot-fitted boots"} (rebuild it)')
+                            continue
+                        entry['slots'] = dict(variants)
+                    ready_map[race] = entry
             if changes:
                 raise guard.Changed('the layers changed while approving (' + '; '.join(changes[:6]) + '); review them again', changes=changes)
             # Phase 4 review F11: the pinned source digest and the input fingerprints are validated AGAIN here, at commit, under the publish
@@ -1058,7 +1229,7 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                 try:
                     if builds.file_sha256(builds.source_glb(module, lod)) != approved[key].get('glb_sha256'):
                         late.append(f'{key} (the approved LOD file changed while approving)')
-                    elif builds.lb().fingerprint_module(module, lod) != fresh_fp.get(key):
+                    elif builds.source_fingerprint(module, lod) != fresh_fp.get(key):
                         late.append(f'{key} (the inputs changed while approving)')
                 except OSError as exc:
                     late.append(f'{key} ({exc})')
@@ -1072,11 +1243,18 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                 raise guard.StaleBuild('the layers became stale while approving: ' + ', '.join(late[:8]) + '; review them again', changes=late)
             stamp, approval_id = guard.now(), uuid.uuid4().hex
             ready = {'schema': 1, 'set': set_name, 'kind': info['kind'], 'approved_at': stamp, 'approval_id': approval_id,
-                     'races': {race: {'amount': given[race], 'units': ready_units[race]} for race in races}, 'bare': bare_dirs}
+                     'races': {race: {'amount': given[race], 'units': ready_units[race]} | ({'shoes': ready_shoes[race]} if race in ready_shoes else {})
+                               | ({'hand_fit': ready_fit[race]} if race in ready_fit else {})
+                               | ({'foot_fit': ready_foot[race]} if race in ready_foot else {}) for race in races}, 'bare': bare_dirs}
             raw = decisions.ready_bytes(ready)
+            chosen = {race: choice for race, (choice, _donor) in shoes.items()}
             aligned = {'time': stamp, 'approval_id': approval_id, 'units': units, 'amount': given, 'bare': {r: now_bare[r] for r in races},
-                       'ready_sha256': decisions.ready_digest(raw)}
-            data = decisions.approve_aligned(root, set_name, rev, aligned, given, decisions.models_dir(root, set_name) / decisions.READY, raw)
+                       'ready_sha256': decisions.ready_digest(raw)} | ({'shoes': chosen} if chosen else {}) | ({'hand_fit': dict(fit)} if fit else {}) | ({'foot_fit': dict(foot)} if foot else {})
+            # the fit values: what was approved IS the effective value (checked above), so only races with a saved choice are written again (an
+            # unsaved race stays on its default); the frozen values are in aligned_approval
+            data = decisions.approve_aligned(root, set_name, rev, aligned, to_save, decisions.models_dir(root, set_name) / decisions.READY, raw, chosen,
+                                             {r: v for r, v in fit.items() if fit_states[r]['saved'] is not None},
+                                             {r: v for r, v in foot.items() if foot_states[r]['saved'] is not None})
     return {'ok': True, 'undo': _undo('unapprove', f'set:{set_name}', {'to': 'aligned'}, data['rev']), 'rev': data['rev'], 'approval_id': approval_id}
 
 
@@ -1132,7 +1310,17 @@ def unapprove_set(root: Path, set_name: str, rev: object, info: dict, args: dict
     return data | {'_cancelled': cancelled}
 
 
+def trash_action(root: Path, verb: str, set_name: str) -> dict:
+    """`trash` / `restore` of `set:<S>` (set_trash.py, DESIGN.md section 7): a claimed set of any stage goes to the Trash tab and back. Its
+    files stay in place; the trash stops its processing (convert-list excludes, withdrawn view tasks, cancelled builds) and Restore lifts
+    exactly that. No `rev`: nothing of the set's decisions changes. The Undo of a trash is its restore."""
+    if verb == 'trash':
+        return set_trash.trash(root, set_name) | {'undo': _undo('restore', f'set:{set_name}')}
+    return set_trash.restore(root, set_name) | {'undo': None}
+
+
 def set_action(root: Path, verb: str, set_name: str, rev: object, args: dict) -> dict:
+    set_trash.refuse_trashed(root, set_name, 'changing it')    # 409 `trashed` (a trashed set is no set for derive_one)
     info = catalog.derive_one(root, set_name)          # the set must exist BEFORE anything is created or locked
     if not info:
         raise catalog.NotFound(f'Unknown set {set_name}')
@@ -1183,16 +1371,21 @@ def _finish_set(root: Path, verb: str, set_name: str, result: dict) -> dict:
 
 
 def set_amount(root: Path, data: object) -> dict:
-    """POST /api/v2/amount {id: "set:S", race, group, value, rev}: save one Amount. The group must match the set's kind (outfit: `outfit`;
-    armour: `body` / `limbs`). Needs the 3D approval (the sliders live in Aligned). A different value bumps the rev; the stage stays (a
-    Completed set shows the "amount changed since approval" badge until it is approved again)."""
+    """POST /api/v2/amount {id: "set:S", race, group, value, rev}: save one Amount. The group must match the set's kind (outfit: `outfit` /
+    `shoes`; armour: `body` / `limbs`; plus `shoulders` for a race whose shown main layer has the shoulder split: catalog.amount_groups). Needs the 3D approval (the sliders live in Aligned). A different value bumps the rev; the stage stays (a
+    Completed set shows the "amount changed since approval" badge until it is approved again). `value: null` deletes the saved Amount: the
+    automatic one is shown again (user 2026-12-02, DESIGN_PHASE3.md K); nothing saved = nothing written. The answer adds `auto` = the race's
+    {group: automatic Amount entry | null} (catalog.auto_amounts)."""
     if not isinstance(data, dict) or not isinstance(data.get('id'), str) or not data['id'].startswith('set:'):
         raise ValueError('id (set:<name>) is required')
     set_name = serve.safe_name(data['id'].removeprefix('set:'))
+    set_trash.refuse_trashed(root, set_name, 'changing it')
     rev, race, group = data.get('rev'), data.get('race'), data.get('group')
     if rev is None:
         raise ValueError('rev is required')
-    value = _percent(data.get('value'))
+    if 'value' not in data:
+        raise ValueError('value is required (0..100, or null for the automatic Amount)')
+    value = None if data.get('value') is None else _percent(data.get('value'))
     if not isinstance(race, str) or not isinstance(group, str):
         raise ValueError('race and group are required')
     if not catalog.derive_one(root, set_name):
@@ -1202,21 +1395,126 @@ def set_amount(root: Path, data: object) -> dict:
         if not info:
             raise catalog.NotFound(f'Unknown set {set_name}')
         _check_writable(info, rev)
-        groups = catalog.AMOUNT_GROUPS.get(info['kind'], ('outfit',))
-        if group not in groups:
-            raise ValueError(f'a {info["kind"]} set has the amount groups {", ".join(groups)}, not {group!r}')
         if race not in info['races']:
             raise ValueError(f'{race} is not a live race of {set_name}')
+        groups = catalog.amount_groups(info, race) if info['locked'] else catalog.AMOUNT_GROUPS.get(info['kind'], ('outfit',))
+        if group not in groups:
+            raise ValueError(f'{race} of a {info["kind"]} set has the amount groups {", ".join(groups)}, not {group!r}')
         if not info['locked']:
             raise ValueError(f'{set_name} is not approved in 3D yet')
         result = decisions.set_amount(root, set_name, rev, race, group, value)
     catalog.invalidate()
     fresh = catalog.derive_one(root, set_name)
-    return {'ok': True, 'rev': result['rev'], 'amount': result['amount'], 'stage': fresh['stage'] if fresh else None}
+    return {'ok': True, 'rev': result['rev'], 'amount': result['amount'], 'stage': fresh['stage'] if fresh else None,
+            'auto': ((fresh or {}).get('auto_amount') or {}).get(race)}
 
 
-QUEUE_OPS = ('retry', 'cancel', 'kill_retry', 'rebuild_stale', 'run_now')      # run_now: the monster lane (phase 5)
-PIPELINE_OPS = ('service', 'mode', 'settings', 'check_tripo', 'release', 'view_retry', 'convert_reset', 'accept_drift')     # phase 4 (H)
+def set_shoes(root: Path, data: object) -> dict:
+    """POST /api/v2/shoes {id: "set:S", race, join, source, rev}: save the shoe choice of one race of an OUTFIT set (user 2026-11-28): `join`
+    knee | ankle, `source` own | bare | set:<another outfit set with published shoes of this race at that join>. `join: null` clears the saved
+    choice (the automatic default is shown again). Needs the 3D approval and a build with shoe joins. A different value bumps the rev; the
+    stage stays (a Completed set shows "shoes changed since approval" until it is approved again)."""
+    if not isinstance(data, dict) or not isinstance(data.get('id'), str) or not data['id'].startswith('set:'):
+        raise ValueError('id (set:<name>) is required')
+    set_name = serve.safe_name(data['id'].removeprefix('set:'))
+    set_trash.refuse_trashed(root, set_name, 'changing it')
+    rev, race = data.get('rev'), data.get('race')
+    if rev is None:
+        raise ValueError('rev is required')
+    if not isinstance(race, str):
+        raise ValueError('race is required')
+    if not catalog.derive_one(root, set_name):
+        raise catalog.NotFound(f'Unknown set {set_name}')
+    with decisions.set_lock(root, set_name):
+        info = catalog.derive_one(root, set_name)
+        if not info:
+            raise catalog.NotFound(f'Unknown set {set_name}')
+        _check_writable(info, rev)
+        if info['kind'] != 'outfit':
+            raise ValueError(f'a {info["kind"]} set has no shoes choice (its boots are the Boots dropdown)')
+        if race not in info['races']:
+            raise ValueError(f'{race} is not a live race of {set_name}')
+        if not info['locked']:
+            raise ValueError(f'{set_name} is not approved in 3D yet')
+        state = catalog.shoes_of_set(info).get(race)
+        if not state:
+            raise ValueError(f'{race} has no shoe joins in {set_name} (a race without legs, or a build from before the shoe joins: rebuild it)')
+        choice = None
+        if data.get('join') is not None:
+            choice, _donor = _shoe_choice(root, set_name, race, state, {'join': data.get('join'), 'source': data.get('source')})
+        result = decisions.set_shoes(root, set_name, rev, race, choice)
+    catalog.invalidate()
+    fresh = catalog.derive_one(root, set_name)
+    return {'ok': True, 'rev': result['rev'], 'shoes': result['shoes'], 'stage': fresh['stage'] if fresh else None,
+            'state': catalog.shoes_of_set(fresh).get(race) if fresh else None}
+
+
+def set_hand_fit(root: Path, data: object) -> dict:
+    """POST /api/v2/hand_fit {id: "set:S" (or set: "S"), race, on, rev}: save the Fit glove hands checkbox of one race of an ARMOUR set (user
+    2026-12-01): `on` true | false. Needs the 3D approval and a set with a `right_gauntlet_boot` module; `on: true` needs the race's published gauntlet
+    build to carry the hand-fitted glove pair (a build from before the feature, or one whose fit was skipped, has not: 400, rebuild it). The same
+    value writes nothing (the rev stays); a different one bumps the rev. Like the Shoes choice it is not locked by the Aligned approval: the stage
+    stays and a Completed set shows "glove hand fit changed since approval" until it is approved again."""
+    return _set_fit(root, data, 'hand_fit')
+
+
+def set_foot_fit(root: Path, data: object) -> dict:
+    """POST /api/v2/foot_fit {id: "set:S" (or set: "S"), race, on, rev}: the same for the Fit boot feet checkbox (key `foot_fit`, the boot pair
+    `lower_leg_footfit.r/.l`). Only a race whose game body has legs has the choice (the gnome: 400); "boot foot fit changed since approval" is the
+    Completed badge."""
+    return _set_fit(root, data, 'foot_fit')
+
+
+def _set_fit(root: Path, data: object, key: str) -> dict:
+    """The body of `set_hand_fit` / `set_foot_fit` (`key` = 'hand_fit' | 'foot_fit')."""
+    w = FIT_WORDS[key]
+    states = catalog.hand_fit_of_set if key == 'hand_fit' else catalog.foot_fit_of_set
+    save = decisions.set_hand_fit if key == 'hand_fit' else decisions.set_foot_fit
+    if not isinstance(data, dict):
+        raise ValueError('a JSON object is required')
+    raw_id = data.get('id') if isinstance(data.get('id'), str) else (f'set:{data["set"]}' if isinstance(data.get('set'), str) else None)
+    if not raw_id or not raw_id.startswith('set:'):
+        raise ValueError('id (set:<name>) or set is required')
+    set_name = serve.safe_name(raw_id.removeprefix('set:'))
+    set_trash.refuse_trashed(root, set_name, 'changing it')
+    rev, race, on = data.get('rev'), data.get('race'), data.get('on')
+    if rev is None:
+        raise ValueError('rev is required')
+    if not isinstance(race, str):
+        raise ValueError('race is required')
+    if not isinstance(on, bool):
+        raise ValueError('on must be true or false')
+    if not catalog.derive_one(root, set_name):
+        raise catalog.NotFound(f'Unknown set {set_name}')
+    with decisions.set_lock(root, set_name):
+        info = catalog.derive_one(root, set_name)
+        if not info:
+            raise catalog.NotFound(f'Unknown set {set_name}')
+        _check_writable(info, rev)
+        if info['kind'] != 'armour' or 'right_gauntlet_boot' not in info['modules']:
+            raise ValueError(f'{set_name} has no {w["has"]} (only an armour set with a right_gauntlet_boot module has the {w["control"]} choice)')
+        if race not in info['races']:
+            raise ValueError(f'{race} is not a live race of {set_name}')
+        if not info['locked']:
+            raise ValueError(f'{set_name} is not approved in 3D yet')
+        state = states(info).get(race)
+        if not state:
+            raise ValueError(f'{race} has no gauntlet build in {set_name}' + (' with legs' if key == 'foot_fit' else ''))
+        if on and not state['available']:
+            raise ValueError(f'{race}: the published gauntlet build has no {w["pieces"]} ({state["reason"] or "rebuild it"}); rebuild the set first')
+        result = save(root, set_name, rev, race, on)
+    catalog.invalidate()
+    fresh = catalog.derive_one(root, set_name)
+    return {'ok': True, 'rev': result['rev'], key: result[key], 'stage': fresh['stage'] if fresh else None,
+            'state': states(fresh).get(race) if fresh else None}
+
+
+# run_now: the monster lane (phase 5); label_review: queue the label review of a set (label_review_lane.enqueue); colour_lod: queue the colour
+# LODs of some units (colour_lod_lane.enqueue)
+QUEUE_OPS = ('retry', 'cancel', 'kill_retry', 'rebuild_stale', 'run_now', 'label_review', 'colour_lod')
+VIEW_OPS = ('convert_with_views', 'view_exclude', 'view_regenerate')      # the Approved modal's view choices (user request 2026-11-28)
+PIPELINE_OPS = ('service', 'mode', 'settings', 'check_tripo', 'release', 'view_retry', 'convert_reset', 'accept_drift',
+                'colab_stop_instances') + VIEW_OPS     # phase 4 (H); colab_stop_instances: the Colab backend's "Stop Colab instances" (colab_status.StopInstances)
 SHA256 = re.compile(r'[0-9a-f]{64}')
 DRIFT = ' colour DRIFT'
 MAX_DRIFT_IMAGES = 32
@@ -1278,6 +1576,392 @@ def convert_reset(root: Path, job: object) -> dict:
     return {'ok': True, 'job': job, 'count_before': int(count) if count.isdigit() else count}
 
 
+# ------------------------------------------------------------------------------- view choices (Approved modal, user request 2026-11-28)
+# The USER decides per module: convert with the views that exist (three, or front + back), take one view out ("Don't use"), or have one
+# generated again ("Regenerate"). Rules = progress.view_choices (the same function draws the buttons). Mechanism, existing ones only:
+# * the module's views task is WITHDRAWN the view runner's own way (tools/view_batch.py: a task without its descriptor is never launched):
+#   its descriptor moves to `.codex_jobs/_batch/tasks_withdrawn/`, its status file stays (jobs history kept) and becomes `cancelled` with the
+#   reason `task withdrawn: user chose ...`;
+# * `views_omitted.json` (tools/tripo_pipeline/views_omitted.py, unchanged rules) names the missing views;
+# * a stand-in task `views--<job prefix>--<race>--<module>-chosen<N>v` takes the withdrawn one's place: its outputs are exactly the views
+#   that are used, its status is written `done` BEFORE its descriptor (the runner never sees it pending) and carries the framing record
+#   (`checks`, tools/check_framing.py, what view_batch.complete records). To the supervisor's gate 2 the module is then an ordinary finished
+#   module with a marker: no "views task failed" hold, the usual image / framing / colour checks, `workflow.py ready`, and the conversion
+#   follows by itself. Nothing here starts a conversion or an image job.
+# * Regenerate sets the view's PNG aside and puts the module's task back to `pending` (attempts 0): the runner's resume path generates only
+#   the outputs that are missing and keeps the other views as references; the supervisor re-evaluates the job when the task is done again.
+# A PNG that is taken out is never deleted: it moves to `<race>/.concept_notes/<module>_<view>.<excluded|regenerated>-<stamp>.png`.
+
+TASKS_WITHDRAWN = 'tasks_withdrawn'
+CHOSEN_BY = 'user (Approved tab)'
+BODY_RED_NOTE = 'POSE: body_red shifted'   # = tools/pipeline_supervisor.py BODY_RED_NOTE: no hold on right_gauntlet_boot (one-sided module)
+LAUNCH_SETTLE = 3.0            # seconds a `launching` task is given to become `running` or `cancelled` (the runner's launch reservation)
+FRAMING_TIMEOUT = 300
+
+
+class ViewsRefused(guard.Conflict):
+    """A view choice the module's current state does not allow (HTTP 409 code `views`; the message is the reason)."""
+    code = 'views'
+
+
+def _chosen_reason(count: int) -> str:
+    return f'user chose to convert with {count} views (Approved tab)'
+
+
+def _framing_flags(base: Path, image: Path) -> list[str]:
+    """The framing flags of one view against its base, as tools/view_batch.py `complete` records them (the `- ...` lines of
+    tools/check_framing.py; [] = clean). A check that could not run is a flag of its own, so the supervisor holds instead of passing."""
+    script = HERE.parents[1] / 'check_framing.py'
+    try:
+        run = subprocess.run([sys.executable, '-X', 'utf8', str(script), str(base), str(image)], capture_output=True, text=True,
+                             encoding='utf-8', errors='replace', timeout=FRAMING_TIMEOUT, cwd=script.parents[1])
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [f'- check_framing could not run ({type(exc).__name__}: {exc})']
+    if run.returncode == 0:
+        return []
+    flags = [line.strip() for line in run.stdout.splitlines() if line.strip().startswith('-')]
+    return flags or [f'- check_framing failed (exit {run.returncode}): ' + ' '.join((run.stderr or '').strip().splitlines()[-1:])[:200]]
+
+
+def _task_status(root: Path, name: str) -> dict:
+    try:
+        raw = json.loads((_batch(root) / 'status' / f'{name}.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    guard.write_atomic(path, (json.dumps(data, indent=2) + '\n').encode('utf-8'))
+
+
+def _module_tasks(root: Path, job_name: str, race: str, module: str) -> list[tuple[str, dict]]:
+    """[(name, descriptor)] of the LIVE views tasks of one module of one job, oldest first, read fresh from `.codex_jobs/_batch/tasks/`: a
+    task whose outputs lie in that module folder, or one without outputs that carries the job's prefix (progress.Facts.view_task)."""
+    import progress
+    folder = _batch(root) / 'tasks'
+    prefix = job_name.split('--')[0]
+    found = []
+    try:
+        names = sorted(p.name[:-5] for p in folder.iterdir() if p.name.startswith('views--') and p.name.endswith('.json'))
+    except OSError:
+        names = []
+    for name in names:
+        entry = progress.parse_name(name)
+        if entry['race'] != race or entry['module'] != module:
+            continue
+        try:
+            raw = json.loads((folder / f'{name}.json').read_text(encoding='utf-8-sig'))
+            mtime = (folder / f'{name}.json').stat().st_mtime_ns
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        outputs = [str(o).replace('\\', '/') for o in raw.get('outputs') or [] if isinstance(o, str)]
+        if any(f'/{job_name}/{race}/{module}/' in o for o in outputs) or (not outputs and entry['prefix'] == prefix):
+            found.append((mtime, name, raw))
+    return [(name, raw) for _mtime, name, raw in sorted(found, key=lambda item: (item[0], item[1]))]
+
+
+def _task_views(raw: dict) -> list[str]:
+    import progress
+    stems = {Path(str(o).replace('\\', '/')).stem for o in raw.get('outputs') or [] if isinstance(o, str)}
+    return [v for v in progress.VIEWS if v in stems]
+
+
+def _view_unit(root: Path, data: dict) -> dict:
+    """The module a view op names, with fresh facts (call under the set's lock): validates the request, refuses a trashed / recovering set,
+    a set that is not in the Approved stage and a unit without a job. Returns {set, race, module, job, module_dir, notes, present, tasks,
+    task (newest live one: (name, descriptor) | None), state, omitted, choices}."""
+    import progress
+    set_name, race, module = data.get('set'), data.get('race'), data.get('module')
+    if not isinstance(set_name, str) or not NAME.fullmatch(set_name):
+        raise ValueError('set must be a set id')
+    if not isinstance(race, str) or not NAME.fullmatch(race) or not isinstance(module, str) or module not in serve.MODULES:
+        raise ValueError('race and module must name a unit of the set')
+    set_trash.refuse_trashed(root, set_name, 'changing its views')
+    guard.check_recovering(root, set_name)
+    info = catalog.derive_one(root, set_name)
+    if not info:
+        raise catalog.NotFound(f'Unknown set {set_name}')
+    unit = next((u for u in info['units'] if u['race'] == race and u['module'] == module), None)
+    if unit is None:
+        raise catalog.NotFound(f'{set_name} has no unit {race}/{module}')
+    if info['stage'] != 'approved':
+        raise ViewsRefused(f'{set_name} is in the {info["stage"]} stage; views can only be chosen while it is in Approved')
+    job = next((j for j in info['jobs'] if j['id'] == unit['job']), None) if unit['job'] else None
+    if job is None or unit['status'] in ('reduced', 'pin_missing', 'dropped', 'missing'):
+        raise ViewsRefused(f'{race}/{module} of {set_name} is {unit["status"]}: there are no views to choose')
+    if job['stage'] not in progress.VIEW_STAGES:
+        raise ViewsRefused(f'{race}/{module} is past the views stage (its job is in {job["stage"]}/): its views cannot change any more')
+    module_dir = root / job['stage'] / job['name'] / race / module
+    if not module_dir.is_dir():
+        raise ViewsRefused(f'{job["stage"]}/{job["name"]}/{race}/{module} does not exist (the job moved on); nothing was changed')
+    present = [v for v in progress.VIEWS if (module_dir / f'{v}.png').is_file()]
+    tasks = _module_tasks(root, job['name'], race, module)
+    states = {name: _task_status(root, name).get('state') or 'pending' for name, _raw in tasks}
+    task = tasks[-1] if tasks else None
+    busy = next((s for s in states.values() if s in progress.TASK_BUSY), None)
+    omitted, marker_error = progress.marker_omitted(module_dir)
+    queue_views = _task_views(task[1]) if task and task[1].get('prompt') else []
+    choices = progress.view_choices(job['stage'], present, busy or (states[task[0]] if task else None), bool(task), queue_views, omitted,
+                                    progress.submission_reason(root, job.get('model_set'), job.get('id'), race, module))
+    return {'set': set_name, 'race': race, 'module': module, 'job': job, 'module_dir': module_dir, 'notes': module_dir.parent / '.concept_notes',
+            'present': present, 'tasks': tasks, 'task': task, 'states': states, 'omitted': omitted, 'marker_error': marker_error,
+            'choices': choices}
+
+
+def _stamp() -> str:
+    return datetime.now().strftime('%Y%m%dT%H%M%S')
+
+
+def _set_view_aside(ctx: dict, view: str, word: str) -> Path:
+    """Move `<view>.png` out of the module folder into the race's `.concept_notes/` (kept, versioned by time; never read as a view)."""
+    src = ctx['module_dir'] / f'{view}.png'
+    ctx['notes'].mkdir(parents=True, exist_ok=True)
+    stamp, n = _stamp(), 1
+    dst = ctx['notes'] / f'{ctx["module"]}_{view}.{word}-{stamp}.png'
+    while dst.exists():
+        n += 1
+        dst = ctx['notes'] / f'{ctx["module"]}_{view}.{word}-{stamp}-{n}.png'
+    guard.replace_retry(src, dst)
+    return dst
+
+
+def _park_tasks(root: Path, names: list[str]) -> dict[str, Path]:
+    """Withdraw live task descriptors (tasks/ -> tasks_withdrawn/; an earlier parked one of the same name is kept under a time stamp)."""
+    parked = {}
+    for name in names:
+        src = _batch(root) / 'tasks' / f'{name}.json'
+        dst = _batch(root) / TASKS_WITHDRAWN / f'{name}.json'
+        if not src.is_file():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            guard.replace_retry(dst, dst.with_name(f'{name}.{_stamp()}-{uuid.uuid4().hex[:6]}.json'))
+        guard.replace_retry(src, dst)
+        parked[name] = dst
+    return parked
+
+
+def _unpark_tasks(root: Path, parked: dict[str, Path], before: dict[str, dict]) -> None:
+    """Put withdrawn descriptors back (a refusal or a failure). A task the runner cancelled only because its descriptor was away for that
+    moment gets the status it had before (set_trash._revive's rule)."""
+    for name, path in parked.items():
+        target = _batch(root) / 'tasks' / f'{name}.json'
+        if path.is_file() and not target.exists():
+            status = _task_status(root, name)
+            if status.get('state') == 'cancelled' and str(status.get('reason') or '') == set_trash.WITHDRAWN \
+                    and (before.get(name) or {}).get('state') != 'cancelled':
+                status['state'] = (before.get(name) or {}).get('state') or 'pending'
+                status.pop('reason', None)
+                _write_json(_batch(root) / 'status' / f'{name}.json', status)
+            guard.replace_retry(path, target)
+
+
+def _settled_busy(root: Path, names: list[str]) -> str | None:
+    """After the descriptors were withdrawn: the name of a task whose Codex job is (or may be) in flight. A `launching` reservation is given
+    LAUNCH_SETTLE seconds: the runner re-reads the descriptor right before its spawn, so it ends `cancelled` (withdrawn in time) or `running`."""
+    import progress
+    deadline = time.monotonic() + LAUNCH_SETTLE
+    while True:
+        states = {name: _task_status(root, name).get('state') for name in names}
+        if any(state == 'running' for state in states.values()):
+            return next(name for name, state in states.items() if state == 'running')
+        launching = [name for name, state in states.items() if state in progress.TASK_BUSY]
+        if not launching:
+            return None
+        if time.monotonic() >= deadline:
+            return launching[0]
+        time.sleep(0.2)
+
+
+def _stand_in_name(root: Path, prefix: str, race: str, module: str, count: int) -> str:
+    base = f'views--{prefix}--{race}--{module}-chosen{count}v'
+    name, n = base, 1
+    while any((_batch(root) / sub / f'{name}.json').exists() for sub in ('tasks', 'status', TASKS_WITHDRAWN)):
+        n += 1
+        name = f'{base}-{n}'
+    return name
+
+
+def _settle_views(root: Path, ctx: dict, omitted: list[str], aside: str | None = None) -> dict:
+    """Make the module a finished module of exactly the views that are used (see the section comment): withdraw its views task(s), set
+    `aside` (a view the user takes out) aside, write views_omitted.json and the `done` stand-in task with the framing record. Idempotent: a
+    module that is already settled this way is left alone. A failure before the marker is written puts everything back."""
+    import progress
+    import views_omitted
+    job, race, module, module_dir = ctx['job'], ctx['race'], ctx['module'], ctx['module_dir']
+    views = [v for v in ctx['present'] if v != aside]
+    reason = _chosen_reason(len(views))
+    tasks = ctx['tasks']
+    if aside is None and sorted(ctx['omitted']) == sorted(omitted) and len(tasks) == 1 and tasks[0][1].get('chosen_views') \
+            and _task_views(tasks[0][1]) == views and ctx['states'][tasks[0][0]] == 'done':
+        return {'already': True, 'task': tasks[0][0], 'views': views, 'omitted': omitted, 'withdrawn': [], 'set_aside': None, 'flags': {}}
+    names = [name for name, _raw in tasks]
+    before = {name: _task_status(root, name) for name in names}
+    parked = _park_tasks(root, names)
+    moved = None
+    try:
+        busy = _settled_busy(root, names)
+        if busy:
+            raise guard.Busy(f'{busy}: {progress.BUSY_REASON}')
+        if aside:
+            moved = _set_view_aside(ctx, aside, 'excluded')
+        frozen = root / job['stage'] / job['name'] / '.base_views' / race
+        base_of = {v: (frozen / f'{v}.png' if (frozen / f'{v}.png').is_file() else root / 'base_views' / race / f'{v}.png') for v in views}
+        flags = {f'{v}.png': _framing_flags(base_of[v], module_dir / f'{v}.png') for v in views}
+        marker = {'omitted': omitted, 'reason': reason, 'date': datetime.now().strftime('%Y-%m-%d'), 'chosen_by': CHOSEN_BY, 'views': views}
+        views_omitted.parse(marker, module_dir)                  # the unchanged rules decide; raises before anything is written
+        if not module_dir.is_dir():
+            raise ViewsRefused(f'{module_dir.name}: the job moved on while its views were being chosen; nothing was changed')
+        _write_json(module_dir / views_omitted.MARKER, marker)
+    except BaseException:
+        if moved is not None and moved.is_file() and not (module_dir / f'{aside}.png').exists():
+            guard.replace_retry(moved, module_dir / f'{aside}.png')
+        _unpark_tasks(root, parked, before)
+        raise
+    # from here on the marker stands: the steps below are repeated by calling the op again (it finds no live task and writes the stand-in)
+    source = tasks[-1][1] if tasks else {}
+    old = {Path(str(o).replace('\\', '/')).stem: str(o) for o in source.get('outputs') or [] if isinstance(o, str)}
+    outputs = [old.get(v) or (module_dir / f'{v}.png').as_posix() for v in views]
+    name = _stand_in_name(root, job['name'].split('--')[0], race, module, len(views))
+    note = (f'USER NOTE ({datetime.now():%Y-%m-%d}, Approved tab): this module is converted from {len(views)} views ({", ".join(views)}). Do NOT '
+            f'generate {" or ".join(f"{v}.png" for v in omitted)}: views_omitted.json in the module dir lists '
+            f'{"it" if len(omitted) == 1 else "them"}; leave that file as it is. The module dir must end with exactly these PNGs: '
+            f'{", ".join(f"{v}.png" for v in views)}.\n\n')
+    task = {'name': name, 'priority': source.get('priority', 2), 'prompt': note + source['prompt'] if source.get('prompt') else '',
+            'refs': list(source.get('refs') or []), 'outputs': outputs,
+            'checks': [[base_of[v].as_posix(), out] for v, out in zip(views, outputs)], 'max_attempts': source.get('max_attempts', 3),
+            'chosen_views': {'views': views, 'omitted': omitted, 'reason': reason, 'date': guard.now(), 'replaces': names}}
+    _write_json(_batch(root) / 'status' / f'{name}.json', {'state': 'done', 'attempts': 0, 'jobs': [], 'checks': flags, 'note': reason})
+    _write_json(_batch(root) / 'tasks' / f'{name}.json', task)
+    for old_name in parked:
+        status = _task_status(root, old_name)
+        if status.get('state') != 'cancelled' or 'state_before' not in status:
+            status['state_before'] = status.get('state') or 'pending'
+        status.update(state='cancelled', reason=f'{set_trash.WITHDRAWN}: {reason}', replaced_by=name)
+        status.setdefault('attempts', 0)
+        status.setdefault('jobs', [])
+        _write_json(_batch(root) / 'status' / f'{old_name}.json', status)
+    return {'already': False, 'task': name, 'views': views, 'omitted': omitted, 'withdrawn': sorted(parked),
+            'set_aside': moved.relative_to(root).as_posix() if moved else None,
+            # the flags gate 2 will hold on (pipeline_supervisor.real_flags; the front is not gated on its framing record)
+            'flags': {k: held for k, v in flags.items() if k != 'front.png'
+                      and (held := [f for f in v if not (module == 'right_gauntlet_boot' and BODY_RED_NOTE in f)])}}
+
+
+def _views_result(root: Path, ctx: dict, done: dict) -> dict:
+    job = ctx['job']
+    result = {'ok': True, 'set': ctx['set'], 'race': ctx['race'], 'module': ctx['module'], 'job': job['name'], 'views': done['views'],
+              'omitted': done['omitted'], 'already': done['already'], 'task': done['task'], 'withdrawn': done['withdrawn'],
+              'set_aside': done['set_aside'], 'marker': f'{job["stage"]}/{job["name"]}/{ctx["race"]}/{ctx["module"]}/views_omitted.json',
+              'flags': done['flags']}
+    if done['flags']:
+        result['warning'] = ('the framing check flags ' + ', '.join(sorted(done['flags'])) + ': the supervisor will hold the job on it '
+                             '(Regenerate or Don\'t use that view)')
+    return result
+
+
+def convert_with_views(root: Path, data: dict) -> dict:
+    """op convert_with_views {set, race, module}: the USER converts a module with the views it has (three: one non-front view missing; two:
+    front + back) instead of waiting for a view that keeps failing. See the section comment for what is written. Refused (409 `views` with
+    the reason, nothing changed) unless the set is in Approved, the unit's job is in processing_views/, the views that exist are a
+    supported set and no Codex job of the module is starting or running. Safe to repeat."""
+    import progress
+    set_name = data.get('set')
+    if not isinstance(set_name, str) or not NAME.fullmatch(set_name):
+        raise ValueError('set must be a set id')
+    with decisions.set_lock(root, set_name):
+        ctx = _view_unit(root, data)
+        choices = ctx['choices']
+        if choices['convert_with_blocked']:
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]}: {choices["convert_with_blocked"]}')
+        if ctx['marker_error']:
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]}: {ctx["marker_error"]}')
+        if len(ctx['present']) == len(progress.VIEWS):
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]} has all four views: there is nothing to choose')
+        if choices['views_blocked']:                             # staged, converting or a Codex job in flight (also when already chosen)
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]}: {choices["views_blocked"]}')
+        omitted, why = progress.omission_for(ctx['present'])
+        if omitted is None:
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]}: {why}')
+        done = _settle_views(root, ctx, omitted)
+    serve.log_action(root, 'convert_with_views', f'{set_name} {ctx["race"]}/{ctx["module"]}', _views_result(root, ctx, done)['marker'],
+                     f'ok; {len(done["views"])} views, omitted {", ".join(done["omitted"])}' + ('; already chosen' if done['already'] else ''))
+    return _views_result(root, ctx, done)
+
+
+def view_exclude(root: Path, data: dict) -> dict:
+    """op view_exclude {set, race, module, view}: "Don't use" on one non-front view. Its PNG is set aside (kept in `.concept_notes/`), then
+    the module is settled exactly like convert_with_views with the views that remain. Refused when what remains is not a supported set (e.g.
+    excluding back while a three-quarter view is missing), on front, while a Codex job of the module runs, or once the job is staged."""
+    import progress
+    set_name, view = data.get('set'), data.get('view')
+    if not isinstance(set_name, str) or not NAME.fullmatch(set_name):
+        raise ValueError('set must be a set id')
+    if view not in progress.VIEWS:
+        raise ValueError('view must be one of ' + ', '.join(progress.VIEWS))
+    with decisions.set_lock(root, set_name):
+        ctx = _view_unit(root, data)
+        entry = ctx['choices']['view_actions'].get(view)
+        if entry is None:
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]} has no {view}.png: there is nothing to take out')
+        if entry['exclude'] is None:
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]} {view}: {entry["exclude_blocked"]}')
+        if ctx['marker_error']:
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]}: {ctx["marker_error"]}')
+        done = _settle_views(root, ctx, entry['exclude']['omitted'], aside=view)
+    result = _views_result(root, ctx, done) | {'view': view}
+    serve.log_action(root, 'view_exclude', f'{set_name} {ctx["race"]}/{ctx["module"]} {view}', done['set_aside'],
+                     f'ok; converts with {", ".join(done["views"])}')
+    return result
+
+
+def view_regenerate(root: Path, data: dict) -> dict:
+    """op view_regenerate {set, race, module, view}: the USER wants one view generated again. Its PNG is set aside (kept in
+    `.concept_notes/`) and the module's views task goes back to `pending` with attempts 0 (jobs kept): the view runner's resume path starts
+    an ordinary Codex image job for the outputs that are missing only and keeps the other views as references. The supervisor clears the
+    job's hold while the task is not done and evaluates the job again (framing, colours) when the new image is there. Refused while a Codex
+    job of the module is starting or running, without a views task that generates the view, or once the job is staged / converting."""
+    import progress
+    set_name, view = data.get('set'), data.get('view')
+    if not isinstance(set_name, str) or not NAME.fullmatch(set_name):
+        raise ValueError('set must be a set id')
+    if view not in progress.VIEWS:
+        raise ValueError('view must be one of ' + ', '.join(progress.VIEWS))
+    with decisions.set_lock(root, set_name):
+        ctx = _view_unit(root, data)
+        entry = ctx['choices']['view_actions'].get(view)
+        if entry is None:
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]} has no {view}.png to generate again')
+        if not entry['regenerate']:
+            raise ViewsRefused(f'{ctx["race"]}/{ctx["module"]} {view}: {entry["regenerate_blocked"]}')
+        name, raw = ctx['task']
+        path = _batch(root) / 'status' / f'{name}.json'
+        moved = _set_view_aside(ctx, view, 'regenerated')
+        try:
+            status = _task_status(root, name)
+            if status.get('state') in progress.TASK_BUSY:        # the runner reserved a launch since the check above
+                raise guard.Busy(f'{name}: {progress.BUSY_REASON}')
+            state_before = status.get('state') or 'pending'
+            for key in ('error', 'reason', 'job', 'started'):
+                status.pop(key, None)
+            status.update(state='pending', attempts=0)
+            status.setdefault('jobs', [])
+            _write_json(path, status)
+        except BaseException:
+            if moved.is_file() and not (ctx['module_dir'] / f'{view}.png').exists():
+                guard.replace_retry(moved, ctx['module_dir'] / f'{view}.png')
+            raise
+        missing = [v for v in _task_views(raw) if not (ctx['module_dir'] / f'{v}.png').is_file()]
+    aside = moved.relative_to(root).as_posix()
+    serve.log_action(root, 'view_regenerate', f'{set_name} {ctx["race"]}/{ctx["module"]} {view}', aside, f'ok; {name} pending')
+    return {'ok': True, 'set': set_name, 'race': ctx['race'], 'module': ctx['module'], 'job': ctx['job']['name'], 'view': view, 'task': name,
+            'state': 'pending', 'state_before': state_before, 'set_aside': aside, 'missing': missing}
+
+
 def release_set(root: Path, set_id: object) -> dict:
     """op release: `convert_list.add_sets` for a set the worker ignores (held: not in the convert list). The set id (the approval grammar,
     serve.NAME) must EXACTLY be the set of a staged job (catalog.job_set of its folder name: `S`, `S_<race>`, `S_gnome` all belong to `S`) or a
@@ -1285,6 +1969,7 @@ def release_set(root: Path, set_id: object) -> dict:
     family ids plus the exact prefix of each of its staged jobs. An exclude that still matches is reported as a warning."""
     if not isinstance(set_id, str) or not NAME.fullmatch(set_id):
         raise ValueError('set must be a set id')
+    set_trash.refuse_trashed(root, set_id, 'releasing it')
     races = serve._base_races(root)
     prefixes = sorted({job['set'] for job in convert_list.staged_jobs(root) if catalog.job_set(job['job'], races, root) == set_id})
     if not prefixes and set_id not in catalog.derive_all(root)['sets']:
@@ -1432,12 +2117,26 @@ def pipeline_op(root: Path, data: dict, ctx: dict | None) -> dict:
             raise ValueError('the balance check is not available on this server')
         result = checker.request()
         detail = result['status'] + (f': {result["message"]}' if result.get('message') else '')
+    elif op == 'colab_stop_instances':
+        if (ctx or {}).get('read_only'):
+            raise guard.ReadOnly('this server is read-only; use the writer server to stop the Colab instances')
+        stopper = ctx.get('colab_stop')
+        if stopper is None:
+            raise ValueError('stopping Colab instances is not available on this server')
+        result = stopper.request()
+        detail = result['status'] + (f': {result["message"]}' if result.get('message') else '')
     elif op == 'release':
         result = release_set(root, data.get('set'))
         detail = f'{data.get("set")}: added {result["added"]}'
     elif op == 'view_retry':
         result = view_retry(root, data.get('name'))
         detail = str(data.get('name'))
+    elif op in VIEW_OPS:
+        result = {'convert_with_views': convert_with_views, 'view_exclude': view_exclude, 'view_regenerate': view_regenerate}[op](root, data)
+        detail = (f'{result["set"]} {result["race"]}/{result["module"]}'
+                  + (f' {result["view"]}' if result.get('view') else '')
+                  + (f': {result["task"]} pending, missing {result["missing"]}' if op == 'view_regenerate'
+                     else f': {len(result["views"])} views, omitted {result["omitted"]}' + (' (already)' if result.get('already') else '')))
     elif op == 'accept_drift':
         result = accept_drift(root, data.get('key'), data.get('images'), data.get('note'))
         detail = f'{data.get("key")}: accepted {len(result["accepted"])} image(s), {len(result["already"])} already accepted'
@@ -1492,6 +2191,16 @@ def queue_op(root: Path, data: object, ctx: dict | None = None) -> dict:
         return pipeline_op(root, data, ctx)
     if data['op'] == 'rebuild_stale':
         return rebuild_stale(root)
+    if data['op'] == 'label_review':
+        # the 3D dialog's "Queue label review" (label_review_lane.py): one task = prepare -> Sonnet judges -> apply for the whole set
+        result = label_review_lane.enqueue(root, data)
+        _log_op(root, 'label_review', f'task {result["id"]} {result["key"]}')
+        return result
+    if data['op'] == 'colour_lod':
+        # the 3D dialog's "Colour LODs" (colour_lod_lane.py): one task per unit = colour_lod.py <module_dir> --force (0.8C / 0.4C / 0.2C / 0.1C)
+        result = colour_lod_lane.enqueue(root, data)
+        _log_op(root, 'colour_lod', ', '.join(f'task {q["id"]} {q["key"]}' for q in result['queued']))
+        return result
     if data['op'] == 'run_now':
         # a monster conversion (recheck findings 4, 5): the task is the one the client displayed (`key` + `generation`, `id` a hint);
         # overrides the idle gate; while paused by hand 409 `confirm` = the server's challenge (`pause_id` + `pauses`: the exact pauses
@@ -1522,6 +2231,18 @@ def queue_op(root: Path, data: object, ctx: dict | None = None) -> dict:
     if key is not None and task['key'] != key:                 # any lane: the row is not the task the client displayed any more
         raise guard.Changed(f'task {task_id} is not the task you were shown any more; reload the queue', changes=[f'task {task_id}'])
     gen = task_gen(root, task)
+    if op == 'retry' and task['lane'] == label_review_lane.LANE and task['state'] in ('failed', 'cancelled'):
+        ok, why = label_review_lane.wanted(root, task)          # its own wording (there is no approval behind this lane)
+        other = label_review_lane.open_task(root, str(task.get('set_name')))
+        if not ok or other:
+            raise ValueError(f'task {task_id} cannot be retried: ' + (why if not ok else f'a label review is already {other["state"]} for this set '
+                                                                                         f'(task {other["id"]})'))
+    if op == 'retry' and task['lane'] == colour_lod_lane.LANE and task['state'] in ('failed', 'cancelled'):
+        ok, why = colour_lod_lane.wanted(root, task)            # its own wording (there is no approval behind this lane)
+        other = colour_lod_lane.open_task(root, str(task.get('set_name')), str(task.get('unit')))
+        if not ok or other:
+            raise ValueError(f'task {task_id} cannot be retried: ' + (why if not ok else f'colour LODs are already {other["state"]} for this unit '
+                                                                                         f'(task {other["id"]})'))
     if op == 'retry':
         if task['state'] in ('failed', 'cancelled') and (not task_approved(root, task) or
                                                         (task['lane'] == 'layers' and task.get('approval_gen') not in (None, gen))):
@@ -1596,6 +2317,8 @@ def perform(root: Path, data: object) -> dict:
         if parts[0] == 'set':
             if len(parts) != 2:
                 raise ValueError('Invalid ID')
+            if verb in TRASH_VERBS:
+                return trash_action(root, verb, parts[1])
             return set_action(root, verb, parts[1], data.get('rev'), args)
         if parts[0] == 'intent':
             if len(parts) != 2:
@@ -1607,6 +2330,47 @@ def perform(root: Path, data: object) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------------------------ LOD
+
+def set_mirror(root: Path, data: object) -> dict:
+    """POST /api/v2/mirror {id: "set:S", race, module, job, rev, mirror: "none" | "left" | "right", snap?: % of the height, hand_join?: "wrist" |
+    "elbow" | "mirrored"}: the Mirror choice of ONE outfit unit (user 2026-11-29; tools/layers/outfit_mirror.py): its final outfit is that
+    anatomical half plus the reflection, the shoes from the right; `snap` = the centre snap distance (default / limits: outfit_mirror.SNAP_DEFAULT /
+    SNAP_MAX); `hand_join` (Left only, default wrist; ignored with Right) = where the right hand piece is stitched in (wrist ring, elbow ring) or
+    "mirrored" = the left half's own hand. Same rules as a LOD
+    pick: a stale rev, another conversion than the displayed one, or an approved set is a 409; a different value bumps the set's rev."""
+    if not isinstance(data, dict) or not isinstance(data.get('id'), str) or not data['id'].startswith('set:'):
+        raise ValueError('id (set:<name>) is required')
+    set_name = serve.safe_name(data['id'].removeprefix('set:'))
+    set_trash.refuse_trashed(root, set_name, 'changing it')
+    rev = data.get('rev')
+    if rev is None:
+        raise ValueError('rev is required')
+    builds.lb()                                                # (puts tools/layers on sys.path)
+    import outfit_mirror
+    choice = outfit_mirror.normalise(data.get('mirror'), data.get('snap'), data.get('hand_join'))
+    if not catalog.derive_one(root, set_name):
+        raise catalog.NotFound(f'Unknown set {set_name}')
+    with decisions.set_lock(root, set_name):
+        info = catalog.derive_one(root, set_name)
+        if not info:
+            raise catalog.NotFound(f'Unknown set {set_name}')
+        _check_writable(info, rev)
+        if info['locked']:
+            raise decisions.LodLocked('approved; send it back to 3D first')
+        key = f'{data.get("race")}/{data.get("module")}'
+        unit = next((u for u in info['units'] if _unit_key(u) == key), None)
+        if unit is None:
+            raise ValueError(f'Unknown unit {key}')
+        if unit['module'] != 'outfit':
+            raise ValueError(f'{key}: only outfit units can be mirrored')
+        if unit['status'] != 'reduced':
+            raise ValueError(f'{key} is {unit["status"]}, not reduced')
+        if data.get('job') != unit['job']:
+            raise decisions.JobMismatch(f'{key}: the conversion changed ({data.get("job")!r} displayed, {unit["job"]!r} now); reload')
+        result = decisions.write_mirror(root, set_name, rev, unit['model_set'], unit['job'], unit['race'], unit['module'], choice)
+    catalog.invalidate()
+    return {'ok': True, 'rev': result['rev'], 'mirror': result['mirror'], 'previous': result['previous']}
+
 
 def _jobs_of(data: dict, wanted: dict) -> dict:
     """{"race/module": job} the client displayed; one `job` for a single write, `jobs` for all / restore."""
@@ -1635,6 +2399,7 @@ def set_lod(root: Path, data: object) -> dict:
     if not item_id.startswith('set:'):
         raise ValueError('LOD needs a set or monster id')
     set_name = serve.safe_name(item_id.removeprefix('set:'))
+    set_trash.refuse_trashed(root, set_name, 'changing it')
     rev = data.get('rev')
     if rev is None:
         raise ValueError('rev is required')
@@ -1658,7 +2423,7 @@ def set_lod(root: Path, data: object) -> dict:
                     raise ValueError(f'Unknown unit {key}')
                 wanted[key] = lod
         elif data.get('all') is True:
-            if data.get('lod') not in decisions.LOD_LEVELS:
+            if data.get('lod') not in decisions.ALL_LODS:
                 raise ValueError('Invalid LOD')
             wanted = {key: data['lod'] for key, u in units.items() if u['status'] == 'reduced'}
             if not wanted:
@@ -1668,7 +2433,7 @@ def set_lod(root: Path, data: object) -> dict:
             if key not in units:
                 raise ValueError(f'Unknown unit {key}')
             wanted[key] = data.get('lod')
-            if wanted[key] not in decisions.LOD_LEVELS:
+            if wanted[key] not in decisions.ALL_LODS:
                 raise ValueError('Invalid LOD')
         jobs = _jobs_of(data, wanted)
         writes = []

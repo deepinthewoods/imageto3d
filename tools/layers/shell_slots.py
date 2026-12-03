@@ -171,6 +171,15 @@ def load_shell(mod, body, rig, lv=None):
     F = surf.Tw.copy()
     ok = (F[:, 0] != F[:, 1]) & (F[:, 1] != F[:, 2]) & (F[:, 0] != F[:, 2])
     m = Mesh(V, F[ok], role[ok], part[ok], 'tripo')
+    # for the Mirror control of an outfit unit (outfit_mirror.py, user 2026-11-29; plain attributes, nothing else reads them): the vertices in the
+    # model's own space (before the alignment field), the raw body-part label per face, the model's sagittal plane and its height there
+    import outfit_mirror
+    px, src = outfit_mirror.plane_review(man)
+    m.pre = np.asarray(surf.U, np.float64)
+    m.part_raw = part[ok].copy()
+    m.pre_plane = float(bf.tf.world_from_base(bf.tf.base_from_review(np.array([[px, 0., 0.]]), surf.fit), body.H, body.o)[0, 0])
+    m.pre_height = float(body.H) / float(surf.fit['scale'])
+    info['mirror_plane'] = {'x_review': round(px, 6), 'source': src, 'left_sign_review': outfit_mirror.left_sign_review(man)}
     miss = m.part < 0
     if miss.any():
         cent = m.V[m.F].mean(1)
@@ -393,10 +402,16 @@ def fill(m, body, margin):
 
 # ----------------------------------------------------------------------------------------------- output
 
-def glb_bytes(m, U1=None, colour='role', extra=None):
+def glb_bytes(m, U1=None, colour='role', extra=None, split=None):
     """Flat-shaded GLB (glTF Y-up), one primitive per (role, prov) with material name 'role:prov'; with U1 a morph target 'fill' (POSITION deltas),
-    then one more morph target per `extra` {name: positions} (e.g. 'deflate': the positions without the gnome inflation)."""
-    targets = ([('fill', U1)] if U1 is not None else []) + list((extra or {}).items())
+    then one more morph target per `extra` {name: positions} (e.g. 'deflate': the positions without the gnome inflation).
+    `split` = (name, w per vertex) with U1 (the shoulder split, layers.SHOULDER_SPLIT_RACES): the U1 delta is written as TWO targets, 'fill' =
+    (1 - w) x delta and `name` = w x delta at every corner, and the NORMAL delta of U1 split the same way by the face's mean w, so both at the
+    same weight give exactly the single 'fill' target's positions and normals."""
+    targets = ([('fill', U1, None)] if U1 is not None else []) + [(k, U, None) for k, U in (extra or {}).items()]
+    if split is not None and U1 is not None:
+        sw = np.clip(np.asarray(split[1], np.float64), 0., 1.)
+        targets = [('fill', U1, 1. - sw), (split[0], U1, sw)] + targets[1:]
     blob, views, accs, prims, mats = bytearray(), [], [], [], []
 
     def add(arr, target=34962, minmax=False):
@@ -418,19 +433,24 @@ def glb_bytes(m, U1=None, colour='role', extra=None):
         prim = {'attributes': {'POSITION': add(T0, minmax=True), 'NORMAL': add(np.repeat(nrm, 3, axis=0).astype(np.float32))}, 'material': len(mats)}
         if targets:                                                  # POSITION and NORMAL deltas (flat normals of the target's triangles), so a
             prim['targets'] = []                                     # face that tilts under the slider is lit as it ends up
-            for _, U in targets:
+            for _, U, scale in targets:
                 T1 = bf.bl_to_gl(U[m.F[sel]].reshape(-1, 3)).astype(np.float32)
                 c1 = np.cross(T1.reshape(-1, 3, 3)[:, 1] - T1.reshape(-1, 3, 3)[:, 0], T1.reshape(-1, 3, 3)[:, 2] - T1.reshape(-1, 3, 3)[:, 0])
                 n1 = c1 / np.maximum(np.linalg.norm(c1, axis=1, keepdims=True), 1e-30)
-                prim['targets'].append({'POSITION': add((T1 - T0).astype(np.float32), minmax=True),
-                                        'NORMAL': add(np.repeat(n1 - nrm, 3, axis=0).astype(np.float32))})
+                if scale is None:
+                    prim['targets'].append({'POSITION': add((T1 - T0).astype(np.float32), minmax=True),
+                                            'NORMAL': add(np.repeat(n1 - nrm, 3, axis=0).astype(np.float32))})
+                    continue
+                sc = scale[m.F[sel]]                                 # (faces, 3): per corner; the normal delta by the face's mean
+                prim['targets'].append({'POSITION': add(((T1 - T0) * sc.reshape(-1, 1)).astype(np.float32), minmax=True),
+                                        'NORMAL': add(np.repeat((n1 - nrm) * sc.mean(1)[:, None], 3, axis=0).astype(np.float32))})
         prims.append(prim)
         rgb = ROLE_RGB.get(role, (.5, .5, .5))
         mats.append({'name': f'{role}:{prov}', 'doubleSided': True, 'pbrMetallicRoughness': {'baseColorFactor': [*rgb, 1.], 'metallicFactor': 0., 'roughnessFactor': .9}})
     mesh = {'name': 'shell', 'primitives': prims}
     if targets:
         mesh['weights'] = [0.] * len(targets)
-        mesh['extras'] = {'targetNames': [t for t, _ in targets]}
+        mesh['extras'] = {'targetNames': [t[0] for t in targets]}
     js = {'asset': {'version': '2.0', 'generator': 'shell_slots.py'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0, 'name': 'shell'}],
           'meshes': [mesh], 'materials': mats, 'accessors': accs, 'bufferViews': views, 'buffers': [{'byteLength': len(blob)}]}
     text = json.dumps(js, separators=(',', ':')).encode()

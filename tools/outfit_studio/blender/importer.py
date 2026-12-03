@@ -280,6 +280,7 @@ def import_module(context, entry, lod='0p4', only=None, rig=None, base=None, rig
     reasons = ps.suspect_reasons(entry)
     if reasons and not allow_suspect:
         raise ps.SuspectModule(f"{entry['set_id']}/{entry['race']}/{entry['module']} is flagged suspect by the fit lab: {reasons}")
+    entry = ps.edited_entry(entry, lod)          # the user's label edits of this LOD: the post-select shadow module (2026-11-27)
     src = ps.resolve_source(entry, lod, bake=bake)
     rest = rest_context(rig, base)
     manifest = ps.load_manifest(entry)

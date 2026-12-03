@@ -14,6 +14,10 @@ and owner rules for jobs whose views are not finished yet, `processing_views/`);
     convert_queue.py; the app starts the worker without `--reserve` (services.Service.command), so the reserve is its default 0. A balance the
     app has not read is unknown: no split is guessed, the estimate gives the range (all Hyper3D .. all Tripo);
   - `tripo` = `auto_pixal3d` (`--fallback pixal3d`): the same Tripo split, but the rest goes to Pixal3D at 0 credits instead of Hyper3D;
+  - `tripo` = `pixal3d_colab` (`--backend pixal3d_colab`): every module is generated on Google Colab (0 Tripo / Hyper3D credits): about
+    COLAB_CU_DEFAULT compute units per module (L4) and COLAB_SECONDS_DEFAULT s per module, divided by the instance count (`max_instances` of
+    the Queue setting `colab_max_instances` (the manager's cap, 1 to 32), else the config's, else COLAB_INSTANCES_DEFAULT; the optional keys `cu_per_module` / `time_estimate_s` override the
+    constants); the download time of the 50 MB GLBs depends on the PC's connection and is NOT included (`colab_download` says so);
 prices: Tripo = TRIPO_COST per module, Hyper3D = the sum of `expected_costs` of tools/hyper3d_pipeline/config.json (the default path), monsters
 = monster_lane.CREDITS_PER_MODEL per queued monster_convert task that is still wanted (a failed task needs Retry; it is counted, not priced).
 
@@ -37,13 +41,18 @@ for _p in (HERE.parent, HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 import convert_list  # noqa: E402
+import settings as app_settings  # noqa: E402
 
 CACHE_TTL = 60.0                  # seconds a scan is served before a background rescan starts
 TRIPO_RESERVE = 0                 # convert_queue's `--reserve` default: the app starts the worker without it (services.Service.command)
 HYPER3D_CONFIG = TOOLS / 'hyper3d_pipeline' / 'config.json'
 PIXAL3D_CONFIG = TOOLS / 'pixal3d_pipeline' / 'config.json'
 PIXAL3D_SECONDS_DEFAULT = 270     # about 4.5 min of local GPU time per module (tools/pixal3d_pipeline/README.md), unless the config says otherwise
-MODES = ('off', 'auto', 'pixal3d', 'auto_pixal3d')      # settings.TRIPO_MODES
+COLAB_CONFIG = TOOLS / 'pixal3d_colab_pipeline' / 'config.json'
+COLAB_SECONDS_DEFAULT = 207       # one module on an L4 (tools/pixal3d_colab_pipeline/DESIGN.md, trial 2026-11-26)
+COLAB_CU_DEFAULT = 0.13           # compute units per module on an L4 (2.33 CU/h * 207 s)
+COLAB_INSTANCES_DEFAULT = 2       # `max_instances` when the config does not say
+MODES = ('off', 'auto', 'pixal3d', 'auto_pixal3d', 'pixal3d_colab')      # settings.TRIPO_MODES
 _STATE: dict[str, dict] = {}      # root -> {scan, at (monotonic), thread}
 _LOCK = threading.Lock()
 
@@ -91,6 +100,20 @@ def pixal3d_seconds() -> int:
     return int(value) if _number(value) and value > 0 else PIXAL3D_SECONDS_DEFAULT
 
 
+def colab_params() -> dict:
+    """{seconds, cu, instances} of a Colab module: tools/pixal3d_colab_pipeline/config.json (`time_estimate_s`, `cu_per_module`, `max_instances`;
+    each only when it is a usable number) over the constants."""
+    try:
+        raw = json.loads(COLAB_CONFIG.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        raw = {}
+    raw = raw if isinstance(raw, dict) else {}
+    seconds, cu, count = raw.get('time_estimate_s'), raw.get('cu_per_module'), raw.get('max_instances')
+    return {'seconds': float(seconds) if _number(seconds) and seconds > 0 else COLAB_SECONDS_DEFAULT,
+            'cu': float(cu) if _number(cu) and cu > 0 else COLAB_CU_DEFAULT,
+            'instances': int(count) if _number(count) and count >= 1 else COLAB_INSTANCES_DEFAULT}
+
+
 def monster_cost() -> float:
     import monster_lane
     return monster_lane.CREDITS_PER_MODEL
@@ -120,7 +143,8 @@ def scan(root) -> dict:
     root = Path(root)
     out: dict = {'computed_at': None, 'ready': None, 'coming': None, 'monsters': None, 'errors': [], 'costs': None}
     try:
-        out['costs'] = {'tripo': tripo_cost(), 'hyper3d': hyper3d_cost(), 'monster': monster_cost(), 'pixal3d_seconds': pixal3d_seconds()}   # (imports convert_queue: not on a request)
+        out['costs'] = {'tripo': tripo_cost(), 'hyper3d': hyper3d_cost(), 'monster': monster_cost(), 'pixal3d_seconds': pixal3d_seconds(),
+                        'colab': colab_params()}   # (imports convert_queue: not on a request)
     except Exception as exc:  # noqa: BLE001
         out['errors'].append(f'prices: {type(exc).__name__}: {exc}')
     for key, work in (('ready', lambda: _group(convert_list.eligible_jobs(root), 'free')),
@@ -153,19 +177,26 @@ def _money(value) -> float | None:
     return None if value is None else round(value, 3)
 
 
-def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: bool = False, costs: dict | None = None) -> dict:
+def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: bool = False, costs: dict | None = None,
+          colab_instances: int | None = None) -> dict:
     """The endpoint's `run_all_estimate` from a scan, the credits snapshot (`credits.tripo_state` / `hyper3d_state`) and the prices."""
     tripo, hyper3d = tripo or {}, hyper3d or {}
     costs = costs or (scan_ or {}).get('costs') or {'tripo': None, 'hyper3d': None, 'monster': None}
     mode = tripo.get('mode') if tripo.get('mode') in MODES else 'off'
     pixal = mode in ('pixal3d', 'auto_pixal3d')            # the modules Tripo does not take are generated locally, for free
+    colab = mode == 'pixal3d_colab'                        # every module is generated on Colab: compute units, no Tripo / Hyper3D credits
+    c_par = {**colab_params(), **(costs.get('colab') or {})} if colab else None
+    if colab and isinstance(colab_instances, int) and not isinstance(colab_instances, bool) and colab_instances >= 1:
+        c_par['instances'] = colab_instances               # the Queue setting colab_max_instances (the manager's own cap) wins over the config file
     uses_tripo = mode in ('auto', 'auto_pixal3d')
     p_seconds = costs.get('pixal3d_seconds') or PIXAL3D_SECONDS_DEFAULT
     balance = tripo.get('credits') if _number(tripo.get('credits')) else None
     out: dict = {
         'pending': scan_ is None, 'stale': bool(stale), 'computed_at': (scan_ or {}).get('computed_at'), 'error': None, 'tripo_mode': mode,
         'costs': {'tripo_per_module': costs['tripo'], 'hyper3d_per_module': costs['hyper3d'], 'monster_per_task': costs['monster'],
-                  'tripo_reserve': TRIPO_RESERVE, 'pixal3d_per_module': 0, 'pixal3d_seconds_per_module': p_seconds},
+                  'tripo_reserve': TRIPO_RESERVE, 'pixal3d_per_module': 0, 'pixal3d_seconds_per_module': p_seconds,
+                  'colab_cu_per_module': c_par['cu'] if colab else None, 'colab_seconds_per_module': c_par['seconds'] if colab else None,
+                  'colab_instances': c_par['instances'] if colab else None},
         'balances': {'tripo': {'credits': balance, 'checked_at': tripo.get('checked_at'), 'known': balance is not None},
                      'hyper3d': {'credits': hyper3d.get('credits'), 'at': hyper3d.get('at')}},
         'tripo_balance_known': True if not uses_tripo else balance is not None,
@@ -173,16 +204,16 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
     if scan_ is None:
         return out
     problems = list(scan_.get('errors') or [])
-    if costs['hyper3d'] is None and not problems and not pixal:
+    if costs['hyper3d'] is None and not problems and not pixal and not colab:
         problems.append('the Hyper3D price per module cannot be read from tools/hyper3d_pipeline/config.json')
     if uses_tripo and costs['tripo'] is None:
         problems.append('the Tripo price per module (TRIPO_COST) cannot be read from tools/convert_queue.py')
     out['error'] = '; '.join(problems) or None
     t_cost = costs['tripo']
-    h_cost = 0 if pixal else costs['hyper3d']            # the credits of one fallback module: Pixal3D is free
+    h_cost = 0 if pixal or colab else costs['hyper3d']   # the credits of one fallback module: Pixal3D (local or Colab) is free of credits
     if mode == 'off':
         slots: int | None = 0
-    elif mode == 'pixal3d':
+    elif mode in ('pixal3d', 'pixal3d_colab'):
         slots = 0
     elif balance is None or t_cost is None:
         slots = None
@@ -191,7 +222,7 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
     split_known = slots is not None
     t_sum = h_sum = 0.0
     low = high = 0.0              # the range while the Tripo balance is unknown: all Hyper3D .. all Tripo
-    modules_total = pixal_modules = 0
+    modules_total = pixal_modules = colab_modules = 0
     for key in ('ready', 'coming'):
         part = scan_.get(key)
         if part is None:
@@ -200,8 +231,11 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
         t_mod, h_mod = _split(n, slots)
         if slots is not None and t_mod is not None:
             slots -= t_mod                                   # the ready modules are converted first; "coming" ones take what is left
-        entry = {'jobs': part['jobs'], 'modules': n, 'tripo_modules': t_mod, 'hyper3d_modules': None if pixal else h_mod,
+        entry = {'jobs': part['jobs'], 'modules': n, 'tripo_modules': t_mod, 'hyper3d_modules': None if pixal or colab else h_mod,
                  'pixal3d_modules': h_mod if pixal else 0, 'pixal3d_seconds': h_mod * p_seconds if pixal and h_mod is not None else None,
+                 'colab_modules': h_mod if colab else 0,
+                 'colab_compute_units': _money(h_mod * c_par['cu']) if colab and h_mod is not None else None,
+                 'colab_seconds': round(h_mod * c_par['seconds'] / c_par['instances']) if colab and h_mod is not None else None,
                  'tripo_credits': None, 'hyper3d_credits': None, 'credits': None}
         if h_cost is not None and split_known:
             entry['tripo_credits'] = _money(t_mod * (t_cost or 0))
@@ -215,6 +249,8 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
         modules_total += n
         if pixal and h_mod is not None:
             pixal_modules += h_mod
+        if colab and h_mod is not None:
+            colab_modules += h_mod
         out[key] = entry
     monsters = scan_.get('monsters')
     if monsters is not None:
@@ -225,7 +261,11 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
         high += m_credits or 0
     total = {'modules': modules_total, 'tripo_credits': None, 'hyper3d_credits': None, 'credits': None, 'min': None, 'max': None,
              'pixal3d_modules': pixal_modules if split_known else None,
-             'pixal3d_seconds': pixal_modules * p_seconds if pixal and split_known else None}
+             'pixal3d_seconds': pixal_modules * p_seconds if pixal and split_known else None,
+             'colab_modules': colab_modules if colab else 0,
+             'colab_compute_units': _money(colab_modules * c_par['cu']) if colab else None,
+             'colab_seconds': round(colab_modules * c_par['seconds'] / c_par['instances']) if colab else None,
+             'colab_download': "not included: the download time depends on this PC's connection" if colab else None}
     if h_cost is not None and split_known:
         total.update(tripo_credits=_money(t_sum), hyper3d_credits=_money(h_sum), credits=_money(t_sum + h_sum))
         total['min'] = total['max'] = total['credits']
@@ -271,7 +311,8 @@ def get(root, credits: dict | None = None, wait: bool = False, ttl: float | None
         entry = _STATE[key]
         have, age = entry['scan'], time.monotonic() - entry['at']
     credits = credits or {}
-    return build(have, credits.get('tripo'), credits.get('hyper3d'), stale=have is not None and age >= ttl)
+    return build(have, credits.get('tripo'), credits.get('hyper3d'), stale=have is not None and age >= ttl,
+                 colab_instances=app_settings.load(root)['colab_max_instances'])
 
 
 def forget(root=None) -> None:

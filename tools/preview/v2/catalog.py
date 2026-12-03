@@ -9,6 +9,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -20,12 +21,15 @@ for _p in (HERE.parent, HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 import serve  # noqa: E402  (tools/preview/serve.py, used as a library)
+import auto_amount  # noqa: E402  (the automatic Amount and the worst-fit-first order, DESIGN_PHASE3.md K)
 import builds  # noqa: E402
 import convert_list  # noqa: E402
 import decisions  # noqa: E402
 import guard  # noqa: E402
+import lod_levels  # noqa: E402  (tools/tripo_pipeline/lod_levels.py, on sys.path through guard)
 import monsters_v2  # noqa: E402  (phase 5: monster concept and variant cards / items)
 import progress  # noqa: E402
+import set_trash  # noqa: E402  (claimed sets in the trash: DESIGN.md section 7)
 import taskqueue  # noqa: E402
 
 monsters = serve.monsters
@@ -35,7 +39,7 @@ JOB_STAGES = ('processing_views', 'multiview_ready', 'processing', 'failed', 'co
 FOLDER_STATUS = {'processing_views': 'views', 'multiview_ready': 'ready', 'processing': 'converting', serve.HELD: 'held', 'failed': 'failed'}
 STATUS_ORDER = ('converting', 'ready', 'views', 'held', 'failed', 'missing')     # best first, after `dropped` and `reduced`
 UNIT_STATUSES = ('reduced', 'dropped', 'pin_missing') + STATUS_ORDER
-LODS = serve.LOD_LEVELS
+LODS = serve.LOD_LEVELS          # the levels every module has: a unit is `reduced` only when all of them exist (colour levels are extras, made at conversion since 2026-11-29 but never required, lod_levels.COLOUR)
 DEFAULT_LOD = '0p2'              # shown (not saved) when a module has no chosen_lod.json: the level 124 of 133 existing picks use
 RACE_PREF = ('human_male', 'human_female')
 MODULE_RANK = {m: i for i, m in enumerate(serve.MODULES)}
@@ -111,7 +115,7 @@ def _entry_warnings(entry: dict) -> tuple[list[str], list[str]]:
         if isinstance(entry.get(key), list):
             warnings += [_short(w) for w in entry[key] if isinstance(w, str)]
     raw = entry.get('levels_needing_review')
-    levels = sorted((lv for lv in raw if lv in LODS), reverse=True) if isinstance(raw, list) else []
+    levels = sorted((lv for lv in raw if lv in lod_levels.ALL), reverse=True) if isinstance(raw, list) else []
     return warnings, levels
 
 
@@ -252,7 +256,11 @@ def _models_scan(root: Path, model_set: str, races: list[str], deps: dict) -> di
                 if top_files.get(serve.LOD_CHOICE) is False:
                     serve._stamp(f'{path}/{serve.LOD_CHOICE}', deps)         # rewritten in place by the LOD picker
                     lod = decisions.read_chosen(Path(path))
-                entry = {'reduced': complete, 'lod': lod, 'mtime': 0, 'set': model_set}
+                mirror = None
+                if module == 'outfit' and top_files.get(decisions.MIRROR_FILE) is False:
+                    serve._stamp(f'{path}/{decisions.MIRROR_FILE}', deps)    # rewritten in place by the 3D tab's Mirror control
+                    mirror = builds.mirror_choice(Path(path))                # (the builder's own reader: what a build would use)
+                entry = {'reduced': complete, 'lod': lod, 'mtime': 0, 'set': model_set, 'mirror': mirror}
                 if complete:
                     entry['mtime'] = serve._stamp(f'{path}/reduced/manifest.json', deps) or 0
                 jobs.setdefault(job_id, {}).setdefault(race, {})[module] = entry
@@ -334,15 +342,332 @@ def required_races(jobs: list[dict], fronts: dict, dec: dict, races: list[str]) 
     return [race for race in races if race in wanted] + sorted(r for r in wanted if r not in races)
 
 
-AMOUNT_GROUPS = {'armour': ('body', 'limbs'), 'outfit': ('outfit',), 'legacy': ('outfit',)}
-SLOT_GROUP = {'torso': 'body', 'lower_arm.l': 'limbs', 'lower_arm.r': 'limbs', 'lower_leg.l': 'limbs', 'lower_leg.r': 'limbs', 'outfit': 'outfit'}
-DEFAULT_AMOUNT = 100
+# `shoes`: an outfit's shoes have their own Amount (user 2026-11-28), whichever join and whichever set they come from
+AMOUNT_GROUPS = {'armour': ('body', 'limbs'), 'outfit': ('outfit', 'shoes'), 'legacy': ('outfit',)}
+SLOT_GROUP = {'torso': 'body', 'lower_arm.l': 'limbs', 'lower_arm.r': 'limbs', 'lower_leg.l': 'limbs', 'lower_leg.r': 'limbs', 'outfit': 'outfit',
+              # the glove pair bent onto the game hand (user 2026-12-01, `Fit glove hands`): the same Amount as the plain gloves
+              'lower_arm_handfit.l': 'limbs', 'lower_arm_handfit.r': 'limbs',
+              # ... and the boot pair moved onto the game foot (`Fit boot feet`)
+              'lower_leg_footfit.l': 'limbs', 'lower_leg_footfit.r': 'limbs'}
+# the optional glove variant slots of an armour `right_gauntlet_boot` build -> the plain slot each replaces when the race's Fit glove hands is on
+HAND_FIT_SLOTS = {'lower_arm.r': 'lower_arm_handfit.r', 'lower_arm.l': 'lower_arm_handfit.l'}
+# ... and the boot variant slots (only a race with legs has them) -> the plain slot each replaces when the race's Fit boot feet is on
+FOOT_FIT_SLOTS = {'lower_leg.r': 'lower_leg_footfit.r', 'lower_leg.l': 'lower_leg_footfit.l'}
+VARIANT_SLOTS = HAND_FIT_SLOTS | FOOT_FIT_SLOTS      # (plain slot -> variant slot; every variant name is unique)
+# The Shoulders slider (user 2026-12-03; DESIGN_PHASE3.md L): a race whose SHOWN main layer (an outfit's outfit / outfit_above_* layer, an armour's
+# torso) was built with the second morph target 'fill_shoulders' (tools/layers/layers.py SHOULDER_SPLIT_RACES: the gnome) has one more amount group,
+# 'shoulders', for the shoulder + neck region; every other race keeps exactly the groups of AMOUNT_GROUPS (`amount_groups`). An approval from before
+# the split has no 'shoulders' value: the region then moved with the main group, so that value counts as the frozen one (`frozen_amount`).
+SHOULDER_GROUP = 'shoulders'
+SHOULDER_MAIN = {'outfit': 'outfit', 'legacy': 'outfit', 'armour': 'body'}
+DEFAULT_AMOUNT = 0          # an unsaved Amount starts at 0 (user 2026-11-28; was 100), the same default as aligned.js
+# join -> (the outfit layer above it, the limb slot of the shoes below it): tools/layers/layers.py ABOVE / BELOW
+SHOE_JOINS = {'knee': ('outfit_above_knee', 'lower_leg'), 'ankle': ('outfit_above_ankle', 'foot')}
+
+
+def saved_amount(dec: dict, race: str, group: str) -> int | None:
+    """The SAVED Amount of a race and group (pipeline_v2.json `amount`), or None when none is saved (the automatic value is shown)."""
+    groups = dec['amount'].get(race)
+    value = groups.get(group) if isinstance(groups, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def amount_of(dec: dict, race: str, group: str) -> int:
-    groups = dec['amount'].get(race)
-    value = groups.get(group) if isinstance(groups, dict) else None
-    return value if isinstance(value, int) and not isinstance(value, bool) else DEFAULT_AMOUNT
+    """The saved Amount, else DEFAULT_AMOUNT (no automatic value: used for the frozen approval maps, which always hold every group)."""
+    value = saved_amount(dec, race, group)
+    return DEFAULT_AMOUNT if value is None else value
+
+
+def auto_value(auto: dict | None, race: str, group: str) -> int | None:
+    """The automatic Amount of a race and group from `auto_amounts` (None: no inside curve, an old build)."""
+    entry = ((auto or {}).get(race) or {}).get(group)
+    return entry['value'] if isinstance(entry, dict) and isinstance(entry.get('value'), int) else None
+
+
+def effective_amount(dec: dict, auto: dict | None, race: str, group: str) -> int:
+    """The Amount the app shows and uses (user 2026-12-02): the saved one, else the automatic one (`auto_amounts`), else DEFAULT_AMOUNT."""
+    value = saved_amount(dec, race, group)
+    if value is None:
+        value = auto_value(auto, race, group)
+    return DEFAULT_AMOUNT if value is None else value
+
+
+def frozen_amount(frozen: dict, race: str, group: str, kind: str) -> int:
+    """The Amount of a race and group in a FROZEN approval map ({'amount': {race: {group: value}}}): `amount_of`, except that a 'shoulders'
+    value the approval does not have (approved before the shoulder split) is the approved value of the kind's main group (SHOULDER_MAIN)."""
+    if group == SHOULDER_GROUP and saved_amount(frozen, race, group) is None:
+        return amount_of(frozen, race, SHOULDER_MAIN.get(kind, 'outfit'))
+    return amount_of(frozen, race, group)
+
+
+def slot_group(kind: str, slot: str) -> str:
+    """The Amount group of a layer slot of a set of `kind`: an outfit's lower_leg.* / foot.* are its shoes, every other outfit slot `outfit`."""
+    if kind == 'outfit':
+        return 'shoes' if slot.startswith(('lower_leg.', 'foot.')) else 'outfit'
+    return SLOT_GROUP.get(slot, 'outfit')
+
+
+def shoes_state(dec: dict, race: str, rec: dict | None) -> dict | None:
+    """`item.shoes[race]` of an outfit unit's build record (builds.unit_build), or None when the build has no shoe joins: a race without
+    legs (the gnome) or a build from before 2026-11-28 (contract 1: the single full `outfit` layer is shown, as before, until it is rebuilt).
+      joins     {join: {"outfit": the outfit-above-join layer exists, "own": this set's own shoe pair exists at that join}}
+      auto      {join, source, reason}: the builder's default (layers.pick_shoes: `metrics.shoes`), `own` or `bare` (barefoot)
+      saved     the user's choice in pipeline_v2.json `shoes` ({join, source}), or None
+      choice    what is shown: `saved` when its join is built, else `auto`; `own` without own shoes at that join becomes `bare`
+    A donor (`set:<name>`) is resolved by the client from GET /api/v2/layers and by actions.approve_aligned when it is approved."""
+    slots = rec.get('slots') if rec and rec.get('status') in builds.BUILT else None
+    if not slots:
+        return None
+    joins = {join: {'outfit': above in slots, 'own': f'{low}.l' in slots and f'{low}.r' in slots} for join, (above, low) in SHOE_JOINS.items()}
+    built = [join for join in ('ankle', 'knee') if joins[join]['outfit']]
+    if not built:
+        return None
+    measured = (rec.get('metrics') or {}).get('shoes')
+    measured = measured if isinstance(measured, dict) else {}
+    join = measured.get('join') if measured.get('join') in built else built[0]
+    auto = {'join': join, 'source': 'own' if joins[join]['own'] and not measured.get('barefoot') else 'bare',
+            'reason': str(measured.get('reason') or '')[:300] or None}
+    saved = dec['shoes'].get(race)
+    saved = dict(saved) if isinstance(saved, dict) and decisions.shoe_choice_problem(saved) is None else None
+    choice = dict(saved) if saved and saved['join'] in built else {'join': auto['join'], 'source': auto['source']}
+    if choice['source'] == 'own' and not joins[choice['join']]['own']:
+        choice['source'] = 'bare'
+    return {'joins': joins, 'auto': auto, 'saved': saved, 'choice': choice}
+
+
+def shoes_of_set(info: dict) -> dict:
+    """`{race: shoes_state}` of an outfit set (empty for every other kind and before the 3D approval)."""
+    if info.get('kind') != 'outfit' or not info.get('locked'):
+        return {}
+    out = {}
+    for race in info['races']:
+        state = shoes_state(info['decisions'], race, info['builds'].get(f'{race}/outfit'))
+        if state:
+            out[race] = state
+    return out
+
+
+def _number(value: object) -> float | int | None:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _fit_state(key: str, variants: dict, what: str, dec: dict, race: str, rec: dict | None) -> tuple[dict, dict]:
+    """The part of a Fit glove hands / Fit boot feet state both share (`key` = 'hand_fit' | 'foot_fit', `variants` = {plain slot: variant slot},
+    `what` = 'gloves' | 'boots'): returns (state, the build's `metrics.<key>` as a dict):
+      on         the EFFECTIVE checkbox (user 2026-12-02: on by default): the saved value (pipeline_v2.json `<key>`, true / false), else
+                 `available` (a race with no saved choice uses the fitted pair whenever its build has it)
+      saved      the saved value (true / false), or None when nothing is saved (the default)
+      frozen     the value the Aligned approval froze (None before it, or when it froze none for this race)
+      available  the published build has the variant pair (a build from before the feature, or one whose fit was skipped, has not)
+      status / reason   from the build's `metrics.<key>` ('ok' | 'skipped' | None for a build without the metric)"""
+    ok = bool(rec) and rec.get('status') in builds.BUILT
+    slots = rec.get('slots') if ok and isinstance(rec.get('slots'), dict) else {}
+    measured = ((rec or {}).get('metrics') or {}).get(key)
+    measured = measured if isinstance(measured, dict) else {}
+    approval = dec['aligned_approval']
+    frozen = approval.get(key) if approval and isinstance(approval.get(key), dict) else {}
+    available = bool(slots) and all(variant in slots for variant in variants.values())
+    reason = measured.get('reason')
+    if not available and not reason:
+        reason = f'rebuild to get the {"hand" if key == "hand_fit" else "foot"}-fitted {what}' if ok else 'the gauntlet build is not published'
+    saved = dec[key].get(race)
+    saved = saved if isinstance(saved, bool) else None
+    state = {'on': saved if saved is not None else available, 'saved': saved, 'frozen': frozen.get(race) if isinstance(frozen.get(race), bool) else None,
+             'available': available, 'status': measured.get('status') if measured.get('status') in ('ok', 'skipped') else None,
+             'reason': str(reason)[:300] if reason else None}
+    return state, measured
+
+
+def hand_fit_state(dec: dict, race: str, rec: dict | None) -> dict:
+    """`item.hand_fit[race]` of an armour set's `right_gauntlet_boot` build record (builds.unit_build; user 2026-12-01, Fit glove hands): the
+    `_fit_state` fields for the glove pair `lower_arm_handfit.r/.l`, from the build's `metrics.hand_fit` also angle_deg / capped, and
+    slots = {plain slot: variant slot} the own gloves are taken from when it is on and available."""
+    state, measured = _fit_state('hand_fit', HAND_FIT_SLOTS, 'gloves', dec, race, rec)
+    capped = measured.get('capped')
+    return state | {'angle_deg': _number(measured.get('angle_deg')), 'capped': capped if isinstance(capped, bool) else None,
+                    'slots': dict(HAND_FIT_SLOTS) if state['available'] else {}}
+
+
+def foot_fit_state(dec: dict, race: str, rec: dict | None) -> dict:
+    """`item.foot_fit[race]` of an armour set's `right_gauntlet_boot` build record (user 2026-12-01, Fit boot feet): the `_fit_state` fields for
+    the boot pair `lower_leg_footfit.r/.l` and slots (as hand_fit_state), and from the build's `metrics.foot_fit` a short summary for the tooltip:
+    yaw_deg (the turn about the ankle), shift_mm (the move along + across the foot), stretch (the lengthening factor), capped (the limits the fit
+    hit, a list of names) and foot_out_pct = {before, after} (the share of the game foot outside the boot)."""
+    state, measured = _fit_state('foot_fit', FOOT_FIT_SLOTS, 'boots', dec, race, rec)
+    along, across = _number(measured.get('along_mm')), _number(measured.get('across_mm'))
+    capped, out = measured.get('capped'), measured.get('foot_out_pct')
+    return state | {'yaw_deg': _number(measured.get('yaw_deg')),
+                    'shift_mm': round(math.hypot(along, across), 1) if along is not None and across is not None else None,
+                    'stretch': _number(measured.get('stretch')),
+                    'capped': [str(c) for c in capped] if isinstance(capped, list) else None,
+                    'foot_out_pct': {k: _number(out.get(k)) for k in ('before', 'after')} if isinstance(out, dict) else None,
+                    'slots': dict(FOOT_FIT_SLOTS) if state['available'] else {}}
+
+
+def _race_has_legs(race: str) -> bool:
+    """The race's game body has both lower legs (the boot foot fit exists only there; the gnome has none). False for a race with no body cache."""
+    try:
+        return len(builds.lb().body_leg_sides(race)) == 2
+    except (ValueError, OSError):
+        return False
+
+
+def hand_fit_of_set(info: dict) -> dict:
+    """`{race: hand_fit_state}` of an armour set with a `right_gauntlet_boot` module (empty for every other set and before the 3D approval)."""
+    if info.get('kind') != 'armour' or not info.get('locked') or 'right_gauntlet_boot' not in info.get('modules', []):
+        return {}
+    return {race: hand_fit_state(info['decisions'], race, info['builds'].get(f'{race}/right_gauntlet_boot')) for race in info['races']
+            if f'{race}/right_gauntlet_boot' in info['builds']}
+
+
+def foot_fit_of_set(info: dict) -> dict:
+    """`{race: foot_fit_state}` like `hand_fit_of_set`, only for the races whose game body has legs (a race without them has no boots to fit and no entry)."""
+    if info.get('kind') != 'armour' or not info.get('locked') or 'right_gauntlet_boot' not in info.get('modules', []):
+        return {}
+    return {race: foot_fit_state(info['decisions'], race, info['builds'].get(f'{race}/right_gauntlet_boot')) for race in info['races']
+            if f'{race}/right_gauntlet_boot' in info['builds'] and _race_has_legs(race)}
+
+
+def _shoulder_split(rec: dict | None) -> tuple[set, dict]:
+    """(the slots of a published build whose GLB has the 'fill_shoulders' target: build.json `metrics.shoulders`, their Shoulders inside curves:
+    `metrics.inside_shoulders`) - (set(), {}) for any other build (another race, a build from before 2026-12-03)."""
+    if not rec or rec.get('status') not in builds.BUILT:
+        return set(), {}
+    metrics = rec.get('metrics') or {}
+    split = metrics.get('shoulders')
+    curves = metrics.get('inside_shoulders')
+    return (set(split) if isinstance(split, dict) else set()), (curves if isinstance(curves, dict) else {})
+
+
+def _inside(rec: dict | None) -> dict | None:
+    """`metrics.inside` ({slot: inside metric}, layers.inside_curve) of a published build record, {} for a build without it, None unbuilt."""
+    if not rec or rec.get('status') not in builds.BUILT or not isinstance(rec.get('slots'), dict):
+        return None
+    inside = (rec.get('metrics') or {}).get('inside')
+    return inside if isinstance(inside, dict) else {}
+
+
+BAREFOOT = {'value': 0, 'share_at_0': 0.0, 'p90_at_0': 0.0, 'from_slot': None, 'barefoot': True}
+
+
+def shown_amount_slots(info: dict, race: str, sets: dict | None = None) -> dict:
+    """{group: ({slot: inside metric}, [slots]) | 'bare' | None}: the layer slots race `race` of a set shows in each Amount group in Aligned,
+    with the inside metrics of the build they come from. Armour: body = the torso; limbs = both gloves and (with legs) both boots, the
+    hand-fitted / foot-fitted variants where the race's EFFECTIVE Fit glove hands / Fit boot feet is on. Outfit: outfit = the layer above the
+    shown shoe join (or the single `outfit` layer: no joins); shoes = the own pair at that join, a donor's pair (`sets` = the derived sets, to
+    find the donor's build; without it None), 'bare' for barefoot, None without shoe joins. None = nothing to measure.
+    A race whose shown main layer has the shoulder split also gets `shoulders` = ({slot: Shoulders inside metric}, [slots]) (the slot's entry is
+    missing when the build recorded no Shoulders curve: group_auto then gives None); without the split the key is absent."""
+    dec, kind, blds = info['decisions'], info['kind'], info['builds']
+    out: dict = {group: None for group in AMOUNT_GROUPS.get(kind, ('outfit',))}
+    if kind == 'armour':
+        rec = blds.get(f'{race}/body_armor')
+        metrics = _inside(rec)
+        if metrics is not None and 'torso' in rec['slots']:
+            out['body'] = (metrics, ['torso'])
+            split, curves = _shoulder_split(rec)
+            if 'torso' in split:
+                out[SHOULDER_GROUP] = (curves, ['torso'])
+        rec = blds.get(f'{race}/right_gauntlet_boot')
+        metrics = _inside(rec)
+        if metrics is not None:
+            hand = hand_fit_state(dec, race, rec)
+            foot = foot_fit_state(dec, race, rec) if any(s.startswith('lower_leg.') for s in rec['slots']) and _race_has_legs(race) else None
+            slots = []
+            for plain in ('lower_arm.r', 'lower_arm.l', 'lower_leg.r', 'lower_leg.l'):
+                if plain not in rec['slots']:
+                    continue
+                state = hand if plain in HAND_FIT_SLOTS else foot
+                variant = VARIANT_SLOTS[plain]
+                slots.append(variant if state and state['on'] and state['available'] and variant in rec['slots'] else plain)
+            if slots:
+                out['limbs'] = (metrics, slots)
+    elif kind == 'outfit':
+        rec = blds.get(f'{race}/outfit')
+        metrics = _inside(rec)
+        if metrics is None:
+            return out
+        state = shoes_state(dec, race, rec)
+        split, curves = _shoulder_split(rec)
+        if not state:
+            if 'outfit' in rec['slots']:
+                out['outfit'] = (metrics, ['outfit'])
+                if 'outfit' in split:
+                    out[SHOULDER_GROUP] = (curves, ['outfit'])
+            return out
+        above, low = SHOE_JOINS[state['choice']['join']]
+        out['outfit'] = (metrics, [above])
+        if above in split:
+            out[SHOULDER_GROUP] = (curves, [above])
+        source = state['choice']['source']
+        pair = [f'{low}.l', f'{low}.r']
+        if source == 'own':
+            out['shoes'] = (metrics, pair)
+        elif source == 'bare':
+            out['shoes'] = 'bare'
+        elif sets is not None:
+            donor = sets.get(source.removeprefix('set:'))
+            drec = (donor.get('builds') or {}).get(f'{race}/outfit') if donor and donor.get('kind') == 'outfit' else None
+            dmetrics = _inside(drec)
+            if dmetrics is not None and all(slot in drec['slots'] for slot in pair):
+                out['shoes'] = (dmetrics, pair)
+    return out
+
+
+def amount_groups(info: dict, race: str) -> tuple:
+    """The Amount groups race `race` of a derived set has: AMOUNT_GROUPS of the kind, plus SHOULDER_GROUP when its shown main layer has the
+    shoulder split (`shown_amount_slots`)."""
+    groups = AMOUNT_GROUPS.get(info['kind'], ('outfit',))
+    try:
+        shown = shown_amount_slots(info, race)
+    except (KeyError, TypeError):
+        return groups
+    return groups + ((SHOULDER_GROUP,) if shown.get(SHOULDER_GROUP) else ())
+
+
+def auto_amounts(info: dict, sets: dict | None = None) -> tuple[dict, dict]:
+    """(`auto` = {race: {group: {value, share_at_0, p90_at_0, from_slot} | None}}, `scores` = {race: {score, raw, auto}}) of a locked set's live
+    races (auto_amount.group_auto / race_score over `shown_amount_slots`). An entry is None when a shown slot has no inside curve (a build
+    from before 2026-12-02: rebuild) or nothing is shown (barefoot is {value: 0, barefoot: true}); a race's `score` is None when one of its shown
+    slots has no curve. `auto` in `scores` = the largest automatic Amount of the race."""
+    if not info.get('locked') or info.get('derive_error'):
+        return {}, {}
+    auto, scores = {}, {}
+    for race in info['races']:
+        groups, metrics_all, complete = {}, [], True
+        for group, shown in shown_amount_slots(info, race, sets).items():
+            if shown == 'bare':
+                groups[group] = dict(BAREFOOT)
+                continue
+            entry = auto_amount.group_auto(shown[0], shown[1]) if shown else None
+            groups[group] = entry
+            if entry is None:
+                # no shoes to measure is fine, and so is a shoulder region without a curve (its garment under 1 cm2); an unmeasured slot (or no
+                # outfit / armour) is not
+                if (shown or group != 'shoes') and group != SHOULDER_GROUP:
+                    complete = False
+                continue
+            metrics_all += [shown[0][slot] for slot in shown[1]]
+        auto[race] = groups
+        score = auto_amount.race_score(metrics_all) if complete and metrics_all else None                 # above the floors: what the slider fixes
+        raw = auto_amount.race_score(metrics_all, raw=True) if complete and metrics_all else None        # the plain share at Amount 0
+        values = [e['value'] for e in groups.values() if isinstance(e, dict)]
+        scores[race] = {'score': score, 'raw': raw, 'auto': max(values) if values and score is not None else None}
+    return auto, scores
+
+
+def apply_auto(info: dict, sets: dict | None = None) -> dict:
+    """Set `auto_amount`, `fit_scores` and the "changed since approval" flags of a derived set (in place; also returns it). `sets` (the other
+    derived sets) resolves another set's shoes in an outfit's `shoes` group."""
+    auto, scores = auto_amounts(info, sets)
+    live = [u['race'] for u in info['units'] if u['status'] != 'dropped']
+    info['auto_amount'], info['fit_scores'] = auto, scores
+    groups = {race: amount_groups(info, race) for race in live} if info.get('locked') and not info.get('derive_error') else None
+    info['amount_changed'] = _amount_changed(info['decisions'], info['kind'], live, auto, groups)
+    if info['kind'] == 'armour':
+        info['hand_fit_changed'] = _fit_changed(info['decisions'], 'hand_fit', hand_fit_of_set(info))
+        info['foot_fit_changed'] = _fit_changed(info['decisions'], 'foot_fit', foot_fit_of_set(info))
+    return info
 
 
 def _unit_builds(root: Path, set_name: str, units: list[dict], dec: dict) -> dict[str, dict]:
@@ -420,13 +745,31 @@ def completed_problems(dec: dict, live_keys: list[str], unit_builds: dict[str, d
     return out
 
 
-def _amount_changed(dec: dict, kind: str, races: list[str]) -> bool:
-    """The saved Amount differs from the one the Aligned approval froze (races x groups of the set's kind, default 100)."""
+def _shoes_changed(dec: dict, races: list[str]) -> bool:
+    """A saved shoe choice differs from the one the Aligned approval froze (only races whose choice was approved and is saved now)."""
+    approval = dec['aligned_approval']
+    frozen = approval.get('shoes') if approval and isinstance(approval.get('shoes'), dict) else {}
+    return any(race in frozen and race in dec['shoes'] and dec['shoes'][race] != frozen[race] for race in races)
+
+
+def _fit_changed(dec: dict, key: str, states: dict) -> bool:
+    """The EFFECTIVE Fit glove hands / Fit boot feet value (`key` = 'hand_fit' | 'foot_fit'; `states` = hand_fit_of_set / foot_fit_of_set: the
+    saved value, else on when the build has the pair) differs from the one the Aligned approval froze (only races whose value was frozen)."""
+    approval = dec['aligned_approval']
+    frozen = approval.get(key) if approval and isinstance(approval.get(key), dict) else {}
+    return any(race in states and states[race]['on'] != frozen[race] for race in frozen)
+
+
+def _amount_changed(dec: dict, kind: str, races: list[str], auto: dict | None = None, groups: dict | None = None) -> bool:
+    """The Amount shown now (the saved one, else the automatic one: `effective_amount`) differs from the one the Aligned approval froze (races x
+    groups of the set's kind; `groups` = {race: groups} when a race has more, the Shoulders: `amount_groups`; `frozen_amount` for an approval
+    from before them)."""
     approval = dec['aligned_approval']
     if not approval:
         return False
     frozen = {'amount': approval.get('amount') if isinstance(approval.get('amount'), dict) else {}}
-    return any(amount_of(dec, race, group) != amount_of(frozen, race, group) for race in races for group in AMOUNT_GROUPS.get(kind, ('outfit',)))
+    return any(effective_amount(dec, auto, race, group) != frozen_amount(frozen, race, group, kind)
+               for race in races for group in ((groups or {}).get(race) or AMOUNT_GROUPS.get(kind, ('outfit',))))
 
 
 def derive_set(root: Path, set_name: str, jobs: list[dict], models: dict, races: list[str], fronts: dict | None = None,
@@ -446,7 +789,7 @@ def derive_set(root: Path, set_name: str, jobs: list[dict], models: dict, races:
             carriers = [job for job in jobs if (race, module) in job['modules']]
             reduced = {jid: rm[race][module] for jid, rm in model_jobs.items() if race in rm and module in rm[race] and rm[race][module]['reduced']}
             unit = {'race': race, 'module': module, 'job': None, 'jobs': sorted({j['id'] for j in carriers} | set(reduced)),
-                    'folder': None, 'lod': None, 'lod_saved': False, 'error': None, 'backend': None, 'model_set': None,
+                    'folder': None, 'lod': None, 'lod_saved': False, 'mirror': None, 'error': None, 'backend': None, 'model_set': None,
                     'warnings': [], 'review_levels': []}
             pin = (pinned.get(key) or {}).get('job') if isinstance(pinned.get(key), dict) else None
             if race in dec['dropped']:
@@ -460,10 +803,14 @@ def derive_set(root: Path, set_name: str, jobs: list[dict], models: dict, races:
                 chosen = pin if pin else max(reduced, key=lambda j: (reduced[j]['mtime'], j))
                 entry = reduced[chosen]
                 unit |= {'status': 'reduced', 'job': chosen, 'lod': entry['lod'] or DEFAULT_LOD, 'lod_saved': entry['lod'] is not None,
-                         'model_set': entry['set'], 'multi': sorted(reduced) if len(reduced) > 1 else None, 'frozen': False}
+                         'model_set': entry['set'], 'multi': sorted(reduced) if len(reduced) > 1 else None, 'frozen': False,
+                         'mirror': entry.get('mirror')}
                 if pin:
                     # a 3D-approved unit shows the FROZEN LOD of the approval, never the mutable chosen_lod.json (phase 1 review #12)
                     unit |= {'lod': pinned[key]['lod'], 'lod_saved': True, 'frozen': True}
+                    # ... and the frozen Mirror choice (user 2026-11-29); `mirror_file` = what the module folder says now (what a build
+                    # would use): the Aligned approval refuses when the two differ
+                    unit |= {'mirror': pinned[key].get('mirror'), 'mirror_file': entry.get('mirror')}
                 if chosen in job_by_id:
                     record = job_by_id[chosen]
                     unit['folder'] = record['rel']
@@ -516,12 +863,15 @@ def derive_set(root: Path, set_name: str, jobs: list[dict], models: dict, races:
     not_converted = [{'race': r, 'reason': 'fronts failed' if (fronts or {}).get(r) == 'failed' else 'never claimed'}
                      for r in races if r not in required]
     recovering = [rec for rec in (intents or []) if guard.intent_set(rec) == set_name]
-    return {'name': set_name, 'kind': kind, 'modules': modules, 'stage': stage, 'units': units,
-            'builds': unit_builds, 'build_counts': counts, 'bare_snaps': snaps, 'bare_builds': bare_state, 'amount_changed': _amount_changed(dec, kind, [u['race'] for u in live]),
+    info = {'name': set_name, 'kind': kind, 'modules': modules, 'stage': stage, 'units': units,
+            'builds': unit_builds, 'build_counts': counts, 'bare_snaps': snaps, 'bare_builds': bare_state, 'amount_changed': False,
+            'shoes_changed': kind == 'outfit' and _shoes_changed(dec, [u['race'] for u in live]),
+            'hand_fit_changed': False, 'foot_fit_changed': False,        # (apply_auto: they need the effective fit values)
             'decisions': dec, 'decisions_error': dec_error, 'rev': dec['rev'], 'jobs': jobs,
             'required_races': required, 'not_converted': not_converted, 'locked': bool(dec['lod_approval']),
             'races': live_races, 'ready': (models or {}).get('ready'), 'not_completed': not_completed,
             'recovering': [{'id': rec['id'], 'label': rec.get('label'), 'conflict': bool(rec.get('conflict'))} for rec in recovering]}
+    return apply_auto(info)          # auto_amount, fit_scores and the changed flags (another set's shoes: _derive_all applies it again)
 
 
 def derive_all(root: Path) -> dict:
@@ -541,7 +891,7 @@ def damaged_set(set_name: str, jobs: list[dict], models: dict | None, error: str
     except Exception:  # noqa: BLE001
         dec, _dec_error = decisions.interpret(set_name, None, None)
     return {'name': set_name, 'kind': 'legacy', 'modules': [], 'stage': 'approved', 'units': [], 'builds': {}, 'build_counts': {},
-            'bare_snaps': {}, 'bare_builds': {}, 'amount_changed': False, 'decisions': dec, 'decisions_error': f'the set could not be derived: {error}',
+            'bare_snaps': {}, 'bare_builds': {}, 'amount_changed': False, 'auto_amount': {}, 'fit_scores': {}, 'decisions': dec, 'decisions_error': f'the set could not be derived: {error}',
             'derive_error': error, 'rev': dec['rev'], 'jobs': jobs, 'required_races': [], 'not_converted': [], 'locked': bool(dec['lod_approval']),
             'races': [], 'ready': (models or {}).get('ready'), 'not_completed': [], 'recovering': []}
 
@@ -567,12 +917,25 @@ def _derive_all(root: Path) -> dict:
     intents = guard.list_intents(root)
     facts = progress.Facts(root, races, lambda prefix: job_set(prefix, races, root))
     sets = {name: _derive_or_damaged(root, name, jobs[name], models.get(name), races, fronts.get(name), intents, facts) for name in sorted(jobs)}
-    return {'races': races, 'sets': sets, 'retired': retired}
+    # sets in the trash (DESIGN.md section 7) are NOT in `sets`: nothing that walks the sets (cards of the stage tabs, reconcile, Mix / donor
+    # layers, rebuild stale) sees them. `trashed` = {set: {marker, info | None}} for the Trash tab and for set_trash.enforce.
+    for info in sets.values():        # an outfit showing another set's shoes: its `shoes` auto Amount is that set's curve (DESIGN_PHASE3.md K)
+        if info.get('kind') == 'outfit' and info.get('locked') and not info.get('derive_error'):
+            try:
+                apply_auto(info, sets)
+            except Exception:  # noqa: BLE001  (display only: the values derive_set computed stay)
+                pass
+    marked = set_trash.trashed_sets(root)
+    trashed = {name: {'marker': marker, 'info': sets.pop(name, None)} for name, marker in marked.items()}
+    return {'races': races, 'sets': sets, 'retired': retired, 'trashed': trashed}
 
 
-def derive_one(root: Path, set_name: str) -> dict | None:
+def derive_one(root: Path, set_name: str, include_trashed: bool = False) -> dict | None:
     """One set, derived fresh from the folders (no TTL cache): what a write must check against, under the set's lock (a damaged set comes back
-    as damaged_set: read-only)."""
+    as damaged_set: read-only). A set in the trash is None (every verb, LOD / Amount write and reconcile step then leaves it alone) unless
+    `include_trashed` (set_trash's own recovery)."""
+    if not include_trashed and set_trash.is_trashed(root, set_name):
+        return None
     races = serve._base_races(root)
     jobs, _retired = scan_jobs(root, races)
     if set_name not in jobs:
@@ -615,6 +978,30 @@ def _counts(units: list[dict]) -> dict:
 def _alert_units(units: list[dict]) -> int:
     """Units whose job record carries a warning other than the (very common) per-level review list."""
     return sum(1 for u in units if u['warnings'])
+
+
+def label_review_badge(root: Path, name: str, mismatch: list | None = None) -> dict | None:
+    """Card badge for the set's label review (user request 2026-11-28): read from the run summary the label review writes
+    (.codex_jobs/label_review/<set>/label_review_run.json, full_pass.py), else an older hand-run pass (an applied.json). Cheap: files only.
+    `mismatch` (label_review_lane.lod_mismatch): units whose selected LOD is not the one their review covered; a finished review then says
+    so instead of "label reviewed" (user 2026-11-29)."""
+    folder = Path(root) / '.codex_jobs' / 'label_review' / name
+    try:
+        summary = json.loads((folder / 'label_review_run.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        summary = None
+    status = summary.get('status') if isinstance(summary, dict) else None
+    if mismatch and status in ('done', None):
+        return {'text': 'label review: LOD changed', 'tone': 'warn'}
+    if status == 'done':
+        return {'text': 'label reviewed', 'tone': 'ok'}
+    if status == 'failed':
+        return {'text': 'label review failed', 'tone': 'error'}
+    if status in ('running', 'preparing', 'judging', 'applying'):
+        return {'text': 'label review running', 'tone': 'info'}
+    if folder.is_dir() and (any(folder.glob('*/*/*/lod_*/applied.json')) or (folder / 'gloves_boots' / 'applied.json').is_file()):
+        return {'text': 'label reviewed', 'tone': 'ok'}
+    return None
 
 
 def set_card(root: Path, info: dict) -> dict:
@@ -673,20 +1060,50 @@ def set_card(root: Path, info: dict) -> dict:
         stale_n = counts.get('stale', 0) + counts.get('stale_bare', 0)           # stale bare layers count too (re-check R14)
         if stale_n:
             badges.append({'text': f'stale {stale_n}', 'tone': 'warn'})
+    fit = fit_summary(info)
+    if fit and stage == 'aligned':
+        badges.append({'text': f'inside {round(fit["score"] * 100)}% · auto {fit["auto"]}', 'tone': 'warn' if fit['auto'] >= 50 else 'info'})
     if info.get('amount_changed'):
         badges.append({'text': 'amount changed since approval', 'tone': 'warn'})
+    if info.get('shoes_changed'):
+        badges.append({'text': 'shoes changed since approval', 'tone': 'warn'})
+    if info.get('hand_fit_changed'):
+        badges.append({'text': 'glove hand fit changed since approval', 'tone': 'warn'})
+    if info.get('foot_fit_changed'):
+        badges.append({'text': 'boot foot fit changed since approval', 'tone': 'warn'})
     alerts = _alert_units(live)
     if alerts:
         badges.append({'text': f'warnings {alerts}', 'tone': 'warn'})
     if info['decisions']['dropped']:
         badges.append({'text': 'dropped: ' + ', '.join(sorted(info['decisions']['dropped'])), 'tone': 'warn'})
+    if stage != 'approved':
+        try:
+            import label_review_lane
+            mismatch = label_review_lane.lod_mismatch(root, info)
+        except Exception:  # noqa: BLE001  (display only)
+            mismatch = []
+        lr = label_review_badge(root, name, mismatch)
+        if lr:
+            badges.append(lr)
     if not thumbnail:
         thumbnail = _first_front(info)
         kind = 'fallback' if thumbnail and model else None      # a model exists: the client renders the real thumbnail over it
     return {'id': f'set:{name}', 'type': 'character', 'kind': info['kind'], 'name': name, 'title': pretty(name), 'stage': stage,
-            'thumbnail': thumbnail, 'thumbnail_kind': kind, 'model': model, 'races': info['races'], 'badges': badges, 'actions': [],
+            'thumbnail': thumbnail, 'thumbnail_kind': kind, 'model': model, 'races': info['races'], 'badges': badges,
+            'actions': [] if info.get('recovering') else ['trash'],        # every claimed stage: move the set to the trash (DESIGN.md 7)
             'progress': {race: {u['module']: card_progress(u) for u in units if u['race'] == race} for race in sorted({u['race'] for u in units})}
-            if stage == 'approved' else None}
+            if stage == 'approved' else None,
+            'fit': fit}                     # the worst race's inside share at Amount 0 (the Aligned tab's Worst fit first order), or null
+
+
+def fit_summary(info: dict) -> dict | None:
+    """`card.fit` = {score, race, auto, races: {race: {score, auto}}} of a locked set: `score` / `race` / `auto` of its WORST race (the largest
+    share of garment inside the body at Amount 0 above the curves' floors, auto_amount.race_score; `raw` per race is the plain share), or None when no race has a score (old builds)."""
+    scores = {race: v for race, v in (info.get('fit_scores') or {}).items() if isinstance(v, dict) and v.get('score') is not None}
+    if not scores:
+        return None
+    worst = max(scores, key=lambda race: (scores[race]['score'], race))
+    return {'score': scores[worst]['score'], 'race': worst, 'auto': scores[worst]['auto'], 'races': scores}
 
 
 def card_progress(unit: dict) -> dict | str:
@@ -696,7 +1113,7 @@ def card_progress(unit: dict) -> dict | str:
     if not p:
         return unit['status']
     return {'status': unit['status'], 'views_done': p['views_done'], 'views_total': p['views_total'], 'held_reason': p['held_reason'],
-            'converting_step': p['converting_step'], 'error': p['error']}
+            'converting_step': p['converting_step'], 'colab_state': p.get('colab_state'), 'colab_step': p.get('colab_step'), 'error': p['error']}
 
 
 def _concept_kind(raw: dict) -> str:
@@ -729,7 +1146,8 @@ def concept_card(raw: dict, tab: str) -> dict:
             'actions': list(actions), 'progress': None}
 
 
-RECOVERY_KINDS = {'flat_move': 'interrupted move', 'files_tx': 'interrupted write', 'unreadable': 'unreadable record'}
+RECOVERY_KINDS = {'flat_move': 'interrupted move', 'files_tx': 'interrupted write', 'unreadable': 'unreadable record',
+                  set_trash.KIND: 'interrupted trash / restore'}
 
 
 def recovery_card(rec: dict) -> dict:
@@ -737,7 +1155,7 @@ def recovery_card(rec: dict) -> dict:
     files were changed again since (`conflict`) needs a manual choice: Complete = keep the files as they are now, Roll back = restore the backups."""
     kind = rec.get('kind')
     conflict = bool(rec.get('conflict'))
-    actions = ['complete', 'rollback'] if kind == 'flat_move' or conflict else ['rollback']
+    actions = ['complete', 'rollback'] if kind in ('flat_move', set_trash.KIND) or conflict else ['rollback']
     badges = [{'text': RECOVERY_KINDS.get(kind, str(kind)), 'tone': 'warn'}, {'text': str(rec.get('created') or '')[:19], 'tone': 'info'}]
     if conflict:
         badges.insert(0, {'text': 'conflict: choose keep or restore', 'tone': 'error'})
@@ -747,6 +1165,51 @@ def recovery_card(rec: dict) -> dict:
     return {'id': f'intent:{rec["id"]}', 'type': 'character', 'kind': 'recovery', 'name': rec['id'],
             'title': f'Recovery: {rec.get("label") or RECOVERY_KINDS.get(kind, kind)}', 'stage': 'trash', 'thumbnail': None, 'thumbnail_kind': None,
             'model': None, 'races': [], 'badges': badges, 'actions': actions, 'progress': None}
+
+
+STAGE_LABELS = {'approved': 'Approved', '3d': '3D', 'aligned': 'Aligned', 'completed': 'Completed'}
+
+
+def trashed_card(root: Path, name: str, entry: dict) -> dict:
+    """Trash-tab card of a claimed set in the trash (`derive_all()['trashed']` entry: its marker and, while its job folders exist, its
+    derivation). The id stays `set:<name>`; the only verb is `restore` (none while the marker cannot be read). No model is offered, so the
+    client never renders (and writes) a thumbnail for a trashed set."""
+    marker, info = entry.get('marker') or {}, entry.get('info')
+    stage = marker.get('stage') or (info or {}).get('stage')
+    badges = [{'text': f'trashed from {STAGE_LABELS.get(stage, stage or "?")}', 'tone': 'info'}]
+    if marker.get('trashed_at'):
+        badges.append({'text': str(marker['trashed_at'])[:19], 'tone': 'info'})
+    if marker.get('error'):
+        badges.insert(0, {'text': 'trash record unreadable', 'tone': 'error'})
+    if info is None:
+        badges.append({'text': 'no job folder found', 'tone': 'warn'})
+    elif info.get('recovering'):
+        badges.append({'text': 'recovering: read-only', 'tone': 'error'})
+    card = set_card(root, info) if info else {'id': f'set:{name}', 'type': 'character', 'kind': marker.get('kind') or 'legacy', 'name': name,
+                                              'title': pretty(name), 'thumbnail': None, 'thumbnail_kind': None, 'races': []}
+    render = card.get('thumbnail_kind') == 'render'
+    return card | {'stage': 'trash', 'badges': badges, 'model': None, 'progress': None, 'thumbnail_kind': 'render' if render else None,
+                   'actions': [] if marker.get('error') or (info or {}).get('recovering') else ['restore']}
+
+
+def trashed_item(root: Path, name: str, entry: dict) -> dict:
+    """Item of a trashed set for the Trash tab's dialog (the concept dialog's shape): the front view of every race / module, and the
+    trash record (when, from which stage, what stays in place, what Restore lifts) as the details."""
+    marker, info = entry.get('marker') or {}, entry.get('info')
+    fronts: dict[str, dict[str, str]] = {}
+    for job in (info or {}).get('jobs') or []:
+        for (race, module), images in job['views'].items():
+            if images.get('front'):
+                fronts.setdefault(race, {}).setdefault(module, images['front'])
+    facts = {'trashed_at': marker.get('trashed_at'), 'from_stage': marker.get('stage'), 'job_folders': marker.get('jobs'),
+             'model_folders': marker.get('models'), 'exclude_lines_added': marker.get('excludes'),
+             'exclude_lines_already_there': marker.get('excludes_present'), 'tasks_withdrawn': len(marker.get('tasks') or []),
+             'record': f'{set_trash.TRASH}/{name}/{set_trash.MARKER}', 'error': marker.get('error'), 'note': marker.get('note')}
+    facts = {k: v for k, v in facts.items() if v not in (None, '', [])}
+    races = [{'name': race, 'images': {m: fronts[race][m] for m in sorted(fronts[race], key=lambda m: (MODULE_RANK.get(m, 99), m))}, 'info': {}}
+             for race in sorted(fronts, key=race_rank)] or [{'name': 'trash', 'images': {}, 'info': {}}]
+    races[0]['info'] = {'trash': facts}
+    return trashed_card(root, name, entry) | {'detail': {'races': races}}
 
 
 def review_card(raw: dict) -> dict:
@@ -777,11 +1240,13 @@ def _build_state(root: Path) -> dict:
     }
     derived = futures['derived'].result()
     tabs: dict[str, list[dict]] = {tab: [] for tab in TABS}
-    claimed = set(derived['sets'])
+    trashed = derived.get('trashed') or {}
+    claimed = set(derived['sets']) | set(trashed)           # leftover race fronts of a trashed set are no concept card either
     for stage in stages:
         tabs[stage] = [concept_card(c, stage) for c in futures['concepts'][stage].result() if c['name'] not in claimed or c['kind'] == 'legacy']
     tabs['archive'] = [concept_card(c, 'archive') for c in futures['archive'].result()]
     tabs['trash'] = [concept_card(c, 'trash') for c in futures['trash'].result()] + [recovery_card(rec) for rec in guard.list_intents(root)]
+    tabs['trash'] += [trashed_card(root, name, entry) for name, entry in trashed.items()]
     tabs['review'] = [review_card(c) for c in futures['review'].result()]
     for info in derived['sets'].values():
         tabs[info['stage']].append(set_card(root, info))
@@ -814,19 +1279,58 @@ class NotFound(Exception):
 
 
 def _lods_of(root: Path, unit: dict) -> dict:
+    """{lod: {url, faces}} of the unit: the standard levels always, the colour levels (`0p4c` ...) only where their GLB exists (extras, never required,
+    made at conversion since 2026-11-29 or by the colour_lod lane; faces from reduced/colour_lods.json)."""
     module = root / 'models' / unit['model_set'] / unit['job'] / unit['race'] / unit['module']
-    levels = (read_json(module / 'reduced' / 'manifest.json').get('levels') or {})
+    reduced = module / 'reduced'
+    standard = read_json(reduced / 'manifest.json').get('levels') or {}
     out = {}
-    for lv in LODS:
-        entry = levels.get(lv) if isinstance(levels.get(lv), dict) else {}
-        faces = entry.get('triangles')
-        out[lv] = {'url': serve.rel_url(root, module / 'reduced' / f'lod_error_{lv}.glb'), 'faces': faces if isinstance(faces, int) else None}
+    for lv in lod_levels.ALL:
+        if lod_levels.is_colour(lv):
+            if not (reduced / f'lod_error_{lv}.glb').is_file():
+                continue
+            entry = lod_levels.level_info(reduced, lv)
+        else:
+            entry = standard.get(lv) if isinstance(standard.get(lv), dict) else {}
+        faces = entry.get('triangles') if isinstance(entry.get('triangles'), int) else entry.get('faces')
+        out[lv] = {'url': serve.rel_url(root, reduced / f'lod_error_{lv}.glb'), 'faces': faces if isinstance(faces, int) else None}
     return out
 
 
+def _label_edits(root: Path, unit: dict) -> dict:
+    """{lod: {faces, marks, updated_at, source_sha256}} of the face label edits painted in the 3D modal (paint_labels.py)."""
+    import paint_labels
+    try:
+        return paint_labels.summary(root / 'models' / unit['model_set'] / unit['job'] / unit['race'] / unit['module'])
+    except OSError:
+        return {}
+
+
+def _label_review(root: Path, info: dict) -> dict | None:
+    """`item.label_review`: the state of the set's label review task and whether one can be queued (label_review_lane.status)."""
+    import label_review_lane
+    try:
+        return label_review_lane.status(root, info)
+    except Exception:  # noqa: BLE001  (display only: the queue is a derived cache)
+        return None
+
+
+def _colour_lod(root: Path, info: dict) -> dict | None:
+    """`item.colour_lod`: the colour LOD tasks of the set's units and whether they can be queued (colour_lod_lane.status)."""
+    import colour_lod_lane
+    try:
+        return colour_lod_lane.status(root, info)
+    except Exception:  # noqa: BLE001  (display only: the queue is a derived cache)
+        return None
+
+
 def set_item(root: Path, set_name: str) -> dict:
-    info = derive_all(root)['sets'].get(set_name)
+    derived = derive_all(root)
+    info = derived['sets'].get(set_name)
     if not info:
+        entry = (derived.get('trashed') or {}).get(set_name)
+        if entry:
+            return trashed_item(root, set_name, entry)
         raise NotFound(f'Unknown set {set_name}')
     return set_item_of(root, info)
 
@@ -834,6 +1338,7 @@ def set_item(root: Path, set_name: str) -> dict:
 def set_item_of(root: Path, info: dict) -> dict:
     set_name = info['name']
     jobs = {job['id']: job for job in info['jobs']}
+    colour = _colour_lod(root, info)
     units = []
     for unit in info['units']:
         job = jobs.get(unit['job'])
@@ -844,10 +1349,14 @@ def set_item_of(root: Path, info: dict) -> dict:
                       'folder': unit['folder'], 'views': views,
                       'lods': _lods_of(root, unit) if unit['status'] == 'reduced' else {},
                       'lod': unit['lod'], 'lod_saved': unit['lod_saved'], 'frozen': bool(unit.get('frozen')),
+                      'mirror': unit.get('mirror'),          # an outfit unit's Mirror choice {side, snap} | null (user 2026-11-29)
                       'source_changed': bool(unit.get('source_changed')), 'needs_review': bool(unit.get('needs_review')),
                       'error': unit['error'], 'backend': unit['backend'],
                       'model_set': unit['model_set'], 'warnings': unit['warnings'], 'review_levels': unit['review_levels'],
-                      'progress': unit.get('progress')})
+                      'progress': unit.get('progress'),
+                      'label_edits': _label_edits(root, unit) if unit['status'] == 'reduced' else {},
+                      # colour-guided LODs (0p4c ...; the button's lane): {state: none | queued | running | done | failed | cancelled, levels, error, ...}
+                      'colour_lod': ((colour or {}).get('units') or {}).get(f'{unit["race"]}/{unit["module"]}')})
     card = set_card(root, info)
     snaps = info.get('bare_snaps') or {}
     # the bare URLs and the bare build ids come from the SAME pointer read of this derivation (re-check R2)
@@ -857,12 +1366,26 @@ def set_item_of(root: Path, info: dict) -> dict:
             'races': info['races'], 'required_races': info['required_races'], 'not_converted': info['not_converted'],
             'modules': info['modules'], 'locked': info['locked'], 'error': info['decisions_error'], 'units': units,
             'decisions': info['decisions'], 'builds': info['builds'], 'bare': bare, 'bare_builds': bare_state,
-            'not_completed': info.get('not_completed') or [], 'recovering': info.get('recovering') or [], 'card': card}
+            'not_completed': info.get('not_completed') or [], 'recovering': info.get('recovering') or [], 'card': card,
+            'shoes': shoes_of_set(info),                             # an outfit's Shoes control per race (shoes_state)
+            'hand_fit': hand_fit_of_set(info),                       # an armour set's Fit glove hands checkbox per race (hand_fit_state)
+            'foot_fit': foot_fit_of_set(info),                       # ... and its Fit boot feet checkbox per race with legs (foot_fit_state)
+            # the automatic Amount per race and group ({value, share_at_0, p90_at_0, from_slot} | null = rebuild for auto) and the review order's
+            # badness per race ({score, auto}); DESIGN_PHASE3.md K. {} before the 3D approval
+            'auto_amount': info.get('auto_amount') or {},
+            'fit_scores': info.get('fit_scores') or {},
+            # the Amount groups per race (AMOUNT_GROUPS of the kind, + 'shoulders' where the shown main layer has the shoulder split; DESIGN_PHASE3 L)
+            'amount_groups': {race: list(amount_groups(info, race)) for race in info['races']} if info['locked'] and not info.get('derive_error') else {},
+            'auto_rule': {'depth_mm': auto_amount.AUTO_DEPTH_MM, 'share': auto_amount.AUTO_SHARE},
+            'label_review': _label_review(root, info),
+            'colour_lod': {k: v for k, v in colour.items() if k != 'units'} if colour else None}
 
 
 def layers_for_race(root: Path, race: str) -> dict:
     """GET /api/v2/layers?race=R: the bare layers of the race and every published build of it in sets in 3d / aligned / completed
-    (`amount` = the set's saved Amount of the group of the slot: torso -> body, lower_* -> limbs, outfit -> outfit; default 100)."""
+    (`amount` = the set's shown Amount of the group of the slot, `slot_group`: torso -> body, lower_* -> limbs, an outfit's layers -> outfit and
+    its shoes (lower_leg.* / foot.*) -> shoes: the saved one, else the automatic one, else 0, `effective_amount`). The layers of an outfit with shoe joins also carry `shoes` = the set's shown shoe
+    choice of this race, `{join, source}` (shoes_state `choice`): what the Mix tab composes for it."""
     derived = derive_all(root)
     if race not in derived['races']:
         raise NotFound(f'Unknown race {race}')
@@ -875,9 +1398,17 @@ def layers_for_race(root: Path, race: str) -> dict:
             unit_race, module = key.split('/', 1)
             if unit_race != race or rec['status'] not in builds.BUILT:
                 continue
+            state = shoes_state(info['decisions'], race, rec) if info['kind'] == 'outfit' and module == 'outfit' else None
+            split = _shoulder_split(rec)[0]
             for slot, url in sorted(rec['slots'].items()):
                 layers.append({'set': name, 'title': title, 'kind': info['kind'], 'module': module, 'slot': slot, 'url': url, 'stage': info['stage'],
-                               'build_id': rec['build_id'], 'amount': amount_of(info['decisions'], race, SLOT_GROUP.get(slot, 'outfit'))})
+                               'build_id': rec['build_id'], 'amount': effective_amount(info['decisions'], info.get('auto_amount'), race, slot_group(info['kind'], slot))}
+                              | ({'shoes': state['choice']} if state else {})
+                              # a layer with the 'fill_shoulders' target (the shoulder split, DESIGN_PHASE3 L): the set's Shoulders Amount of this race
+                              | ({'amount_shoulders': effective_amount(info['decisions'], info.get('auto_amount'), race, SHOULDER_GROUP)} if slot in split else {})
+                              # the hand-fitted glove pair is a VARIANT of lower_arm.l/.r (Fit glove hands) and the foot-fitted boot pair one of lower_leg.l/.r
+                              # (Fit boot feet), never a glove / boot set of their own: Mix keeps the plain slots
+                              | ({'variant_of': next(plain for plain, variant in VARIANT_SLOTS.items() if variant == slot)} if slot in VARIANT_SLOTS.values() else {}))
     return {'race': race, 'bare': builds.bare_slots(root, race), 'layers': layers}
 
 

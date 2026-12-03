@@ -1,0 +1,510 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5da5888..70c81c9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -168,6 +168,7 @@ add_library(trellis_core STATIC
+   src/model_manifest.cpp
+   src/pixal3d_postprocess.cpp
+   src/graph_dump.cpp
++  src/mv_post.cpp
+ )
+ target_include_directories(trellis_core PUBLIC include ${GGML_DIR}/include ${CMAKE_SOURCE_DIR}/thirdparty/stb ${CMAKE_SOURCE_DIR}/thirdparty/xatlas ${CMAKE_SOURCE_DIR}/thirdparty/meshoptimizer ${CMAKE_SOURCE_DIR}/thirdparty/fqms)
+ target_compile_definitions(trellis_core PRIVATE TRELLIS_GIT_COMMIT="${TRELLIS_GIT_COMMIT}" TRELLIS_GIT_DIRTY=${TRELLIS_GIT_DIRTY} TRELLIS_BUILD_TIMESTAMP="${TRELLIS_BUILD_TIMESTAMP_UTC}" TRELLIS_APP_VERSION="${TRELLIS_APP_VERSION}")
+diff --git a/include/mv_post.h b/include/mv_post.h
+new file mode 100644
+index 0000000..6a8ca31
+--- /dev/null
++++ b/include/mv_post.h
+@@ -0,0 +1,43 @@
++// Local patch (2026-11-26): the multi-view path's post-neural tail as one shared function, so trellis-cli and
++// post-replay run exactly the same code. trellis-cli with PIXAL3D_POST_DUMP=<file> stops after the PBR decode and
++// writes everything this tail needs (mv_post_dump_save); `post-replay --mv <file> <out.glb>` loads it and finishes the
++// model on another machine (the Colab GPU/CPU split: the GPU runtime does the neural stages, a CPU runtime the rest).
++#pragma once
++#include <array>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace trellis {
++
++// The resolved settings of the tail (from the CLI's TrellisParams and the decoded shape).
++struct MvPostParams {
++    int tex = -1;          // --atlas / --tex (-1: 4096)
++    int band = 0;          // --band (<=0: 1, the MV default)
++    int decim = -1;        // --decim (-1: QEM to 1,000,000 faces)
++    int xatlas = 1;        // 1: xatlas unwrap (uv_bake), 0: box projection
++    int webp = -1;         // --webp (-1 auto, 0 off, 1 on)
++    int no_remesh = 0;     // PIXAL3D_NO_REMESH=1 at generation time
++    uint32_t seed = 0;     // the run's seed (GLB metadata)
++    int res = 0;           // the decoded shape's resolution (weld epsilon, remesh grid)
++    int pbr_res = 0;       // the PBR voxels' resolution (bake)
++    std::string copyright;
++};
++
++// "[6/6] write": weld, hole fill, narrow-band remesh + clean + floater drop, decimation, UV bake, textured GLB
++// (+ <stem>_base.png) or the vertex-colour fallback, and <stem>.ply of the welded raw mesh. verts / faces / colors are
++// modified in place (as in the CLI). Returns 0.
++int mv_post_write(std::vector<float>& verts, std::vector<int32_t>& faces, std::vector<float>& colors,
++                  const std::vector<std::array<int,3>>& pbr_coords, const std::vector<float>& pbr6,
++                  const MvPostParams& p, const std::string& outglb);
++
++// The dump: "P3DPOST1", version 1, the parameters, then the raw decoded mesh, its per-vertex colours, the PBR voxel
++// coordinates and their 6-channel PBR values (little-endian, native float / int32).
++bool mv_post_dump_save(const std::string& path, const std::vector<float>& verts, const std::vector<int32_t>& faces,
++                       const std::vector<float>& colors, const std::vector<std::array<int,3>>& pbr_coords,
++                       const std::vector<float>& pbr6, const MvPostParams& p);
++bool mv_post_dump_load(const std::string& path, std::vector<float>& verts, std::vector<int32_t>& faces,
++                       std::vector<float>& colors, std::vector<std::array<int,3>>& pbr_coords, std::vector<float>& pbr6,
++                       MvPostParams& p, std::string& err);
++
++} // namespace trellis
+diff --git a/src/flow_runner.cpp b/src/flow_runner.cpp
+index 8da98e8..85138f9 100644
+--- a/src/flow_runner.cpp
++++ b/src/flow_runner.cpp
+@@ -211,11 +211,25 @@ DitRunner* make_sparse_runner(const Model& m, const DiTParams& p,
+     return new DitRunner(m, p, (int)coords.size(), n_cond, rcos, rsin);
+ }
+ 
++// i2l_steps: parse PIXAL3D_STEPS. Anything but a whole number 1..50 keeps the default.
++static int i2l_steps_override(int fallback, const char* raw) {
++    if (!raw || !*raw) return fallback;
++    char* end = nullptr;
++    const long v = std::strtol(raw, &end, 10);
++    if (*end != '\0' || v < 1 || v > 50) return fallback;
++    return (int)v;
++}
++
+ std::vector<float> sample_flow(const FlowFwdProj& fwd, std::vector<float> sample,
+                                const float* cond, const float* neg_cond,
+                                const float* proj, const float* neg_proj,
+-                               const SamplerParams& sp,
++                               const SamplerParams& sp_in,
+                                std::vector<std::vector<float>>* trace) {
++    // i2l_steps: PIXAL3D_STEPS=N overrides the stage's hard-coded step count.
++    SamplerParams sp = sp_in;
++    sp.steps = i2l_steps_override(sp_in.steps, std::getenv("PIXAL3D_STEPS"));
++    if (sp.steps != sp_in.steps)
++        printf("      [flow] PIXAL3D_STEPS=%d overrides %d steps\n", sp.steps, sp_in.steps);
+     const float sm = sp.sigma_min;
+     const size_t Nst = sample.size();
+     std::vector<float> ts(sp.steps + 1);
+diff --git a/src/mv_post.cpp b/src/mv_post.cpp
+new file mode 100644
+index 0000000..11f87b4
+--- /dev/null
++++ b/src/mv_post.cpp
+@@ -0,0 +1,169 @@
++// Local patch (2026-11-26): the multi-view post-neural tail, moved verbatim out of trellis_run_mv (trellis_cli.cpp) so
++// post-replay can run the identical code on a dump (see mv_post.h).
++#include "mv_post.h"
++#include "dual_grid.h"
++#include "mesh_glb.h"
++#include "uv_bake.h"
++#include "tri_bvh.h"
++#include "remesh_dc.h"
++#include "stb_image_write.h"
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++
++namespace trellis {
++
++namespace {
++
++// = trellis_cli.cpp mv_apply_reference_frame (inference_mv.py's post-hoc glb.apply_transform(rot)).
++void mv_post_reference_frame(std::vector<float>& verts) {
++    for (size_t i = 0; i + 2 < verts.size(); i += 3) {
++        const float x = verts[i], y = verts[i + 1], z = verts[i + 2];
++        verts[i] = -x; verts[i + 1] = z; verts[i + 2] = y;
++    }
++}
++
++double mv_post_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++
++const char MAGIC[8] = {'P', '3', 'D', 'P', 'O', 'S', 'T', '1'};
++const int32_t VERSION = 1;
++
++} // namespace
++
++int mv_post_write(std::vector<float>& verts, std::vector<int32_t>& faces, std::vector<float>& colors,
++                  const std::vector<std::array<int,3>>& pbr_coords, const std::vector<float>& pbr6,
++                  const MvPostParams& p, const std::string& outglb) {
++    const double t_post = mv_post_now();
++    printf("[6/6] write %s\n", outglb.c_str());
++    bool textured = false;
++    if (!pbr6.empty()) {
++        const bool boxuv = !p.xatlas;
++        // MV mode defaults (unless overridden by --atlas/--tex, --decim): atlas 4096 and a
++        // 1,000,000-face quadric target, matching inference_mv.py's o_voxel.postprocess.to_glb(
++        // texture_size=4096, decimation_target=1_000_000) -- TRELLIS.2's 2048/300K stay as-is below.
++        const int T = p.tex >= 0 ? p.tex : 4096;
++        trellis::weld_vertices(verts, faces, colors.empty() ? nullptr : &colors, 1.0f / ((float)p.res * 8.0f));
++        trellis::fill_small_holes(faces);
++        const int V = (int)verts.size() / 3, F = (int)faces.size() / 3;
++        trellis::TriBvh bvh = trellis::TriBvh::build(verts.data(), V, faces.data(), F);
++        int remesh_band = p.band > 0 ? p.band : 1;   // MV default: 1 (see dump_post branch above)
++        // Local patch (2026-11-18): PIXAL3D_NO_REMESH=1 skips the narrow-band UDF remesh, which wraps every thin sheet
++        // (armour plates, scales) as a closed two-sided skin; the raw dual-grid mesh keeps them single-sided like Tripo's.
++        const bool skip_remesh = p.no_remesh != 0;
++        if (skip_remesh) printf("  remesh skipped (PIXAL3D_NO_REMESH=1): raw dual-grid mesh V=%d F=%d\n", V, F);
++        trellis::Mesh rm = skip_remesh ? trellis::Mesh{} : trellis::remesh_narrow_band_dc(verts.data(), V, faces.data(), F, bvh, p.res, remesh_band);
++        printf("      [post] weld + fill + remesh (%.1fs)\n", mv_post_now() - t_post);
++        if (rm.F() > 0) {
++            trellis::clean_mesh(rm.V(), rm.faces);
++            int ndrop = trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
++            printf("  remesh postproc: dropped %d floater comps -> V=%d F=%d\n", ndrop, rm.V(), rm.F());
++        }
++        const std::vector<float>& sverts = rm.F() > 0 ? rm.verts : verts;
++        const std::vector<int32_t>& sfaces = rm.F() > 0 ? rm.faces : faces;
++        std::vector<float> dv, dp; std::vector<int32_t> df;
++        if (p.decim > 0) {
++            trellis::decimate_cluster(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, {}, p.decim, dv, df, dp);
++        } else if (p.decim == 0) {
++            dv = sverts; df = sfaces;
++        } else {
++            trellis::decimate_qem(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, 1000000, dv, df);
++            trellis::weld_vertices(dv, df, nullptr, 1.0f / ((float)p.res * 8.0f));
++            trellis::fill_small_holes(df);
++            int ndrop2 = trellis::drop_small_components(dv, df, 0.03f);
++            if (ndrop2) printf("  decimated postproc: dropped %d more comps -> F=%d\n", ndrop2, (int)df.size()/3);
++        }
++        printf("      [post] clean + decimate (%.1fs)\n", mv_post_now() - t_post);
++        const int dV = (int)dv.size()/3, dF = (int)df.size()/3;
++        trellis::VoxelPbr vox{&pbr_coords, &pbr6, p.pbr_res, &bvh};
++        const std::vector<float> no_vp;
++        trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox)
++                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox);
++        if (!boxuv && !bm.ok()) bm = trellis::uv_chart_project(dv, dV, df, dF, no_vp, T, &vox);
++        printf("      [post] uv bake (%.1fs)\n", mv_post_now() - t_post);
++        if (bm.ok()) {
++            mv_post_reference_frame(bm.verts);   // baking (UVs/atlas) is done -- safe to rotate now
++            trellis::write_glb_textured(outglb.c_str(), bm.verts.data(), (int64_t)bm.verts.size()/3, bm.uv.data(),
++                                        bm.faces.data(), (int64_t)bm.faces.size()/3, bm.base.data(), bm.mr.data(), bm.T,
++                                        /*double_sided=*/rm.F() == 0, p.seed,
++                                        p.copyright.empty() ? nullptr : p.copyright.c_str(),
++                                        /*use_webp=*/p.webp != 0);
++            std::string tex = outglb.substr(0, outglb.find_last_of('.')) + "_base.png";
++            stbi_write_png(tex.c_str(), bm.T, bm.T, 4, bm.base.data(), bm.T*4);
++            textured = true;
++            printf("      textured GLB (atlas %d, +%s)\n", bm.T, tex.c_str());
++        } else printf("      uv_bake failed; falling back to vertex colors\n");
++    }
++    mv_post_reference_frame(verts);   // matches inference_mv.py's post-hoc glb.apply_transform(rot)
++    const int V = (int)verts.size() / 3, F = (int)faces.size() / 3;
++    if (!textured)
++        trellis::write_glb(outglb.c_str(), verts.data(), V, faces.data(), F,
++                           colors.empty() ? nullptr : colors.data(), p.seed,
++                           p.copyright.empty() ? nullptr : p.copyright.c_str());
++    std::string ply = outglb.substr(0, outglb.find_last_of('.')) + ".ply";
++    trellis::write_ply(ply.c_str(), verts.data(), V, faces.data(), F, colors.empty() ? nullptr : colors.data());
++    printf("      [post] total %.1fs\n", mv_post_now() - t_post);
++    return 0;
++}
++
++bool mv_post_dump_save(const std::string& path, const std::vector<float>& verts, const std::vector<int32_t>& faces,
++                       const std::vector<float>& colors, const std::vector<std::array<int,3>>& pbr_coords,
++                       const std::vector<float>& pbr6, const MvPostParams& p) {
++    const int32_t Mv = (int32_t)(pbr6.size() / 6);
++    if (Mv > 0 && pbr_coords.size() != (size_t)Mv) return false;
++    const std::string tmp = path + ".part";
++    FILE* f = fopen(tmp.c_str(), "wb");
++    if (!f) return false;
++    const int32_t head[14] = {VERSION, (int32_t)(verts.size() / 3), (int32_t)(faces.size() / 3), (int32_t)colors.size(), Mv,
++                              p.res, p.pbr_res, p.tex, p.band, p.decim, p.xatlas, p.webp, p.no_remesh,
++                              (int32_t)p.copyright.size()};
++    bool ok = fwrite(MAGIC, 1, 8, f) == 8 && fwrite(head, 4, 14, f) == 14 && fwrite(&p.seed, 4, 1, f) == 1;
++    ok = ok && fwrite(p.copyright.data(), 1, p.copyright.size(), f) == p.copyright.size();
++    ok = ok && fwrite(verts.data(), 4, verts.size(), f) == verts.size();
++    ok = ok && fwrite(faces.data(), 4, faces.size(), f) == faces.size();
++    ok = ok && fwrite(colors.data(), 4, colors.size(), f) == colors.size();
++    for (int32_t i = 0; ok && i < Mv; ++i) {
++        const int32_t xyz[3] = {pbr_coords[i][0], pbr_coords[i][1], pbr_coords[i][2]};
++        ok = fwrite(xyz, 4, 3, f) == 3;
++    }
++    ok = ok && fwrite(pbr6.data(), 4, pbr6.size(), f) == pbr6.size();
++    ok = (fclose(f) == 0) && ok;
++    if (!ok) { std::remove(tmp.c_str()); return false; }
++    return std::rename(tmp.c_str(), path.c_str()) == 0;
++}
++
++bool mv_post_dump_load(const std::string& path, std::vector<float>& verts, std::vector<int32_t>& faces,
++                       std::vector<float>& colors, std::vector<std::array<int,3>>& pbr_coords, std::vector<float>& pbr6,
++                       MvPostParams& p, std::string& err) {
++    FILE* f = fopen(path.c_str(), "rb");
++    if (!f) { err = "cannot open " + path; return false; }
++    char magic[8];
++    int32_t head[14];
++    if (fread(magic, 1, 8, f) != 8 || std::memcmp(magic, MAGIC, 8) != 0) { fclose(f); err = "not a P3DPOST1 dump"; return false; }
++    if (fread(head, 4, 14, f) != 14 || head[0] != VERSION || fread(&p.seed, 4, 1, f) != 1) {
++        fclose(f); err = "unsupported dump version"; return false;
++    }
++    const int32_t V = head[1], F = head[2], C = head[3], Mv = head[4];
++    p.res = head[5]; p.pbr_res = head[6]; p.tex = head[7]; p.band = head[8]; p.decim = head[9]; p.xatlas = head[10];
++    p.webp = head[11]; p.no_remesh = head[12];
++    if (V < 0 || F < 0 || C < 0 || Mv < 0 || head[13] < 0 || head[13] > 65536) { fclose(f); err = "corrupt dump header"; return false; }
++    p.copyright.assign((size_t)head[13], '\0');
++    verts.resize((size_t)V * 3); faces.resize((size_t)F * 3); colors.resize((size_t)C);
++    pbr_coords.resize((size_t)Mv); pbr6.resize((size_t)Mv * 6);
++    bool ok = fread(&p.copyright[0], 1, p.copyright.size(), f) == p.copyright.size();
++    ok = ok && fread(verts.data(), 4, verts.size(), f) == verts.size();
++    ok = ok && fread(faces.data(), 4, faces.size(), f) == faces.size();
++    ok = ok && fread(colors.data(), 4, colors.size(), f) == colors.size();
++    for (int32_t i = 0; ok && i < Mv; ++i) {
++        int32_t xyz[3];
++        ok = fread(xyz, 4, 3, f) == 3;
++        pbr_coords[i] = {xyz[0], xyz[1], xyz[2]};
++    }
++    ok = ok && fread(pbr6.data(), 4, pbr6.size(), f) == pbr6.size();
++    char extra;
++    ok = ok && fread(&extra, 1, 1, f) == 0;   // nothing may follow
++    fclose(f);
++    if (!ok) err = "truncated or corrupt dump";
++    return ok;
++}
++
++} // namespace trellis
+diff --git a/src/post_replay.cpp b/src/post_replay.cpp
+index eeabc4e..41944da 100644
+--- a/src/post_replay.cpp
++++ b/src/post_replay.cpp
+@@ -9,6 +9,7 @@
+ #include "tri_bvh.h"
+ #include "remesh_dc.h"
+ #include "mesh_glb.h"
++#include "mv_post.h"
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
+@@ -36,8 +37,26 @@ static void audit(const char* tag, const std::vector<int32_t>& faces) {
+     fflush(stdout);
+ }
+ 
++// Local patch (2026-11-26): `post-replay --mv <dump> <out.glb>` finishes a model from trellis-cli's PIXAL3D_POST_DUMP
++// with trellis::mv_post_write, i.e. exactly the CLI's multi-view tail (parameters come from the dump).
++static int mv_replay(const char* dump, const char* out) {
++    const double t = now();
++    std::vector<float> verts, colors, pbr6; std::vector<int32_t> faces; std::vector<std::array<int,3>> coords;
++    trellis::MvPostParams p; std::string err;
++    if (!trellis::mv_post_dump_load(dump, verts, faces, colors, coords, pbr6, p, err)) {
++        fprintf(stderr, "post-replay: %s: %s\n", dump, err.c_str());
++        return 2;
++    }
++    printf("loaded %s: V=%zu F=%zu voxels=%zu res=%d pbr_res=%d (%.1fs)\n", dump, verts.size() / 3, faces.size() / 3,
++           coords.size(), p.res, p.pbr_res, now() - t);
++    const int rc = trellis::mv_post_write(verts, faces, colors, coords, pbr6, p, out);
++    printf("done in %.1fs -> %s\n", now() - t, out);
++    return rc;
++}
++
+ int main(int argc, char** argv) {
+-    if (argc < 3) { fprintf(stderr, "usage: post-replay <dump.bin> <out.glb> [opts]\n"); return 1; }
++    if (argc == 4 && std::string(argv[1]) == "--mv") return mv_replay(argv[2], argv[3]);
++    if (argc < 3) { fprintf(stderr, "usage: post-replay <dump.bin> <out.glb> [opts]\n       post-replay --mv <post dump> <out.glb>\n"); return 1; }
+     const char* dump = argv[1];
+     const char* out = argv[2];
+     bool boxuv = false, do_weld = true, do_fill = true, do_bake = true, do_remesh = true, do_snap = true;
+diff --git a/src/trellis_cli.cpp b/src/trellis_cli.cpp
+index 9da53d6..686372b 100644
+--- a/src/trellis_cli.cpp
++++ b/src/trellis_cli.cpp
+@@ -18,7 +18,9 @@
+ #include "proj_grid.h"   // mat4_inverse_d: 入力段で transform_matrix の可逆性を確認する
+ #include "transforms_json.h"
+ #include "image_preprocess.h"
++#include "mv_post.h"   // Local patch (2026-11-26): the shared MV post tail
+ #include <filesystem>
++#include <cstdlib>   // i2l_dump_continue: std::getenv
+ // Declarations only (no *_IMPLEMENTATION define here) -- stbi_load/stbir_resize_uint8 are
+ // implemented once in preprocess.cpp, part of trellis_core, which this binary links against.
+ #include "stb_image.h"
+@@ -298,6 +300,33 @@ static void mv_warn_view_count(const std::string& variant, int V) {
+                         "single-view weights on 85 subjects).\n", V);
+ }
+ 
++
++// Local patch (2026-11-18): the host conditioning path (pixal3d_cond_slat) reads each view's NAF map back
++// (1-4 GiB, channel-major) and samples it with 4 MB strides on the CPU -- 30-80 s per view under WSL. The
++// device-resident pixal3d_cond_slat_gpu (the WebGPU path) keeps it on the GPU and gathers only the active
++// voxels. PIXAL3D_COND_HOST=1 restores the host path for A/B.
++static std::vector<float> mv_slat_cond(const trellis::Model& dino, const trellis::Model& naf,
++                                       const std::vector<trellis::Pixal3dView>& views,
++                                       const trellis::Pixal3dSlatCondParams& prm,
++                                       const std::vector<std::array<int,3>>& coords, trellis::Pixal3dCond& c) {
++    const char* host = std::getenv("PIXAL3D_COND_HOST");
++    const double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    std::vector<float> proj_sp;
++    if (host && *host && *host != '0') {
++        c = trellis::pixal3d_cond_slat(dino, naf, views, prm);
++        proj_sp = trellis::pixal3d_gather_proj(c.proj, prm.R, c.d_proj, coords);
++    } else {
++        c = trellis::pixal3d_cond_slat_gpu(dino, naf, views, prm, nullptr, &coords);
++        proj_sp.swap(c.proj);
++    }
++    c.proj.clear(); c.proj.shrink_to_fit();
++    const double t1 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    printf("      [cond] %s S=%d R=%d naf_T=%d tokens=%zu (%.1fs)\n", (host && *host && *host != '0') ? "host" : "gpu",
++           prm.S, prm.R, prm.naf_T, coords.size(), t1 - t0);
++    fflush(stdout);
++    return proj_sp;
++}
++
+ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+     setvbuf(stdout, nullptr, _IONBF, 0);
+     uint32_t run_seed = cfg.seed;
+@@ -373,14 +402,12 @@ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+     printf("[3/6] shape SLAT flow (LR 512 -> upsample -> HR %d cascade, max_tok=%d)\n", cfg.hr_res, cfg.max_tokens);
+     vector<float> lr_norm, lr_dn;
+     {
+-        trellis::Pixal3dCond c;
++        trellis::Pixal3dCond c; vector<float> proj_sp;
+         { trellis::Model dino = trellis::Model::load(M + "/dinov3.gguf", gpu);
+           trellis::Model naf  = trellis::Model::load(M + "/pixal3d_naf.gguf", gpu);
+           trellis::Pixal3dSlatCondParams prm{512, 32, 512, mesh_scale};
+-          c = trellis::pixal3d_cond_slat(dino, naf, views512, prm);
++          proj_sp = mv_slat_cond(dino, naf, views512, prm, coords, c);
+           dino.free(); naf.free(); }
+-        vector<float> proj_sp = trellis::pixal3d_gather_proj(c.proj, 32, c.d_proj, coords);
+-        c.proj.clear(); c.proj.shrink_to_fit();
+         vector<float> neg_g(c.global.size(), 0.0f), neg_p(proj_sp.size(), 0.0f);
+         vector<float> nz = noise((size_t)32 * coords.size());
+         lr_norm = mv_shape_flow(W.shape512, cfg, F32, gpu, coords,
+@@ -429,14 +456,12 @@ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+ 
+     vector<float> slat_norm;
+     {
+-        trellis::Pixal3dCond c;
++        trellis::Pixal3dCond c; vector<float> proj_sp;
+         { trellis::Model dino = trellis::Model::load(M + "/dinov3.gguf", gpu);
+           trellis::Model naf  = trellis::Model::load(M + "/pixal3d_naf.gguf", gpu);
+           trellis::Pixal3dSlatCondParams prm{1024, grid, 512, mesh_scale};
+-          c = trellis::pixal3d_cond_slat(dino, naf, views1024, prm);
++          proj_sp = mv_slat_cond(dino, naf, views1024, prm, shc, c);
+           dino.free(); naf.free(); }
+-        vector<float> proj_sp = trellis::pixal3d_gather_proj(c.proj, grid, c.d_proj, shc);
+-        c.proj.clear(); c.proj.shrink_to_fit();
+         vector<float> neg_g(c.global.size(), 0.0f), neg_p(proj_sp.size(), 0.0f);
+         vector<float> nz = noise((size_t)32 * shc.size());
+         slat_norm = mv_shape_flow(W.shape1024, cfg, F32, gpu, shc,
+@@ -478,14 +503,12 @@ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+         printf("[5/6] texture SLAT flow (HR %d, NAF@1024) + PBR decode\n", RES);
+         vector<float> texlat;
+         {
+-            trellis::Pixal3dCond c;
++            trellis::Pixal3dCond c; vector<float> proj_sp;
+             { trellis::Model dino = trellis::Model::load(M + "/dinov3.gguf", gpu);
+               trellis::Model naf  = trellis::Model::load(M + "/pixal3d_naf.gguf", gpu);
+               trellis::Pixal3dSlatCondParams prm{1024, grid, 1024, mesh_scale};
+-              c = trellis::pixal3d_cond_slat(dino, naf, views1024, prm);
++              proj_sp = mv_slat_cond(dino, naf, views1024, prm, shc, c);
+               dino.free(); naf.free(); }
+-            vector<float> proj_sp = trellis::pixal3d_gather_proj(c.proj, grid, c.d_proj, shc);
+-            c.proj.clear(); c.proj.shrink_to_fit();
+             vector<float> neg_g(c.global.size(), 0.0f), neg_p(proj_sp.size(), 0.0f);
+ 
+             trellis::Model m = trellis::Model::load(W.tex, gpu);
+@@ -528,7 +551,8 @@ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+     // ---- shared TRELLIS.2 postprocess tail (unchanged: same trellis:: calls as the
+     // single-image cascade path below, just invoked from this second call site) ----
+     if (!cfg.dump_post.empty()) {
+-        trellis::weld_vertices(mesh.verts, mesh.faces, nullptr, 1.0f / ((float)so.res * 8.0f));
++        // i2l_dump_continue: weld the colours too, so the run can carry on after the dump.
++        trellis::weld_vertices(mesh.verts, mesh.faces, colors.empty() ? nullptr : &colors, 1.0f / ((float)so.res * 8.0f));
+         trellis::fill_small_holes(mesh.faces);
+         trellis::TriBvh dbvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F());
+         // MV mode default: remesh_band=1 (inference_mv.py's o_voxel.postprocess.to_glb(remesh_band=1)
+@@ -549,69 +573,37 @@ int trellis_run_mv(const trellis::TrellisParams& cfg) {
+         printf("[6/6] cleaned dump -> %s (V=%d F=%d%s, PBR=%d @res%d)\n", cfg.dump_post.c_str(), dV, dFc,
+                rm.F() > 0 ? " remeshed" : " raw (remesh empty)", Mv, res);
+         printf("done in %.1fs -> %s\n", now() - t0, cfg.dump_post.c_str());
+-        return 0;
++        // i2l_dump_continue: PIXAL3D_DUMP_CONTINUE=1 carries on to write the normal model as well.
++        const char* i2l_dump_continue_env = std::getenv("PIXAL3D_DUMP_CONTINUE");
++        if (!i2l_dump_continue_env || i2l_dump_continue_env[0] != '1') return 0;
++        printf("      [dump] PIXAL3D_DUMP_CONTINUE=1: carrying on to write the model\n");
+     }
+ 
+-    printf("[6/6] write %s\n", outglb.c_str());
+-    bool textured = false;
+-    if (!pbr6.empty()) {
+-        const bool boxuv = !cfg.xatlas;
+-        // MV mode defaults (unless overridden by --atlas/--tex, --decim): atlas 4096 and a
+-        // 1,000,000-face quadric target, matching inference_mv.py's o_voxel.postprocess.to_glb(
+-        // texture_size=4096, decimation_target=1_000_000) -- TRELLIS.2's 2048/300K stay as-is below.
+-        const int T = cfg.tex >= 0 ? cfg.tex : 4096;
+-        trellis::weld_vertices(mesh.verts, mesh.faces, colors.empty() ? nullptr : &colors, 1.0f / ((float)so.res * 8.0f));
+-        trellis::fill_small_holes(mesh.faces);
+-        trellis::TriBvh bvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F());
+-        int remesh_band = cfg.band > 0 ? cfg.band : 1;   // MV default: 1 (see dump_post branch above)
+-        trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(), bvh, so.res, remesh_band);
+-        if (rm.F() > 0) {
+-            trellis::clean_mesh(rm.V(), rm.faces);
+-            int ndrop = trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
+-            printf("  remesh postproc: dropped %d floater comps -> V=%d F=%d\n", ndrop, rm.V(), rm.F());
++    // Local patch (2026-11-26): the post-neural tail below is trellis::mv_post_write (src/mv_post.cpp: the code that was
++    // here, moved verbatim), so post-replay --mv runs exactly the same steps on a dump. PIXAL3D_POST_DUMP=<file> stops
++    // here and writes that dump instead (the Colab GPU/CPU split).
++    trellis::MvPostParams post;
++    post.tex = cfg.tex; post.band = cfg.band; post.decim = cfg.decim; post.xatlas = cfg.xatlas ? 1 : 0; post.webp = cfg.webp;
++    post.seed = run_seed; post.res = so.res; post.pbr_res = pbr_res; post.copyright = cfg.copyright;
++    { const char* no_remesh = std::getenv("PIXAL3D_NO_REMESH"); post.no_remesh = (no_remesh && no_remesh[0] == '1') ? 1 : 0; }
++    const char* post_dump = std::getenv("PIXAL3D_POST_DUMP");
++    if (post_dump && *post_dump) {
++        static const vector<std::array<int,3>> no_coords;
++        if (!trellis::mv_post_dump_save(post_dump, mesh.verts, mesh.faces, colors, pbr6.empty() ? no_coords : *pbr_coords, pbr6, post)) {
++            fprintf(stderr, "cannot write the post dump %s\n", post_dump);
++            return 1;
+         }
+-        const std::vector<float>& sverts = rm.F() > 0 ? rm.verts : mesh.verts;
+-        const std::vector<int32_t>& sfaces = rm.F() > 0 ? rm.faces : mesh.faces;
+-        std::vector<float> dv, dp; std::vector<int32_t> df;
+-        if (cfg.decim > 0) {
+-            trellis::decimate_cluster(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, {}, cfg.decim, dv, df, dp);
+-        } else if (cfg.decim == 0) {
+-            dv = sverts; df = sfaces;
+-        } else {
+-            trellis::decimate_qem(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, 1000000, dv, df);
+-            trellis::weld_vertices(dv, df, nullptr, 1.0f / ((float)so.res * 8.0f));
+-            trellis::fill_small_holes(df);
+-            int ndrop2 = trellis::drop_small_components(dv, df, 0.03f);
+-            if (ndrop2) printf("  decimated postproc: dropped %d more comps -> F=%d\n", ndrop2, (int)df.size()/3);
++        printf("[6/6] post dump -> %s (V=%d F=%d PBR=%zu @res%d)\n", post_dump, mesh.V(), mesh.F(), pbr6.size() / 6, pbr_res);
++        const char* post_continue = std::getenv("PIXAL3D_POST_DUMP_CONTINUE");   // =1: also finish the model here (A/B check)
++        if (!post_continue || post_continue[0] != '1') {
++            printf("done in %.1fs -> %s\n", now() - t0, post_dump);
++            return 0;
+         }
+-        const int dV = (int)dv.size()/3, dF = (int)df.size()/3;
+-        trellis::VoxelPbr vox{pbr_coords, &pbr6, pbr_res, &bvh};
+-        const std::vector<float> no_vp;
+-        trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox)
+-                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox);
+-        if (!boxuv && !bm.ok()) bm = trellis::uv_chart_project(dv, dV, df, dF, no_vp, T, &vox);
+-        if (bm.ok()) {
+-            mv_apply_reference_frame(bm.verts);   // baking (UVs/atlas) is done -- safe to rotate now
+-            trellis::write_glb_textured(outglb.c_str(), bm.verts.data(), (int64_t)bm.verts.size()/3, bm.uv.data(),
+-                                        bm.faces.data(), (int64_t)bm.faces.size()/3, bm.base.data(), bm.mr.data(), bm.T,
+-                                        /*double_sided=*/rm.F() == 0, run_seed,
+-                                        cfg.copyright.empty() ? nullptr : cfg.copyright.c_str(),
+-                                        /*use_webp=*/cfg.webp != 0);
+-            std::string tex = outglb.substr(0, outglb.find_last_of('.')) + "_base.png";
+-            stbi_write_png(tex.c_str(), bm.T, bm.T, 4, bm.base.data(), bm.T*4);
+-            textured = true;
+-            printf("      textured GLB (atlas %d, +%s)\n", bm.T, tex.c_str());
+-        } else printf("      uv_bake failed; falling back to vertex colors\n");
+     }
+-    mv_apply_reference_frame(mesh.verts);   // matches inference_mv.py's post-hoc glb.apply_transform(rot)
+-    if (!textured)
+-        trellis::write_glb(outglb.c_str(), mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(),
+-                           colors.empty() ? nullptr : colors.data(), run_seed,
+-                           cfg.copyright.empty() ? nullptr : cfg.copyright.c_str());
++    const int post_rc = trellis::mv_post_write(mesh.verts, mesh.faces, colors, *pbr_coords, pbr6, post, outglb);
+     std::string ply = outglb.substr(0, outglb.find_last_of('.')) + ".ply";
+-    trellis::write_ply(ply.c_str(), mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(), colors.empty() ? nullptr : colors.data());
+     printf("done in %.1fs -> %s (+ %s)\n", now() - t0, outglb.c_str(), ply.c_str());
+-    return 0;
++    return post_rc;
+ }
+ 
+ // --sv-image: 1 枚の pre-matted RGBA を「普通の --views 入力」へ落としてから MV 経路を回す。

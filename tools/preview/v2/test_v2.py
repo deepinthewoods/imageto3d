@@ -265,8 +265,8 @@ class StageTests(V2Case):
         _, state = self.get('/api/v2/state')
         card = next(c for c in state['tabs']['approved'] if c['id'] == 'set:s_conv')
         self.assertEqual(card['progress']['human_male']['outfit']['status'], 'converting')     # phase 4: the unit's progress record
-        self.assertEqual(set(card['progress']['human_male']['outfit']), {'status', 'views_done', 'views_total', 'held_reason', 'converting_step', 'error'})
-        self.assertEqual((card['type'], card['kind'], card['stage'], card['actions']), ('character', 'outfit', 'approved', []))
+        self.assertEqual(set(card['progress']['human_male']['outfit']), {'status', 'views_done', 'views_total', 'held_reason', 'converting_step', 'colab_state', 'colab_step', 'error'})
+        self.assertEqual((card['type'], card['kind'], card['stage'], card['actions']), ('character', 'outfit', 'approved', ['trash']))   # (DESIGN.md 7)
 
     def test_reduced_beats_converting_and_set_reaches_3d(self):
         self.job('s', 'a', 'processing', (('human_male', 'outfit'), ('dwarf_male', 'outfit')), state='ready_for_tripo')

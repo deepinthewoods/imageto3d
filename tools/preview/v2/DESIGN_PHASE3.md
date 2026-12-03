@@ -455,3 +455,280 @@ Review: `.codex_jobs/review_v2_phase3_recheck_20261125/result.md`. Frontend part
 15. **Queue listing (R16, server).** Rows: EVERY active attempt (starting / running / stalled / orphan; never truncated) first, then queued (newest first,
    at most `open_limit`), then the recent terminal rows. `page` adds `active_total`, `active_shown`, `queued_total`, `queued_shown` (`open_shown` =
    active + queued shown); totals unchanged. Rows add `orphan` and `token` (active attempts only).
+
+## G. Outfit shoes (user decisions 2026-11-28)
+
+Outfits are generated with footwear on the right foot only. The layer build (tools/layers/README.md "Outfit shoes") makes the shoes separate layers
+at two joins, both always built on a body with legs; the app adds a per-race **Shoes** control, a `shoes` Amount group and the choice in the
+approval. Hands: nothing yet.
+
+1. **Builds.** An outfit build (contract 2) has the slots `outfit`, `outfit_above_knee`, `outfit_above_ankle` (required) and, when the right leg has
+   footwear below that join, the pairs `lower_leg.l/.r` (knee) and `foot.l/.r` (ankle) (build.json `optional`). `metrics.shoes = {join, barefoot,
+   reason, shaft, shoe_role, evidence}` is the builder's default. Bare builds gain `foot.l/.r`. `builds.pointer_problem` uses the builder's own
+   `build.contract_problems`: **a build.json without `contract` (contract 1, before the change) stays a valid publication** (one `outfit` layer, bare
+   without feet). Such builds are stale (the layer code changed) and are rebuilt with **Rebuild** / **Rebuild stale**, never automatically.
+2. **Item.** `item.shoes = {race: {joins: {knee|ankle: {outfit: bool, own: bool}}, auto: {join, source, reason}, saved: {join, source} | null,
+   choice: {join, source}}}` for the races of an outfit set whose build has the joins (`catalog.shoes_state`); absent for a gnome and for a contract-1
+   build (the single `outfit` layer is shown as before, with a note to rebuild). `source`: `own` | `bare` | `set:<another outfit set>`. `choice` =
+   `saved` when its join is built, else `auto`; `own` without an own pair at that join becomes `bare`.
+3. **`POST /api/v2/shoes`** `{id, race, join, source, rev}`: saves `pipeline_v2.json` `shoes[race] = {join, source}` (`decisions.set_shoes`: same lock,
+   rev check and history as an Amount; the same value writes nothing). `join: null` clears the saved choice (back to `auto`). 400: not an outfit set,
+   not approved in 3D, a race without shoe joins, a join that is not built, `own` without an own pair, a donor without a published pair for that race
+   at that join. 409 on a rev mismatch. Response `{ok, rev, shoes, stage, state}` (`state` = the race's new `item.shoes` entry).
+4. **Amount.** `AMOUNT_GROUPS['outfit'] = ('outfit', 'shoes')`: `POST /api/v2/amount` accepts `group: "shoes"` for outfit sets, and the Aligned
+   approval's `args.amount` carries both groups for every race (also a race without shoes: 0). A donor shoe is moved by the TARGET set's `shoes`
+   Amount. `GET /api/v2/layers`: an outfit's `lower_leg.*` / `foot.*` rows have the set's `shoes` amount, and every row of an outfit with joins
+   carries `shoes` = the set's shown `{join, source}` (the Mix tab composes that combination).
+5. **Approve.** `args.shoes = {race: {join, source}}` for exactly the races in `item.shoes` (another race set: 409 `changed`; a choice that is not
+   built: 400). Absent: the saved choice, else the default, is approved. The approval stores `aligned_approval.shoes` and merges it into `shoes`;
+   `ready.json` gets `races.<race>.shoes = {join, source, outfit_slot, slots: [<low>.l, <low>.r]}`: with `own` the slots are in
+   `races.<race>.units.outfit.slots`, with `bare` in the race's bare build folder (`bare.<race>`), and a donor adds `donor: {set, job, lod, build_id,
+   slots: {slot: {glb, sha256}}}` (re-read and rehashed at approval; a donor's later rebuild does not move the approval: build folders are immutable).
+   `ready.json` `races.<race>.amount` has both groups. Nothing else reads `ready.json` yet (the export is manual). A saved choice that differs from
+   the approved one gives the card badge `shoes changed since approval`.
+6. **Aligned modal** (`aligned.js`). Outfit composition = bare head + the outfit layer above the chosen join + the two shoe slots (own / donor / bare).
+   **Shoes** box: **Join** stepper (Ankle / Knee), **Shoes** stepper (Own, other outfit sets with a pair at that join, Barefoot), **Auto** (clears the
+   saved choice) and the auto pick with its reason. Sliders: Outfit and Shoes. Approve needs the outfit layer above the join (own) and both shoe slots
+   on screen. Completed shows the approved combination and its text. The armour Boots dropdown lists armour sets only (an outfit's `lower_leg.*` are its
+   knee-join shoes). The client sends the `shoes` Amount group and `args.shoes` only to a server whose item has `shoes` (a page opened against an app
+   that was not restarted yet keeps working as before).
+
+## H. Mirror of an outfit unit (user decisions 2026-11-29)
+
+Geometry and build contract: `tools/layers/README.md` "Mirrored outfits" and `tools/layers/outfit_mirror.py`. The app's side:
+
+1. **The choice** is per unit, stored like a LOD pick beside `chosen_lod.json`: `models/<set>/<job>/<race>/outfit/mirror_choice.json` =
+   `{"mirror": "left" | "right", "snap": <% of the height>, "updated"}`; no file = None. It is a build input (the layer task's post_select reads
+   it and passes `--mirror`), so `builds.fingerprint_module` / `builds.source_fingerprint` include it and `builds.module_expect` expects the
+   pointer's `mirror` to be its spec: a published build of another choice is `other mirror`, i.e. not this unit's build (status `none`, queued
+   again by Approve / the reconcile step; never shown in Aligned, never approved).
+2. **`POST /api/v2/mirror`** `{id: "set:S", race, module, job, rev, mirror: "none" | "left" | "right", snap?, hand_join?: "mirrored" | "wrist" | "elbow"}` (`actions.set_mirror` ->
+   `decisions.write_mirror`: the set lock, ONE transaction of the choice file and the bumped `pipeline_v2.json`, history action `mirror`).
+   400: not an outfit unit, a bad side / snap (limits: `outfit_mirror.SNAP_MAX`) / hand join, not reduced. `hand_join` (Left only, default wrist,
+   ignored with Right) is stored as `"hand_join"` in `mirror_choice.json`; the choice dict only carries it when it is `mirrored` / `elbow`. 409: `rev`, `job` (another conversion than the
+   displayed one), `locked` (approved in 3D: the choice is frozen with the LODs). The same value writes nothing. Answer `{rev, mirror, previous}`.
+3. **Item / editor**: `item.units[].mirror` = `{side, snap[, hand_join]} | null` (an approved unit: the frozen one). `GET /api/v2/label_edits` adds `mirror`
+   and `mirror_info` (the model plane in the GLB's own coordinates, `per_pct`, `left_sign`, one part code per face for the hands: 1 `hand.r`, 2 `forearm_stretch.r`, 3 `hand.l`, 4 `forearm_stretch.l`;
+   `paint_labels.mirror_info`). **The edits file is unchanged**: face indices of the GLB, both halves' paint kept.
+4. **Approve in 3D**: `args.units[key].mirror` = the spec the confirmation showed (`"left:1.0"` | null; optional for an older page) is
+   compared with the saved choice (409 `changed`; `"left:1.0:elbow"` carries the hand join, the wrist has no suffix); `lod_approval.units[key].mirror = {side, snap[, hand_join]}` freezes it. **Approve in Aligned** refuses
+   when the module folder's choice is not the frozen one, or the build's `mirror` is not its spec; `ready.json`
+   `races.<race>.units.outfit.mirror = {side, snap[, hand_join]}` (absent = unmirrored).
+5. **Frontend** (`model3d.js`, `mirror3d.js`, `facepaint.js`): three radio buttons None / Left / Right, the snap slider and, with Left only, a
+   **Hand join** group of three text radio buttons **Mirrored / Wrist / Elbow** (default Wrist, remembered per unit while the dialog is open) beside the LOD
+   selector, only for outfit units, disabled (view-only) once approved; optimistic like a LOD pick (the model switches at once, a 409 reloads).
+   The plain viewer and Paint show the mirrored model with the saved paint; the slider previews live in Paint and is applied on release in the
+   plain viewer, and saved on release. In Paint every shown triangle maps to its source face: selection, Assign, marks, hide, lips and undo act
+   on source faces, so both sides always show the same and the half that is not shown keeps its paint and marks untouched (it cannot be
+   selected; Clear marks and Select all only reach shown faces). "Mirror X" (nearest face across x = 0) is switched off while the unit's own
+   mirror is shown. The grid and the Approve confirmation show `mirror L / R` (and the join: `mirror L elbow`). **Hands (user 2026-11-29):** with Left the build
+   follows the **hand join**: Wrist (default) cuts the right hand at the game body's wrist ring, Elbow the right forearm + hand at the elbow
+   ring, and welds it and its mirror into the outfit layers; Mirrored keeps the left half's own hand (no cut); Right is always the plain half +
+   reflection (`tools/layers/README.md`, "The hands"; no new slots, nothing changes for Aligned / Mix / `ready.json`). The editor shows the same
+   region by body part: with Left + Wrist the faces labelled `hand.l` are not shown and every `hand.r` face is shown whole, in its place and
+   reflected, so painting either hand paints the right hand's faces; Elbow does that with `forearm_stretch.*` too; Mirrored shows the kept half
+   as it is. There is no ring snap and no stitching in the preview (it shows holes; the built layers join on the game body's ring).
+6. **Label review**: unchanged, it reviews the original faces of both halves at the selected LOD and ignores the Mirror choice (the half the
+   outfit does not use is reviewed too; its edits are simply not used by the build).
+
+## I. Glove hand fit (user 2026-12-01)
+
+Generated gloves sometimes point straighter than the game body's hand. Every `right_gauntlet_boot` layer build (tools/layers) therefore also publishes an
+optional slot pair `lower_arm_handfit.r` / `lower_arm_handfit.l` (same format as `lower_arm.r/.l`: GLB + JSON, morph `fill`, sha256 in build.json `slots`,
+listed in build.json `optional`): the glove's hand bent at the wrist onto the body's hand. `build.json` `metrics.hand_fit = {status: "ok" | "skipped", reason?,
+angle_deg, capped, tip_offset_mm, centre_offset_mm_before, centre_offset_mm_after, stations}`. A build from before the change has no pair (it stays a valid
+contract-2 build), and neither has a build whose fit was skipped. The per-race **Fit glove hands** checkbox in Aligned chooses whether the set's OWN gloves use
+the pair instead of `lower_arm.r/.l`. Boots, other sets' gloves and the Mix tab (which keeps using the plain `lower_arm.*`) are unaffected.
+
+1. **Decision.** `pipeline_v2.json` `hand_fit = {race: bool}`. **Default ON (user 2026-12-02; superseded: "absent race = off", only ON races stored):** a race
+   with no saved choice uses the fitted pair whenever its published build has it; unticking saves an explicit `false`, ticking an explicit `true` (the
+   validation takes a `{race: bool}` object, anything else makes the file unreadable like a bad `shoes`; files written before keep meaning what they
+   say: a stored `true` is on, an absent race is now the default). `decisions.set_hand_fit` (same lock, rev check and history action `hand_fit` as
+   `set_shoes`; the same value writes nothing). `aligned_approval.hand_fit = {race: bool}` freezes the value of every race with gloves.
+2. **Item.** `item.hand_fit = {race: {on, frozen, available, status, reason, angle_deg, capped, slots}}` (`catalog.hand_fit_state`) for every live race of an
+   armour set (after its 3D approval) that has a gauntlet build: `on` = the EFFECTIVE value (the saved one, else `available`), `saved` = the saved
+   true / false or null, `frozen` = what the Aligned approval froze (null before it),
+   `available` = the published build has both variant slots, `status` / `reason` / `angle_deg` / `capped` from `metrics.hand_fit` (`reason` is "rebuild to
+   get the hand-fitted gloves" for a build without the pair and without a metric), `slots` = `{lower_arm.r: lower_arm_handfit.r, lower_arm.l: lower_arm_handfit.l}`
+   when available. `{}` for outfit sets. `GET /api/v2/layers` lists the pair like any slot, in the Amount group `limbs` (`catalog.SLOT_GROUP`), with
+   `variant_of: "lower_arm.r"` / `"lower_arm.l"`; the Mix tab and the Aligned donor lists only look at the plain slot names, so a variant is never offered as a
+   glove set of its own. The card badge `glove hand fit changed since approval` shows when a saved value differs from the frozen one.
+3. **`POST /api/v2/hand_fit`** `{id: "set:S" (or set: "S"), race, on, rev}` (`actions.set_hand_fit`). 400: not an armour set with a `right_gauntlet_boot`
+   module, not approved in 3D, a race without a gauntlet build, `on` that is not true / false, and **`on: true` for a race whose published gauntlet build has
+   no hand-fitted pair** (the message says to rebuild; off is always allowed). 409 on a rev mismatch. Response `{ok, rev, hand_fit, stage, state}`. Like the
+   Shoes choice (and the Amount) it is not locked by the Aligned approval: the stage stays and Completed shows the badge until the set is approved again.
+4. **Approve (Aligned).** `args.hand_fit = {race: bool}` for exactly the races in `item.hand_fit` (`actions._hand_fit_arg`): a different set of races, or a value
+   that differs from the saved one, is a 409 `changed`; a non-boolean a 400; absent = the saved values (a client from before the control). When a race is on,
+   its published gauntlet build must carry the pair (409 `changed` with a message to rebuild, also re-checked under the publish locks). `ready.json` gets
+   `races.<race>.hand_fit = {"on": bool}` for every race with gloves and, when on, `"slots": {"lower_arm.r": "lower_arm_handfit.r", "lower_arm.l": "lower_arm_handfit.l"}`: the
+   variant slots with their sha256 are in `races.<race>.units.right_gauntlet_boot.slots` (the plain gloves stay there too). The approval freezes
+   `aligned_approval.hand_fit` and saves the values into `hand_fit`. Outfit sets get no `hand_fit` keys.
+5. **Aligned modal** (`aligned.js`). Armour sets with a server that sends `item.hand_fit`: a **Glove hands** box with the checkbox **Fit glove hands** under the
+   Gloves / Boots pickers. Tooltip / hint: "Bends the glove's hand X deg at the wrist to line up with the body's hand" (X = `angle_deg`, "(capped)" when capped; it says
+   the choice does not apply while another set's gloves are picked in the Gloves dropdown). Disabled when the build has no pair, with the reason as the tooltip
+   ("rebuild to get the hand-fitted gloves", or the builder's skipped reason); a saved ON whose build lost the pair stays enabled (so it can be unticked) and
+   blocks Approve with a message. A toggle is saved at once (one write at a time with the rev, like a shoe pick) and the viewer composes the own gloves from the
+   variant slots under the SAME keys `lower_arm.r/.l` (so the approval check and the own-slot check are unchanged). Approve sends `args.hand_fit`. Completed
+   (read-only) shows the frozen value as text and composes the frozen choice, with a "changed: now ..." note when the saved value moved.
+
+## J. Boot foot fit (user 2026-12-01)
+
+The boot counterpart of section I; everything works the same with the key `foot_fit` and the boot pair. Every `right_gauntlet_boot` build on a race with
+legs also publishes the optional slot pair `lower_leg_footfit.r` / `lower_leg_footfit.l` (the boot's foot moved, turned and lengthened about the ankle onto
+the game foot, `geodiv.fit_boot_foot`, tools/layers/README.md "Boot foot fit"), `metrics.foot_fit = {status, reason?, yaw_deg, across_mm, along_mm, stretch,
+capped, foot_out_pct {before, after}, ...}`. The per-race **Fit boot feet** checkbox in Aligned chooses whether the set's OWN boots use the pair instead of
+`lower_leg.r/.l`. Gloves, other sets' boots and the Mix tab are unaffected.
+
+1. **Decision.** `pipeline_v2.json` `foot_fit = {race: bool}` (absent = the default, ON whenever the build has the pair, since 2026-12-02), validated and saved like `hand_fit` (`decisions._fit_problem`, `_fit_saved`,
+   `set_foot_fit`, history action `foot_fit`); `aligned_approval.foot_fit = {race: bool}` freezes the value of every race with legs.
+2. **Item.** `item.foot_fit = {race: {on, frozen, available, status, reason, yaw_deg, shift_mm, stretch, capped [names], foot_out_pct {before, after}, slots}}`
+   (`catalog.foot_fit_state`) for every live race of an armour set after its 3D approval that has a gauntlet build AND whose game body has legs
+   (`catalog._race_has_legs`; the gnome has no entry and the client shows no control). `shift_mm` = the move along + across the foot. `reason` is "rebuild to get
+   the foot-fitted boots" for a build without the pair and without a metric. `slots` = `{lower_leg.r: lower_leg_footfit.r, lower_leg.l: lower_leg_footfit.l}` when
+   available. `GET /api/v2/layers` lists the pair in the Amount group `limbs` with `variant_of: "lower_leg.r"` / `"lower_leg.l"`. Card badge: `boot foot fit changed
+   since approval`.
+3. **`POST /api/v2/foot_fit`** `{id | set, race, on, rev}` (`actions.set_foot_fit`, sharing `_set_fit` with the hand fit): the same 400 / 409 rules as section I, and a
+   400 for a race without legs (no state), for either value of `on`.
+4. **Approve (Aligned).** `args.foot_fit = {race: bool}` for exactly the races in `item.foot_fit` (`actions._foot_fit_arg`, the same rules as `args.hand_fit`; a race
+   without legs is not in it). `ready.json` gets `races.<race>.foot_fit = {"on": bool}` and, when on, `"slots": {"lower_leg.r": "lower_leg_footfit.r", "lower_leg.l":
+   "lower_leg_footfit.l"}` (the variant slots with their sha256 are in the unit's slot list); the approval freezes `aligned_approval.foot_fit`. Races without legs and
+   outfit sets get no `foot_fit` key.
+5. **Aligned modal** (`aligned.js`, shared with the glove fit through the `FITS` table). A **Boot feet** box with the checkbox **Fit boot feet** next to **Glove hands**,
+   only on a race with the control (none for the gnome). Tooltip / hint: "Moves, turns and lengthens the boot's foot about the ankle to cover the body's foot (turn, shift,
+   stretch, foot outside the boot before to after)"; disabled with the reason when the build has no pair; a saved ON whose build lost the pair blocks Approve. The viewer
+   composes the own boots from the footfit URLs under the plain keys `lower_leg.r/.l` while it is on and the Boots dropdown is on own. Approve sends `args.foot_fit`.
+   Completed shows the frozen value as text with a "changed: now ..." note.
+
+### I/J as changed on 2026-12-02 (default on)
+- `_fit_arg` (Approve) compares `args.hand_fit` / `args.foot_fit` with the EFFECTIVE value (409 `changed` otherwise; absent arg = the effective values), and
+  `aligned_approval.<key>` / `ready.json races.<race>.<key>` record the effective value. The approval writes `pipeline_v2.json` `<key>` only for races that
+  already have a saved choice (an unsaved race stays on its default). The badge `... changed since approval` compares the effective value with the frozen
+  one (`catalog._fit_changed`, computed in `catalog.apply_auto`). The Aligned checkbox shows `item.<key>[race].on` (the effective value).
+
+## K. Auto Amount and review order (user 2026-12-02)
+
+The user: the Amount is mostly needed when the outfit mesh is too small (gnome outfits are often far too spherical and need a lot); a little garment
+inside the body is fine, pushing everything out looks baggy. So every layer build measures how much garment is inside the game body along the slider,
+the app shows an AUTOMATIC Amount wherever none is saved, and the Aligned tab is reviewed worst fit first.
+
+1. **Builder.** `layers.inside_curve` (tools/layers/README.md "Inside curve"): per slot (incl. the shoe pairs and the hand / foot fitted variants)
+   build.json `metrics.inside[slot] = {depth_mm, curve, curves: {"0" | "2" | "5" | "10" | "15" | "20" | "30": [21 shares]}, p90_mm: [21], garment_cm2,
+   samples}`: the share of the slot's garment surface more than D mm inside the body at Amount t = 0, 0.05, ..., 1 (positions as the viewer shows them).
+   Changing the builder made every build stale (accepted: they are being rebuilt anyway). A build without it stays valid.
+2. **Rule** (`tools/preview/v2/auto_amount.py`, the ONE place to retune; the app reads it at start, no rebuild needed while the depth is a recorded one):
+   `AUTO_DEPTH_MM` = 10, `AUTO_SHARE` = 0.08, `FROM_FLOOR` = true, `ROUND_TO` = 5. A slot's auto Amount = the smallest t whose share at AUTO_DEPTH_MM,
+   minus the curve's own minimum (FROM_FLOOR: garment the slider never moves out - slab inner walls, garment kept hidden inside the body, the ring tapers,
+   the gnome's blob body - does not count), is at most AUTO_SHARE; rounded up to 5; 100 when never. A group's auto Amount = the largest over the slots the
+   race SHOWS in that group (`from_slot` names it). Calibration below.
+3. **Shown slots** (`catalog.shown_amount_slots`): armour `body` = torso; `limbs` = both gloves and (with legs) both boots, the hand / foot fitted variants
+   where the race's effective Fit glove hands / Fit boot feet is on; outfit `outfit` = the layer above the shown shoe join (or the single `outfit` layer),
+   `shoes` = the own pair at that join, another set's pair (that set's curve; resolved with all sets derived, `catalog._derive_all` / approve), Barefoot =
+   `{value: 0, barefoot: true}`, no joins = null. Donor gloves / boots of armour sets keep the donor's own shown Amount (`GET /api/v2/layers`).
+4. **Item.** `item.auto_amount = {race: {group: {value, share_at_0, p90_at_0, from_slot} | null}}` (null: a shown slot has no curve, an old build: the client
+   shows DEFAULT_AMOUNT 0 and "rebuild for auto"); `share_at_0` = area-weighted share of the group's garment inside at Amount 0 (raw, at AUTO_DEPTH_MM),
+   `p90_at_0` = the largest p90 depth; `item.fit_scores = {race: {score, raw, auto}}` (item 7); `item.auto_rule = {depth_mm, share}` (tooltips). `{}` before the 3D approval.
+   **The shown Amount** everywhere on the server (`catalog.effective_amount`): the saved value, else the auto value, else DEFAULT_AMOUNT
+   (`GET /api/v2/layers` rows, `amount changed since approval`).
+5. **`POST /api/v2/amount`** `{..., value: null}` deletes the saved Amount (back to auto; a request without `value` is a 400; nothing saved = nothing written, the rev stays; history detail
+   `value: null`). The answer adds `auto` = the race's `{group: entry}`.
+6. **Approve (Aligned).** Unchanged contract: `args.amount` = the full map the client displays (saved, else auto, else 0), frozen whole into
+   `aligned_approval.amount` and `ready.json races.<race>.amount`, so ready.json records the Amount actually used. **Decision on the consistency check:** there
+   is still no displayed-vs-saved 409 for Amounts (there never was: the builds, bare builds, shoes and fits that determine the auto value are each checked
+   and 409 when they changed, so an auto value cannot silently differ). What is SAVED into `amount`: a group that already has a saved value, or whose
+   approved value differs from the server's auto value (a slider moved but not yet saved); a group approved at its auto value stays unsaved (keeps its
+   "auto" mark and reset). `amount changed since approval` = the shown value (saved, else auto) differs from the frozen one.
+7. **Review order.** A race's badness `score` = the area-weighted share of the garment of ALL its shown slots more than AUTO_DEPTH_MM inside the body at
+   Amount 0 ABOVE each curve's own floor (FROM_FLOOR, like the auto Amount: the part the slider can fix, so a race never reads "inside 40% · auto 0";
+   coordinator 2026-12-02, superseding the first version's raw share), `auto_amount.race_score`; null when a shown slot has no curve. `item.fit_scores =
+   {race: {score, raw, auto}}` also carries `raw` = the plain share at Amount 0, floors included (data only; the badge, the race order and the sort use
+   `score`). `card.fit = {score, race, auto, races: {race: {score, raw, auto}}}` = the WORST race (`catalog.fit_summary`), and Aligned cards get the badge `inside 23% · auto 60` (warn from auto 50).
+   **Aligned tab:** sort **Worst fit first** (default) or **Name** in the filter row (`filters.alignedSort`, remembered; `filters.sortCards`); sets without a
+   score come last by name; the modal's < > follows the shown order (main.js `visible`). **Aligned modal:** the race selector lists races worst first with
+   "inside 23% · auto 60", and with Worst fit first the modal opens on the worst race. Monsters are not affected (no score; sorted last, they are not in
+   Aligned anyway).
+8. **Aligned modal** (`aligned.js`): an unsaved slider shows the auto value marked `auto` (tooltip: the share / p90 at Amount 0 and the slot that needs
+   it most); a saved or moved one shows a small **auto** button that resets it (POST value null). `rebuild for auto` when the build has no curve. A page
+   against a server without `item.auto_amount` behaves as before. Agents never save or reset Amounts on the user's behalf.
+
+### K calibration (2026-12-02)
+Measured: the published builds of all 36 sets in 3D / Aligned / Completed (528 units, 1186 slots, from their `scenes/*__a0/__a100.npz`; the builds carry no
+curve yet), run through the app's own `catalog.auto_amounts` (scratch scripts `measure.py` / `analyse.py`). The user had saved only 21 Amounts (5 sets) and
+said they are a weak reference (they will set more later), so the constants were chosen from the sanity checks, not fitted to those 21: gnome outfits
+must get a lot, most other sets little, and nothing is pushed out to bagginess to clear a few mm.
+
+- A plain share threshold (no floor) pushes most units to 100 (e.g. 10 mm / 5 %: untouched median 55, 39 % at 80 or more), because the curves keep a
+  floor at Amount 100. FROM_FLOOR fixes that on every measure.
+- Grid with FROM_FLOOR (MAE vs the 21 user values; gnome outfit median / min; other races' untouched groups: median, share >= 50, share >= 80):
+  5 mm 3 %: 28.0, 90 / 80, 65, 0.70, 0.21 | 5 mm 5 %: 32.3, 85 / 70, 50, 0.51, 0.05 | 5 mm 8 %: 32.9, 75 / 50, 30, 0.29, 0
+  10 mm 3 %: 32.6, 85 / 70, 45, 0.46, 0.07 | 10 mm 5 %: 33.5, 80 / 65, 25, 0.26, 0 | **10 mm 8 %: 35.3, 70 / 55, 5, 0.12, 0**
+  15 mm 3 %: 34.5, 80 / 60, 25, 0.25, 0.01 | 15 mm 5 %: 36.2, 70 / 50, 5, 0.13, 0 | 15 mm 8 %: 38.0, 62.5 / 40, 0, 0.03, 0
+  The 21 values agree with no setting (MAE 28-41 everywhere: e.g. breastplate human_female body 100 next to elf_female body 100 with 3 % inside).
+- **Chosen: 10 mm, 8 %, FROM_FLOOR.** Distribution (q25 / median / q75 / max): gnome outfits 65 / 70 / 75 / 85 (24 units, all 55-85); other outfits
+  0 / 20 / 45 / 70; their shoes 0 / 5 / 25 / 70; armour body (non-gnome) 0 / 0 / 20 / 55, limbs 0 / 0 / 10 / 65; gnome armour body 55 / 60 / 70 / 75.
+  The worst races by raw share are all gnomes (0.43-0.63 inside at Amount 0), the best elves (0.01-0.03); the review score is the above-floor share (item 7).
+
+| set | race | group | user | auto (10 mm, 8 %) | share@0 | p90@0 mm | from slot |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| african_ceremonial_outfit_23_kings_guard_full_dress | halfling_female | outfit | 0 | 0 | 0.113 | 29.6 | outfit_above_ankle |
+| breastplate_07_hand_me_down_cuirass | dwarf_female | limbs | 100 | 25 | 0.182 | 52.4 | lower_leg.r |
+| breastplate_07_hand_me_down_cuirass | dwarf_male | body | 23 | 0 | 0.081 | 71.6 | torso |
+| breastplate_07_hand_me_down_cuirass | dwarf_male | limbs | 56 | 0 | 0.125 | 54.9 | lower_arm.r |
+| breastplate_07_hand_me_down_cuirass | elf_female | body | 100 | 0 | 0.028 | 14.9 | torso |
+| breastplate_07_hand_me_down_cuirass | human_female | body | 100 | 15 | 0.116 | 28.1 | torso |
+| breastplate_07_hand_me_down_cuirass | human_female | limbs | 41 | 0 | 0.000 | 6.6 | lower_arm.r |
+| breastplate_07_hand_me_down_cuirass | human_male | body | 3 | 0 | 0.019 | 13.8 | torso |
+| breastplate_07_hand_me_down_cuirass | human_male | limbs | 31 | 0 | 0.065 | 27.7 | lower_arm.r |
+| chain_mail_05_stable_mail_tunic | dwarf_female | body | 55 | 0 | 0.055 | 16.4 | torso |
+| chain_mail_05_stable_mail_tunic | dwarf_female | limbs | 0 | 45 | 0.272 | 39.0 | lower_leg.l |
+| chain_mail_05_stable_mail_tunic | human_female | body | 64 | 0 | 0.093 | 22.4 | torso |
+| chain_mail_05_stable_mail_tunic | human_male | limbs | 35 | 20 | 0.122 | 18.4 | lower_leg.l |
+| colonial_warm_outfit_20_kenya_safari_shirtdress | orc_male | outfit | 59 | 60 | 0.309 | 60.3 | outfit_above_ankle |
+| hide_04_scrap_fur_jerkin | dwarf_female | body | 0 | 20 | 0.170 | 32.4 | torso |
+| hide_04_scrap_fur_jerkin | dwarf_female | limbs | 0 | 0 | 0.136 | 56.4 | lower_arm_handfit.r |
+| hide_04_scrap_fur_jerkin | human_female | body | 41 | 30 | 0.143 | 30.4 | torso |
+| hide_04_scrap_fur_jerkin | human_female | limbs | 30 | 0 | 0.020 | 30.2 | lower_arm.r |
+| hide_04_scrap_fur_jerkin | human_male | body | 0 | 0 | 0.039 | 41.3 | torso |
+| hide_04_scrap_fur_jerkin | human_male | limbs | 53 | 0 | 0.078 | 34.0 | lower_arm.r |
+| hide_04_scrap_fur_jerkin | orc_male | body | 88 | 55 | 0.279 | 48.3 | torso |
+
+(The limbs rows already use the default-on hand / foot fit, as the app now shows them; the published builds mostly have no fitted pairs yet.)
+Retune in `tools/preview/v2/auto_amount.py` once the user has set more Amounts; restart the app to load it.
+
+**These numbers predate the coherent Amount fill (2026-12-02, `tools/layers/README.md` "The Amount fill"):** they were measured on builds made with
+the old per-vertex fill. The curves at Amount 0 do not change, but the floors at Amount 100 and the Amount at which the curves drop do (gnome garment
+more than 10 mm inside at Amount 100: median 12.3 % -> 3.4 %). The auto constants (10 mm, 8 %, FROM_FLOOR) stay as they are; re-check this
+calibration after the rebuild with the new fill.
+
+## L. Shoulders slider (user 2026-12-03)
+
+User: "This works great for the normal models, but on the gnome the new expansion method expands the shoulders a lot more than I'd like. Can we make
+an alternative just for the gnomes - a separate slider for the shoulders and neck region."
+
+1. **Builder** (`tools/layers/README.md` "Shoulder split"; `layers.SHOULDER_SPLIT_RACES = ('gnome_female',)`, `SHOULDER_SPLIT_SLOTS` = the outfit
+   layers and the armour `torso`). The final Amount displacement `D` of such a layer (what `fill` held before) is written as two morph targets in this
+   order: `fill` = `(1 - w) D` and `fill_shoulders` = `w D`, with `w` in [0, 1] the smooth shoulder + neck region weight (torso from about the armpit
+   up, the upper arm near the shoulder, the head; defined on the game body and carried to each vertex by its closest body point). Amount `a`, Shoulders
+   `b`: `base + a (1 - w) D + b w D`; `a = b` is exactly the single-target shape. Every other race / slot is byte for byte as before (one target).
+   build.json `metrics.shoulders[slot]` = the region stats (its presence = "this layer has the Shoulders slider"), `metrics.inside_shoulders[slot]` =
+   the region's inside curve; `metrics.inside[slot]` of a split slot is then the REST's curve (garment weighted by `1 - w`). Both curves are
+   measured along `a = b = t` (decision: the same positions every curve has always used; the region's share hardly depends on the Amount where
+   `w` is near 1, and the blend zone counts half in each). Fold safety: no face turns over at any (a, b) of a 5 x 5 grid (the guard evens out `w`
+   on faces that would; counts in `shoulders.folds`).
+2. **Group.** `catalog.amount_groups(info, race)` = `AMOUNT_GROUPS[kind]` + `'shoulders'` when the race's SHOWN main layer (an outfit's `outfit` /
+   `outfit_above_*` layer, an armour's `torso`) has the split; `item.amount_groups = {race: [groups]}`. Saving (`POST /api/v2/amount`, group
+   `shoulders`, `null` = auto) and Approve (`args.amount[race]` must hold exactly the race's groups) are per race; other races are refused the group.
+3. **Auto value** of `shoulders`: the same rule and constants as every group (`auto_amount.group_auto` on `metrics.inside_shoulders`, section K);
+   a split without a region curve (its garment under 1 cm2) has the slider but no auto value (`rebuild for auto`), and this never voids the race's
+   score. **Review order:** the race's score also counts the region's curve (area-weighted by the region's weighted garment area), so the score
+   still covers the whole garment (rest + region = the slot's garment area).
+4. **Approval / ready.json:** `aligned_approval.amount[race]` and `ready.json races.<race>.amount` carry `shoulders` for a race that has it
+   (e.g. `{"outfit": 70, "shoulders": 30}`). **For the game export:** a layer GLB with the targets `fill` and `fill_shoulders` is shown with the
+   weights (amount.outfit or amount.body) / 100 and amount.shoulders / 100; a GLB with only `fill` uses its group's amount as before. An approval
+   (or ready.json) without `shoulders` for such a race was made before the split: the region moved with the main group, so `shoulders` = that
+   group's value (`catalog.frozen_amount`; the "amount changed since approval" check and the Completed view use the same fallback).
+5. **Client.** `aligned.js`: a "Shoulders" slider right under the Amount / Body slider (`groupsFor(kind, shoes, shoulders)`), with the auto mark,
+   reset and save like the others (`.amount-row` keeps the slider's min width); the composed outfit / torso layer of such a race carries
+   `morphShoulders` and `viewer.setLayerMorph(key, amount, shoulders)` drives `fill` and `fill_shoulders`; a layer without `fill_shoulders` is
+   unaffected; Hold Space puts both at 0. `viewer.js`: without a Shoulders weight, `fill_shoulders` follows `fill` (the single-target shape): Mix
+   (one preview slider) and any other caller need no change. `GET /api/v2/layers` adds `amount_shoulders` to split layers (data only).
+6. Agents never save, reset or approve a Shoulders value on the user's behalf. A gnome unit gets the target only after a rebuild with this code.

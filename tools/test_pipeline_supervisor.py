@@ -767,12 +767,146 @@ def test_gate2_waits_while_tasks_run_and_holds_on_failure(root):
     assert 'views task failed' in ' '.join(events(root))
 
 
+# ---------------------------------------------------------------- the user's view choices (preview app, 2026-11-28)
+def choose_views(root, monkeypatch, job, race, omitted, flags=None, aside=None):
+    """The preview app's convert_with_views / view_exclude on one module (tools/preview/v2/actions.py `_settle_views`, the real code; only
+    the framing check is replaced: the fixture images are 8 px squares)."""
+    for folder in ('preview', 'preview/v2', 'tripo_pipeline'):
+        path = str(Path(__file__).resolve().parent / folder)
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    import actions
+    monkeypatch.setattr(actions, '_framing_flags', lambda base, image: list((flags or {}).get(Path(image).name, [])))
+    module = job / race / 'outfit'
+    tasks = actions._module_tasks(root, job.name, race, 'outfit')
+    ctx = {'set': SET, 'race': race, 'module': 'outfit', 'module_dir': module, 'notes': job / race / '.concept_notes',
+           'job': {'stage': 'processing_views', 'name': job.name, 'id': job.name.split('--')[1], 'model_set': SET},
+           'present': [v for v in VIEWS if (module / f'{v}.png').is_file()], 'tasks': tasks, 'task': tasks[-1] if tasks else None,
+           'states': {name: actions._task_status(root, name).get('state') or 'pending' for name, _raw in tasks},
+           'omitted': [], 'marker_error': None}
+    return actions._settle_views(root, ctx, omitted, aside=aside)
+
+
+def failed_back(root):
+    """A job whose first race has no back.png: its views task failed for good (the 12 stuck modules of 2026-11-28)."""
+    job = make_job(root)
+    module = job / RACES[0] / 'outfit'
+    (module / 'back.png').unlink()
+    add_task(root, f'views--{SET}--{RACES[0]}--outfit', [module / f'{v}.png' for v in VIEWS], 'failed')
+    return job
+
+
+def test_gate2_readies_a_job_whose_module_the_user_converts_with_three_views(root, monkeypatch):
+    job = failed_back(root)
+    sup = make_sup(root)
+    sup.advance()
+    assert 'views task failed' in events(root)[-1] and job.name in ps.read_json(sup.state_file)['holds']
+    done = choose_views(root, monkeypatch, job, RACES[0], ['back'])
+    assert done['withdrawn'] == [f'views--{SET}--{RACES[0]}--outfit'] and done['task'].endswith('-chosen3v')
+    assert not (root / '.codex_jobs' / '_batch' / 'tasks' / f'views--{SET}--{RACES[0]}--outfit.json').exists()
+    sup.advance()
+    ready = sup.run_cmd.of('ready')
+    assert ready and ready[0][-1] == job.name                       # no "views task failed" hold for the withdrawn task; the module is complete
+    assert any('SUPERVISOR AUTO-READY ' + job.name in line for line in events(root))
+    assert job.name not in ps.read_json(sup.state_file)['holds']
+
+
+def test_gate2_still_checks_the_views_the_user_converts_with(root, monkeypatch):
+    job = failed_back(root)
+    choose_views(root, monkeypatch, job, RACES[0], ['back'],
+                 flags={'back_three_quarter.png': ['- POSE: left_foot_white shifted (+6.2,+12.3) px']})
+    sup = make_sup(root)
+    sup.advance()
+    holds = [l for l in events(root) if 'HOLD' in l]
+    assert holds and 'framing back_three_quarter.png' in holds[-1] and 'missing' not in holds[-1]
+    assert not sup.run_cmd.of('ready')
+
+
+def test_gate2_readies_after_a_view_the_user_took_out(root, monkeypatch):
+    job = make_job(root)
+    module = job / RACES[0] / 'outfit'
+    done = choose_views(root, monkeypatch, job, RACES[0], ['back_three_quarter'], aside='back_three_quarter')
+    assert not (module / 'back_three_quarter.png').exists() and (root / done['set_aside']).is_file()
+    assert (root / done['set_aside']).parent == job / RACES[0] / '.concept_notes'
+    sup = make_sup(root)
+    sup.advance()
+    assert sup.run_cmd.of('ready') and not [l for l in events(root) if 'HOLD' in l]
+
+
+def test_gate2_never_readies_a_trashed_set_with_chosen_views(root, monkeypatch):
+    """The stand-in task is an ordinary descriptor, so the set trash withdraws it like every other and gate 2 stays away."""
+    job = failed_back(root)
+    choose_views(root, monkeypatch, job, RACES[0], ['back'])
+    withdraw(root)
+    sup = make_sup(root)
+    sup.advance()
+    assert not sup.run_cmd.of('ready') and not events(root) and job.is_dir()
+
+
+def test_view_batch_never_launches_a_withdrawn_or_stand_in_task(root, monkeypatch):
+    """The runner only starts `pending` tasks that have a descriptor: after the user's choice neither the withdrawn task nor the `done`
+    stand-in can write the omitted view."""
+    job = failed_back(root)
+    choose_views(root, monkeypatch, job, RACES[0], ['back'])
+    batch = root / '.codex_jobs' / '_batch'
+    monkeypatch.setattr(view_batch, 'ROOT', root)
+    monkeypatch.setattr(view_batch, 'BATCH', batch)
+    monkeypatch.setattr(view_batch, 'TASKS', batch / 'tasks')
+    monkeypatch.setattr(view_batch, 'STATUS', batch / 'status')
+    monkeypatch.setattr(view_batch, 'EVENTS', batch / 'events.log')
+    monkeypatch.setattr(view_batch, 'PAUSE', batch / 'PAUSE')
+    started = []
+    monkeypatch.setattr(view_batch.subprocess, 'Popen', lambda *a, **k: started.append(a))
+    view_batch._run_loop(SimpleNamespace(parallel=4, exit_when_idle=True))
+    assert not started
+    old = ps.read_json(batch / 'status' / f'views--{SET}--{RACES[0]}--outfit.json')
+    assert old['state'] == 'cancelled' and old['reason'].startswith('task withdrawn: user chose to convert with 3 views')
+
+
 def test_gate2_ignores_sets_not_in_advance_json(root):
     job = make_job(root)
     write(root / '.codex_jobs' / '_batch' / 'advance.json', {'sets': [{'pattern': 'colonial_*'}]})
     sup = make_sup(root)
     sup.advance()
     assert not sup.run_cmd.of('ready') and not events(root) and job.is_dir()
+
+
+# ---------------------------------------------------------------- withdrawn task descriptors (the preview app's set trash)
+def withdraw(root, set_id=SET):
+    """What tools/preview/v2/set_trash.py does to a trashed set: its task descriptors leave tasks/ (the status files stay)."""
+    held = root / 'trash' / 'sets' / set_id / 'tasks'
+    held.mkdir(parents=True)
+    for path in list((root / '.codex_jobs' / '_batch' / 'tasks').glob(f'*--{set_id}--*.json')):
+        path.rename(held / path.name)
+    return held
+
+
+def put_back(root, held):
+    for path in list(held.glob('*.json')):
+        path.rename(root / '.codex_jobs' / '_batch' / 'tasks' / path.name)
+
+
+def test_gate1_never_claims_a_set_whose_task_descriptors_were_withdrawn(root):
+    """The set trash of the preview app relies on this (tools/preview/v2/DESIGN.md section 7): gate 1 only acts on task descriptors."""
+    sup = gate1_ready(root)
+    held = withdraw(root)
+    sup.advance()
+    assert not sup.run_cmd.of('claim') and not sup.run_cmd.of('add-views') and not events(root)
+    assert (root / 'concepts' / SET / 'dwarf_male').is_dir() and not (root / 'approved' / SET).exists()
+    put_back(root, held)   # restored: the gate goes on as before
+    sup.advance()
+    assert sup.run_cmd.of('claim') and len(sup.run_cmd.of('add-views')) == 1
+
+
+def test_gate2_never_readies_a_job_whose_task_descriptors_were_withdrawn(root):
+    job = make_job(root)
+    held = withdraw(root)
+    sup = make_sup(root)
+    sup.advance()
+    assert not sup.run_cmd.of('ready') and not events(root) and job.is_dir()
+    put_back(root, held)
+    sup.advance()
+    assert sup.run_cmd.of('ready')
 
 
 def test_dry_run_changes_nothing(root):
@@ -1019,6 +1153,18 @@ def test_heavy_processes_see_the_script_behind_windows_interpreter_options(monke
         {'pid': 4, 'ppid': 1, 'comm': 'node.exe', 'cmdline': ['node', 'tools/tripo_pipeline/studio.mjs'], 'stopped': False, 'start': 4.0},
     ]
     assert sorted(r['pid'] for r in ps.heavy_processes(rows)) == [2, 3]
+
+
+def test_heavy_processes_skip_a_convert_job_started_with_ignore_pause(monkeypatch):
+    monkeypatch.setattr(ps, 'IS_WIN', True)
+    def rows(extra):
+        return [
+            {'pid': 1, 'ppid': 0, 'comm': 'python.exe', 'cmdline': ['python', '-X', 'utf8', 'tools/tripo_pipeline/convert_job.py', 'j'] + extra,
+             'stopped': False, 'start': 1.0},
+            {'pid': 2, 'ppid': 1, 'comm': 'blender.exe', 'cmdline': ['blender.exe', '-b'], 'stopped': False, 'start': 2.0},
+        ]
+    assert [r['pid'] for r in ps.heavy_processes(rows([]))] == [2]
+    assert [r['pid'] for r in ps.heavy_processes(rows(['--backend', 'pixal3d', '--ignore-pause']))] == []
 
 
 @windows_only

@@ -145,6 +145,54 @@ every profile entry point with fake selenium modules) and `test_monster_wrappers
 Config `allow_mixed_sizes` (only the monster multi-view wrapper sets it) lets `validate_views` accept images of different
 pixel sizes; the plan and record then carry `input_resolutions`. Hyper3D's acceptance of mixed sizes is unverified.
 
+### Multi-tab lane (2026-11-27, shipped inert: `hyper3d_parallel` = 1)
+
+Design, guarantees and what is not verified live: `LANE.md`. In short: the Queue setting `hyper3d_parallel` (1 to 10, default 1)
+says how many Hyper3D modules may be in flight. With 1 nothing changes (the serial path above). Above 1 the convert worker passes
+`--hyper3d-lane` to `convert_job.py`, which queues each Hyper3D module for the lane and waits (exit 5, WAITING); `lane.py` runs ONE
+Firefox window with one tab per module (same steps and guards as `submit` + `collect`, every tab under its own `.record.lock`), a
+tab closes when its module is exported, the window stays open while there is work, and `convert_job.py` reduces each exported
+module as before. One upload form at a time (`config.json` `lane_submit_slots` 1); one download at a time.
+
+Code touched in the serial path: `SeleniumRodin.export_glb` is now `export_begin` + `export_poll` (same statements, same order).
+
+**First run with a value above 1: supervised, with the user at the PC** (nothing here has clicked on the live site yet):
+
+1. Deploy the code with the setting still at 1: Queue tab, services, **Restart** the convert worker (`convert`). The manager sees a
+   worker older than `convert_queue.py`, so it stops it through the conversion hold + drain (its messages say so); a
+   `convert_job.py` in flight finishes its module first. Let one module convert serially and check it as usual.
+2. The preview app must know the setting to save it: restart the app once (see `tools/preview/v2/CUTOVER.md`), or add
+   `"hyper3d_parallel": 2` to `.codex_jobs/_app/settings.json` by hand (the worker and the lane read the file themselves, every
+   loop; the app keeps a key it does not know).
+3. Conversions must be allowed to run while you watch: Queue mode **Run everything now** (in Auto the conversions pause while you
+   are at the PC, and the lane leaves after 60 s of a closed gate).
+4. Set **Hyper3D tabs at once** to **2** and save. No restart: the worker picks it up at its next loop, queues up to 4 modules and
+   starts the lane.
+5. Watch:
+   - `python tools/hyper3d_pipeline/lane.py status` (or `.codex_jobs/_batch/hyper3d_lane/status.json`): `alive`, the tabs and
+     their phases; `hyper3d_lane/events.log` (`TAB open`, `TAB closed <rid>: exported`, `WINDOW opened`); `lane.log` for a traceback.
+   - The Firefox window: one window; a blank home tab plus one tab per module; the second module's tab reaches the workspace page
+     only after the first has its model URL.
+   - Per module (`models/<set>/<job>/<race>/<module>/`): `before_submit.png` shows THAT module's four views, `after_submit.png` /
+     `geometry_preview.png` show a model of that design (two modules must never share a `model_url`), `events.jsonl` has the same
+     sequence as a serial module, `before_geometry.png` + `observed_cost_geometry` read `0.5 Credits`, `glb_*.glb` and
+     `downloads/` are in the module's own folder.
+   - The wallet: 0.5 credits per exported module, no more.
+   - `convert_events.log`: `WAITING <job>` when a job is queued, then the job is taken again and reduced (or handed to Colab CPU).
+6. Stop at once (step 7) when a result says `failed` with `not on this module's tab`, `already bound to`, `needs review`, a
+   cost mismatch, or when a screenshot shows another module's images. A `failed` tab never clicked anything it should not have:
+   the guards stop BEFORE a click; the record and `events.jsonl` say how far it got.
+7. Roll back: set **Hyper3D tabs at once** back to **1**. The worker queues nothing new from its next loop; a lane that is still
+   alive finishes what is queued, one tab at a time. To stop sooner: Queue mode **Pause conversions** (no click from that moment;
+   the lane closes its window within about a minute, later for a tab that waits for its model URL or a download) or
+   `python tools/hyper3d_pipeline/lane.py stop` (no new tab; the open tabs run to their end). With the setting at 1 and no lane
+   alive, the serial path withdraws each leftover request and continues that module itself (a submitted one with `collect`, never
+   a second submit). Killing the lane process is safe for the records (they resume with collect) but may leave Firefox open:
+   close that window by hand before anything else uses the Hyper3D profile.
+
+Tests (fakes only): `test_lane.py` here (needs selenium importable for the neighbours, see "Unit tests" below: system python with
+`PYTHONPATH=<hyper3d venv>/Lib/site-packages`), `tools/tripo_pipeline/test_convert_job_lane.py`, `tools/test_convert_queue_lane.py`.
+
 ### Credit costs and the 0.5-credit configuration (2026-10-22)
 
 Gen-2.5 Generate hover, read live per effort: Extreme-Low / Low / Medium **Free Preview**, High **0.5**, Extreme-High **1**.

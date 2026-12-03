@@ -101,7 +101,7 @@ FAKE = textwrap.dedent('''
         time.sleep(0.05)
 ''')
 SCRIPTS = {'supervisor': 'tools/pipeline_supervisor.py', 'views': 'tools/view_batch.py', 'convert': 'tools/convert_queue.py',
-           'convert_job': 'tools/tripo_pipeline/convert_job.py'}
+           'convert_job': 'tools/tripo_pipeline/convert_job.py', 'colab': 'tools/pixal3d_colab_pipeline/colab_manager.py'}
 VIEWS_ONLY = {'services': {'supervisor': False, 'views': True, 'convert': False}}
 CONVERT_ONLY = {'services': {'supervisor': False, 'views': False, 'convert': True}}
 
@@ -149,7 +149,7 @@ class TempRoot(unittest.TestCase):
     def spawn(self, name, *extra):
         """Start a fake the way a user would by hand (relative script, cwd = root): adoptable, not started by the manager."""
         args = {'supervisor': ['run'], 'views': ['run', '--parallel', '8'], 'convert': ['--sets-file', 'x.txt', '--worker', '1'],
-                'convert_job': ['job--abc']}[name]
+                'convert_job': ['job--abc'], 'colab': ['run']}[name]
         popen = subprocess.Popen([sys.executable, SCRIPTS[name], *args, *extra], cwd=str(self.root),
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.popens.append(popen)
@@ -221,7 +221,7 @@ class SettingsTest(TempRoot):
         self.assertEqual(loaded['layer_workers_present'], 1)          # invalid -> default
         self.assertEqual(loaded['view_parallel'], 8)
         self.assertEqual(loaded['tripo'], 'off')
-        self.assertEqual(loaded['services'], {'supervisor': True, 'views': False, 'convert': False})   # invalid flag: off, never a start (F16)
+        self.assertEqual(loaded['services'], {'supervisor': True, 'views': False, 'convert': False, 'colab': False})   # invalid flag: off, never a start (F16)
         self.assertTrue(any('services.views' in p for p in settings.health(self.root)['problems']))
         self.assertEqual(loaded['allowed_hosts'], [])                  # one bad entry invalidates the list
         self.assertNotIn('extra', loaded)
@@ -232,14 +232,53 @@ class SettingsTest(TempRoot):
         settings.path(self.root).write_text(json.dumps({'future_key': {'a': 1}, 'services': {'views': False}}), encoding='utf-8')
         saved = settings.save(self.root, {'view_parallel': 4, 'services': {'convert': False}, 'allowed_hosts': ['x.ts.net', 'x.ts.net', '[::1]']})
         self.assertEqual(saved['view_parallel'], 4)
-        self.assertEqual(saved['services'], {'supervisor': True, 'views': False, 'convert': False})
+        self.assertEqual(saved['services'], {'supervisor': True, 'views': False, 'convert': False, 'colab': False})
         self.assertEqual(saved['allowed_hosts'], ['x.ts.net', '[::1]'])
         raw = json.loads(settings.path(self.root).read_text(encoding='utf-8'))
         self.assertEqual(raw['future_key'], {'a': 1})
         self.assertEqual(list(settings.path(self.root).parent.glob('settings.json.*')), [])   # no temp files left
 
-    def test_the_tripo_setting_takes_the_four_backend_modes(self):
-        self.assertEqual(settings.TRIPO_MODES, ('off', 'auto', 'pixal3d', 'auto_pixal3d'))
+    def test_the_colab_service_flag_defaults_off_and_is_accepted_like_the_others(self):
+        self.assertEqual(settings.SERVICE_NAMES, ('supervisor', 'views', 'convert', 'colab'))
+        self.assertEqual(settings.DEFAULTS['services'], {'supervisor': True, 'views': True, 'convert': True, 'colab': False})
+        self.assertFalse(settings.load(self.root)['services']['colab'])                  # nothing starts until the user enables it
+        self.assertTrue(settings.save(self.root, {'services': {'colab': True}})['services']['colab'])
+        self.assertFalse(settings.save(self.root, {'services': {'colab': False}})['services']['colab'])
+        with self.assertRaises(settings.SettingsError):
+            settings.save(self.root, {'services': {'colab': 'yes'}})
+        with self.assertRaises(settings.SettingsError) as raised:
+            settings.save(self.root, {'services': {'colabs': True}})                      # an unknown service is still refused
+        self.assertIn('unknown service', raised.exception.problems[0])
+        settings.path(self.root).write_text(json.dumps({'services': {'colab': 'maybe'}}), encoding='utf-8')
+        self.assertFalse(settings.load(self.root)['services']['colab'])                  # an invalid flag never starts a service
+
+    def test_the_colab_downloads_and_max_instances_settings(self):
+        self.assertEqual((settings.DEFAULTS['colab_downloads'], settings.DEFAULTS['colab_max_instances']), (False, 2))
+        self.assertEqual(settings.INT_RANGES['colab_max_instances'], (1, 32))
+        saved = settings.save(self.root, {'colab_downloads': True, 'colab_max_instances': 32})
+        self.assertEqual((saved['colab_downloads'], saved['colab_max_instances']), (True, 32))
+        self.assertEqual(settings.save(self.root, {'colab_max_instances': 1})['colab_max_instances'], 1)
+        for patch in ({'colab_max_instances': 0}, {'colab_max_instances': 33}, {'colab_max_instances': '4'}, {'colab_max_instances': True},
+                      {'colab_downloads': 'yes'}, {'colab_downloads': 1}):
+            with self.subTest(patch=patch), self.assertRaises(settings.SettingsError):
+                settings.save(self.root, patch)
+        settings.path(self.root).write_text(json.dumps({'colab_downloads': 'yes', 'colab_max_instances': 99}), encoding='utf-8')
+        loaded = settings.load(self.root)
+        self.assertEqual((loaded['colab_downloads'], loaded['colab_max_instances']), (False, 2))      # invalid values take their defaults
+        self.assertEqual(len(settings.health(self.root)['problems']), 2)
+
+    def test_the_colab_cpu_batching_settings(self):
+        self.assertEqual((settings.DEFAULTS['colab_cpu_min_batch'], settings.DEFAULTS['colab_cpu_max_wait_min']), (8, 180))
+        saved = settings.save(self.root, {'colab_cpu_min_batch': 50, 'colab_cpu_max_wait_min': 0})
+        self.assertEqual((saved['colab_cpu_min_batch'], saved['colab_cpu_max_wait_min']), (50, 0))
+        self.assertEqual(settings.save(self.root, {'colab_cpu_min_batch': 1})['colab_cpu_min_batch'], 1)
+        for patch in ({'colab_cpu_min_batch': 0}, {'colab_cpu_min_batch': 51}, {'colab_cpu_min_batch': '8'}, {'colab_cpu_min_batch': True},
+                      {'colab_cpu_max_wait_min': -1}, {'colab_cpu_max_wait_min': 1441}, {'colab_cpu_max_wait_min': 1.5}):
+            with self.subTest(patch=patch), self.assertRaises(settings.SettingsError):
+                settings.save(self.root, patch)
+
+    def test_the_tripo_setting_takes_the_five_backend_modes(self):
+        self.assertEqual(settings.TRIPO_MODES, ('off', 'auto', 'pixal3d', 'auto_pixal3d', 'pixal3d_colab'))
         self.assertEqual(settings.DEFAULTS['tripo'], 'off')
         for mode in settings.TRIPO_MODES:
             self.assertEqual(settings.save(self.root, {'tripo': mode})['tripo'], mode)
@@ -247,7 +286,7 @@ class SettingsTest(TempRoot):
         with self.assertRaises(settings.SettingsError) as raised:
             settings.save(self.root, {'tripo': 'pixal'})
         self.assertIn('pixal3d', raised.exception.problems[0])
-        self.assertEqual(settings.load(self.root)['tripo'], 'auto_pixal3d')            # the bad patch wrote nothing
+        self.assertEqual(settings.load(self.root)['tripo'], 'pixal3d_colab')           # the bad patch wrote nothing (the last mode saved)
         settings.path(self.root).write_text(json.dumps({'tripo': 'sometimes'}), encoding='utf-8')
         self.assertEqual(settings.load(self.root)['tripo'], 'off')                     # an unknown value in the file still means off
 
@@ -571,6 +610,35 @@ class RunEstimateTest(TempRoot):
         self.assertEqual((out['total']['pixal3d_modules'], out['total']['pixal3d_seconds']), (5, 5 * seconds))
         self.assertEqual((out['costs']['pixal3d_per_module'], out['costs']['pixal3d_seconds_per_module']), (0, seconds))
 
+    def test_tripo_pixal3d_colab_prices_every_module_in_compute_units_not_credits(self):
+        self.fill()
+        self.stage('processing_views', 's', 'ccc333', modules=(('human_male', 'outfit'), ('elf_male', 'outfit')))
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'config.json'
+            with mock.patch.object(self.est, 'COLAB_CONFIG', config):
+                self.assertEqual(self.est.colab_params(), {'seconds': 207, 'cu': 0.13, 'instances': 2})    # no config: the named constants
+                config.write_text(json.dumps({'max_instances': 9}))
+                settings.save(self.root, {'colab_max_instances': 3})                        # the Queue setting wins over the config file
+                out = self.estimate(self.credits_of('pixal3d_colab', tripo=None, hyper=5))
+                self.assertIsNone(out['error'])
+                self.assertEqual(out['tripo_mode'], 'pixal3d_colab')
+                self.assertTrue(out['tripo_balance_known'])                                 # no Tripo balance is needed
+                self.assertEqual((out['ready']['modules'], out['ready']['tripo_modules'], out['ready']['hyper3d_modules'], out['ready']['pixal3d_modules']),
+                                 (3, 0, None, 0))
+                self.assertEqual((out['ready']['colab_modules'], out['ready']['colab_compute_units'], out['ready']['colab_seconds']), (3, 0.39, 207))
+                self.assertEqual((out['coming']['colab_modules'], out['coming']['colab_compute_units'], out['coming']['colab_seconds']), (2, 0.26, 138))
+                self.assertEqual((out['ready']['credits'], out['coming']['credits'], out['total']['credits']), (0, 0, 0))     # no Tripo / Hyper3D credits
+                self.assertEqual((out['total']['colab_modules'], out['total']['colab_compute_units'], out['total']['colab_seconds']), (5, 0.65, 345))
+                self.assertIn('not included', out['total']['colab_download'])               # the download time is unknown, and says so
+                self.assertEqual((out['costs']['colab_cu_per_module'], out['costs']['colab_seconds_per_module'], out['costs']['colab_instances']),
+                                 (0.13, 207, 3))
+                settings.save(self.root, {'colab_max_instances': 1})
+                self.assertEqual(self.est.get(self.root, self.credits_of('pixal3d_colab'), wait=True)['total']['colab_seconds'], 5 * 207)   # a change shows at once
+                config.write_text(json.dumps({'max_instances': 0, 'cu_per_module': 0.2, 'time_estimate_s': 'soon'}))
+                self.assertEqual(self.est.colab_params(), {'seconds': 207, 'cu': 0.2, 'instances': 2})     # unusable numbers fall back one by one
+        other = self.estimate(self.credits_of('pixal3d', tripo=None, hyper=5))
+        self.assertEqual((other['total']['colab_modules'], other['total']['colab_compute_units']), (0, None))      # other modes carry no Colab figures
+
     def test_pixal3d_time_comes_from_the_config_when_it_has_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / 'config.json'
@@ -731,7 +799,8 @@ class CreditsTest(TempRoot):
             self.assertEqual(state['mode'], mode)
             texts[mode] = state['text']
         self.assertEqual(texts, {'off': 'off (no credits this month)', 'auto': 'on (Tripo first, then Hyper3D)',
-                                 'pixal3d': 'Pixal3D only (local, free; Tripo is not used)', 'auto_pixal3d': 'on (Tripo first, then Pixal3D)'})
+                                 'pixal3d': 'Pixal3D only (local, free; Tripo is not used)', 'auto_pixal3d': 'on (Tripo first, then Pixal3D)',
+                                 'pixal3d_colab': 'Pixal3D on Colab (L4, uses compute units)'})
 
     def test_check_tripo_runs_node_only_when_nothing_uses_the_profile(self):
         calls = []
@@ -872,7 +941,7 @@ class ServicesTest(TempRoot):
                                        '--worker', '1', '--no-tripo'])
         base = ['-X', 'utf8', '-u', 'tools/convert_queue.py', '--sets-file', '.codex_jobs/_batch/convert_sets.txt', '--worker', '1']
         for mode, flags in (('off', ['--no-tripo']), ('auto', []), ('pixal3d', ['--backend', 'pixal3d']),
-                            ('auto_pixal3d', ['--fallback', 'pixal3d'])):
+                            ('auto_pixal3d', ['--fallback', 'pixal3d']), ('pixal3d_colab', ['--backend', 'pixal3d_colab'])):
             self.assertEqual(services.SERVICES['convert'].command({**cfg, 'tripo': mode})[1:], base + flags, mode)
         self.assertNotIn('--no-tripo', services.SERVICES['convert'].command({**cfg, 'tripo': 'auto'}))
 
@@ -887,6 +956,89 @@ class ServicesTest(TempRoot):
         self.assertIsNone(services._tripo_differs(services.SERVICES['views'], cfg, cmdlines['off']))
         self.assertEqual(services.backend_flags(['x', '--backend=pixal3d', '--worker', '1']), ['--backend', 'pixal3d'])   # argparse's `=` form
         self.assertFalse(services._tripo_differs(convert, {**cfg, 'tripo': 'pixal3d'}, cmdlines['pixal3d'] + ['--poll', '60']))   # other flags are not backend policy
+        self.assertTrue(services._tripo_differs(convert, {**cfg, 'tripo': 'pixal3d_colab'}, cmdlines['pixal3d']))      # pixal3d -> pixal3d_colab restarts the worker
+        self.assertTrue(services._tripo_differs(convert, {**cfg, 'tripo': 'pixal3d'}, cmdlines['pixal3d_colab']))
+        self.assertEqual(services.backend_flags(cmdlines['pixal3d_colab']), ['--backend', 'pixal3d_colab'])
+
+    def test_the_colab_manager_is_the_fourth_service_off_by_default(self):
+        colab = services.SERVICES['colab']
+        self.assertEqual(list(services.SERVICES), ['supervisor', 'views', 'convert', 'colab'])
+        self.assertEqual((colab.script, colab.subcommand, colab.events_log, colab.log_stems, colab.lock_file),
+                         ('tools/pixal3d_colab_pipeline/colab_manager.py', 'run', 'colab_events.log', ('colab_win',), 'colab_manager.lock'))
+        cfg = settings.load(self.root)
+        self.assertEqual(colab.command(cfg)[1:], ['-X', 'utf8', '-u', 'tools/pixal3d_colab_pipeline/colab_manager.py', 'run'])
+        self.assertEqual(colab.command({**cfg, 'tripo': 'pixal3d_colab'}), colab.command(cfg))   # the manager reads the backend setting itself
+        status = services.status_one(self.root, colab, cfg)
+        self.assertEqual((status['name'], status['enabled'], status['state'], status['command_differs']), ('colab', False, 'stopped', None))
+        self.assertFalse(services.status_one(self.root, colab, {'services': {'supervisor': True}, 'tripo': 'off', 'view_parallel': 8})['enabled'])   # a missing flag = its default
+        with self.assertRaises(services.ServiceError):
+            services.Service('other', 'tools/x.py').command(cfg)
+
+    def test_identify_matches_only_this_checkouts_colab_manager_run(self):
+        colab, py = services.SERVICES['colab'], sys.executable
+        root = str(self.root)
+        cwd = root
+        self.assertEqual(services.identify(root, colab, [py, '-X', 'utf8', '-u', 'tools/pixal3d_colab_pipeline/colab_manager.py', 'run'], cwd), 'match')
+        for cmd in ([py, 'tools/pixal3d_colab_pipeline/colab_manager.py', 'stop-instances'],       # the one-shot ops are not the daemon
+                    [py, 'tools/pixal3d_colab_pipeline/colab_manager.py', 'status'],
+                    [py, 'tools/pixal3d_colab_pipeline/colab_manager.py', 'build-cache'],
+                    [py, 'tools/pixal3d_colab_pipeline/colab_manager.py', 'run', '--help'],
+                    [py, '-m', 'colab_manager', 'run'],
+                    [py, 'tools/pixal3d_colab_pipeline/colab_backend.py', 'run']):
+            self.assertIsNone(services.identify(root, colab, cmd, cwd), cmd)
+        self.assertIsNone(services.identify(root, colab, [py, 'tools/pixal3d_colab_pipeline/colab_manager.py', 'run'], str(self.root.parent)))   # another checkout
+        self.assertEqual(services.identify(root, colab, [py, 'tools/pixal3d_colab_pipeline/colab_manager.py', 'run'], None), 'unverified')
+
+    def test_a_disabled_colab_service_is_never_started_and_an_enabled_one_is_adopted_or_started(self):
+        events = self.tick(services={'supervisor': False, 'views': False, 'convert': False})['events']
+        self.assertEqual(events, [])
+        self.assertEqual(self.running('colab'), [])
+        events = self.tick(services={'supervisor': False, 'views': False, 'convert': False, 'colab': True})['events']
+        self.assertTrue(any(e.startswith('colab: started pid') for e in events), events)       # no supervisor tick needed (unlike the convert worker)
+        self.wait_for(lambda: self.running('colab'), what='the colab manager to run')
+        self.assertEqual(json.loads((self.root / '.codex_jobs/_app/fake_colab_manager.args').read_text()), ['run'])
+        self.assertTrue((self.root / '.codex_jobs/_batch/colab_win.out.log').exists())
+        self.assertEqual(services.status(self.root, settings={**settings.load(self.root), 'services': {'colab': True}})['services']['colab']['state'], 'running')
+        self.assertEqual(self.tick(services={'supervisor': False, 'views': False, 'convert': False, 'colab': True})['events'], [])   # once only
+
+    def test_the_colab_manager_is_asked_to_leave_first_and_terminated_only_after_the_grace(self):
+        self.spawn('colab')
+        self.tick(services={'supervisor': False, 'views': False, 'convert': False, 'colab': True})
+        cfg = {**settings.load(self.root), 'services': {'colab': True}}
+        out = services.stop(self.root, 'colab', wait=0.3, settings=cfg)
+        self.assertEqual((out['ok'], out['pending']), (True, True), out)                    # the fake ignores colab_manager.stop: still pending
+        self.assertTrue(services.colab_stop_path(self.root).exists())                       # the graceful request
+        self.assertEqual(len(self.running('colab')), 1)
+        self.assertEqual(out['status']['state'], 'stopping')
+        rec = self.rec('colab')
+        inst = self.running('colab')[0]
+        gone, note = services._colab_stop_step(self.root, services.SERVICES['colab'], inst, rec, rec['stop_requested'] + 5)
+        self.assertFalse(gone)                                                                # inside the grace
+        self.assertIn('waiting', note)
+        gone, note = services._colab_stop_step(self.root, services.SERVICES['colab'], inst, rec, rec['stop_requested'] + services.COLAB_STOP_GRACE + 1)
+        self.assertTrue(gone)                                                                 # past the grace: terminated by its verified handle
+        self.wait_for(lambda: not self.running('colab'), what='the manager to be terminated')
+        self.assertFalse(services.colab_stop_path(self.root).exists())
+        stale = services.colab_stop_path(self.root)
+        stale.write_text('old')
+        with mock.patch.object(services.subprocess, 'Popen', mock.Mock(side_effect=OSError('no spawn'))):
+            with self.assertRaises(OSError):
+                services._spawn(self.root, services.SERVICES['colab'], settings.load(self.root))
+        self.assertFalse(stale.exists())                                                      # a stale stop request never reaches a new manager
+
+    def test_stopping_the_colab_service_stops_only_the_manager_process(self):
+        self.spawn('colab')
+        self.tick(services={'supervisor': False, 'views': False, 'convert': False, 'colab': True})
+        self.assertEqual(len(self.running('colab')), 1)
+        with mock.patch.object(services, 'COLAB_STOP_GRACE', 0.0):                           # no grace: the fake does not know the stop file
+            out = services.stop(self.root, 'colab', wait=10.0, settings={**settings.load(self.root), 'services': {'colab': True}})
+        self.assertEqual((out['ok'], out['pending']), (True, False), out)
+        self.assertFalse(services.colab_stop_path(self.root).exists())
+        self.assertIn('Colab runtimes keep running', out['message'])
+        self.assertEqual(self.running('colab'), [])
+        self.assertTrue(self.rec('colab')['user_stopped'])
+        self.tick(services={'supervisor': False, 'views': False, 'convert': False, 'colab': True})
+        self.assertEqual(self.running('colab'), [])                                         # a deliberate stop is not restarted
 
     def test_spawn_is_detached_with_utf8_and_appended_logs(self):
         seen = {}
@@ -1532,6 +1684,155 @@ class ConvertQueueStopFileTest(unittest.TestCase):
         with mock.patch.object(self.cq, 'STOP_NAP', 0.1):
             self.real_nap(0.3)
         self.assertGreaterEqual(time.time() - started, 0.25)
+
+
+class ColabStatusTest(TempRoot):
+    """colab_status.py: the Queue tab's Colab section reads `.codex_jobs/_batch/colab_status.json` (written by the manager) without ever failing."""
+
+    def setUp(self):
+        super().setUp()
+        import colab_status
+        self.cs = colab_status
+
+    def write(self, data, raw=None):
+        self.cs.status_path(self.root).write_text(raw if raw is not None else json.dumps(data), encoding='utf-8')
+
+    def full(self, now):
+        def iso(ago):
+            return datetime.fromtimestamp(now - ago).isoformat(timespec='seconds')
+        return {'updated_at': iso(5), 'pid': 4321, 'mode': 'active', 'paused_reason': None, 'balance': 594.2, 'rate_hourly': 2.33, 'cu_reserve': 50,
+                'instances': [{'name': 'p3dc-1', 'gpu': 'L4', 'state': 'busy', 'qid': 'magic_leather_08__abc123def456__dwarf_male__body_armor__s42',
+                               'since': iso(600), 'heartbeat_at': iso(20), 'jobs_done': 3},
+                              {'name': 'p3dc-2', 'gpu': 'L4', 'state': 'idle', 'qid': None, 'since': iso(900), 'heartbeat_at': iso(400), 'jobs_done': 0},
+                              {'name': 'p3dc-3', 'gpu': 'L4', 'state': 'stopping', 'heartbeat_at': iso(900), 'jobs_done': 1}],
+                'backlog': {'staged': 0, 'queued': 4, 'generating': 1, 'generated': 2, 'downloading': 1, 'failed': 1},
+                'downloads': {'active': [{'qid': 'a__b__c__d__s1', 'bytes': 13250000, 'total': 53000000}, {'qid': 'x', 'bytes': 5}],
+                              'window': '01:00-07:00', 'bwlimit': '500k', 'enabled': False, 'waiting': 2},
+                'setting': 'pixal3d_colab', 'max_instances': 32, 'orphans': ['old__q', 7],
+                'capacity_backoff_until': iso(-90),
+                'events': [{'at': iso(i), 'event': 'SUBMIT', 'detail': f'module {i}'} for i in range(15, 0, -1)]}
+
+    def test_a_missing_file_says_the_manager_never_ran(self):
+        out = self.cs.read(self.root)
+        self.assertEqual((out['file'], out['manager'], out['error'], out['instances'], out['updated_at']), ('missing', 'not running', None, [], None))
+        self.assertEqual(out['backlog'], {k: 0 for k in self.cs.BACKLOG_KEYS})
+        self.assertFalse(self.cs.view(self.root, {}, settings.defaults())['show'])                      # no file and the service is off: no section
+        self.assertTrue(self.cs.view(self.root, {}, {**settings.defaults(), 'services': {'colab': True}})['show'])   # the service is enabled: shown
+
+    def test_corrupt_or_partial_files_never_raise(self):
+        for raw in ('{"updated_at": "2026-11-26T1', '[1, 2]', '', 'null', '\x00\x01'):
+            self.write(None, raw=raw)
+            out = self.cs.read(self.root)
+            self.assertEqual((out['file'], out['manager']), ('corrupt', 'not running'), raw)
+            self.assertTrue(out['error'])
+            self.assertTrue(self.cs.view(self.root, {}, settings.defaults())['show'])                  # a file exists: shown, with the error
+        now = time.time()
+        # wrong types everywhere: every field is dropped to None / 0 / [] and the rest survives
+        self.write({'updated_at': datetime.fromtimestamp(now - 3).isoformat(), 'mode': 5, 'balance': 'lots', 'rate_hourly': True, 'instances': 'two',
+                    'backlog': {'queued': '4', 'generating': 2, 'failed': -1}, 'downloads': {'active': [None, 'x', {'qid': 'q', 'bytes': 'a', 'total': 0}], 'window': 7},
+                    'events': ['x', {'event': 'START'}], 'capacity_backoff_until': 'soon', 'pid': 'x'})
+        out = self.cs.read(self.root, now)
+        self.assertEqual((out['file'], out['manager']), ('ok', 'running'))
+        self.assertEqual((out['mode'], out['balance'], out['rate_hourly'], out['instances'], out['pid']), ('5', None, None, [], None))
+        self.assertEqual(out['backlog'], {'staged': 0, 'queued': 0, 'generating': 2, 'generated': 0, 'downloading': 0, 'failed': 0})
+        self.assertEqual(out['downloads']['active'], [{'qid': 'q', 'bytes': None, 'total': None, 'percent': None}])
+        self.assertEqual((out['downloads']['window'], out['capacity_backoff_s']), ('7', None))
+        self.assertEqual([(e['event'], e['detail']) for e in out['events']], [('START', None)])
+        self.write({'instances': [None, 3, {'name': 'p3dc-9'}]})                                          # no updated_at at all: not a running manager
+        out = self.cs.read(self.root, now)
+        self.assertEqual((out['manager'], out['age_s']), ('stale', None))
+        self.assertEqual([(i['name'], i['state'], i['stale'], i['module']) for i in out['instances']], [('p3dc-9', 'unknown', True, None)])
+
+    def test_a_full_status_is_normalised_with_ages_and_the_stale_flags(self):
+        now = time.time()
+        self.write(self.full(now))
+        out = self.cs.read(self.root, now)
+        self.assertEqual((out['file'], out['manager'], out['mode'], out['pid']), ('ok', 'running', 'active', 4321))
+        self.assertEqual((out['balance'], out['rate_hourly'], out['cu_reserve']), (594.2, 2.33, 50))
+        self.assertEqual(out['backlog'], {'staged': 0, 'queued': 4, 'generating': 1, 'generated': 2, 'downloading': 1, 'failed': 1})
+        busy, idle, stopping = out['instances']
+        self.assertEqual((busy['module'], busy['set'], busy['stale'], busy['jobs_done']), ('dwarf_male/body_armor', 'magic_leather_08', False, 3))
+        self.assertAlmostEqual(busy['heartbeat_age_s'], 20, delta=2)
+        self.assertEqual((idle['stale'], stopping['stale']), (True, False))                               # 400 s without a heartbeat is stale; a stopping runtime is quiet on purpose
+        self.assertEqual([(d['qid'], d['percent']) for d in out['downloads']['active']], [('a__b__c__d__s1', 25.0), ('x', None)])
+        self.assertEqual((out['downloads']['window'], out['downloads']['bwlimit']), ('01:00-07:00', '500k'))
+        self.assertEqual((out['downloads']['enabled'], out['downloads']['waiting']), (False, 2))                 # deferred on purpose
+        self.assertEqual((out['setting'], out['max_instances'], out['orphans']), ('pixal3d_colab', 32, ['old__q']))
+        self.assertEqual(out['instance_states'], {'busy': 1, 'idle': 1, 'stopping': 1, 'stale': 1})
+        self.assertAlmostEqual(out['capacity_backoff_s'], 90, delta=2)
+        self.assertEqual(len(out['events']), self.cs.EVENT_LIMIT)
+        self.assertEqual(out['events'][-1]['detail'], 'module 1')                                         # the NEWEST ten
+        later = self.cs.read(self.root, now + 600)
+        self.assertEqual((later['manager'], later['capacity_backoff_s']), ('stale', None))                # no update for 10 minutes: the manager is gone
+        self.assertTrue(all(i['stale'] for i in later['instances'][:2]))
+
+    def test_a_large_fleet_and_an_older_manager_without_the_download_fields(self):
+        now = time.time()
+        beat = datetime.fromtimestamp(now - 10).isoformat(timespec='seconds')
+        self.write({'updated_at': beat, 'mode': 'active', 'last_error_ignored': 1,
+                    'instances': [{'name': f'p3dc-{n}', 'gpu': 'L4', 'state': 'busy' if n % 3 else 'idle', 'heartbeat_at': beat, 'jobs_done': n,
+                                   'last_error': 'bootstrap failed' if n == 5 else None} for n in range(1, 33)]})
+        out = self.cs.read(self.root, now)
+        self.assertEqual(len(out['instances']), 32)
+        self.assertEqual(out['instance_states'], {'busy': 22, 'idle': 10})
+        self.assertEqual(out['instances'][4]['last_error'], 'bootstrap failed')
+        self.assertEqual((out['downloads']['enabled'], out['downloads']['waiting'], out['max_instances'], out['orphans']), (None, None, None, []))
+
+    def test_the_view_adds_show_the_service_flag_and_the_stop_state(self):
+        self.write(self.full(time.time()))
+        stopper = self.cs.StopInstances(self.root, run=lambda root: (0, 'stopped 2\n', ''))
+        view = self.cs.view(self.root, {'colab_stop': stopper}, {**settings.defaults(), 'tripo': 'pixal3d_colab'})
+        self.assertEqual((view['show'], view['service_enabled'], view['tripo_mode'], view['stop']['running']), (True, False, 'pixal3d_colab', False))
+        self.assertIsNone(self.cs.view(self.root, {}, settings.defaults())['stop'])
+
+    def test_stop_instances_runs_the_manager_one_shot_on_a_thread_once_at_a_time(self):
+        seen = []
+        gate = threading.Event()
+
+        def run(root):
+            seen.append(Path(root))
+            gate.wait(10)
+            return 0, 'stopped p3dc-1, p3dc-2\n', ''
+        stopper = self.cs.StopInstances(self.root, run=run)
+        self.assertEqual(stopper.request(), {'ok': True, 'status': 'running', 'pending': True})
+        busy = stopper.request()
+        self.assertEqual((busy['ok'], busy['status']), (False, 'busy'))
+        self.assertTrue(stopper.view()['running'])
+        gate.set()
+        self.wait_for(lambda: stopper.view()['last'], what='the stop to finish')
+        self.assertEqual(seen, [self.root])
+        last = stopper.view()['last']
+        self.assertEqual((last['status'], last['message']), ('ok', 'stopped p3dc-1, p3dc-2'))
+        failing = self.cs.StopInstances(self.root, run=lambda root: (1, '', 'colab: not logged in'))
+        failing.request()
+        self.wait_for(lambda: failing.view()['last'], what='the failing stop')
+        self.assertEqual((failing.view()['last']['status'], failing.view()['last']['exit']), ('error', 1))
+        self.assertIn('not logged in', failing.view()['last']['message'])
+        boom = self.cs.StopInstances(self.root, run=mock.Mock(side_effect=OSError('no colab')))
+        boom.request()
+        self.wait_for(lambda: boom.view()['last'], what='the crashing stop')
+        self.assertEqual(boom.view()['last']['status'], 'error')
+
+    def test_the_default_run_calls_stop_instances_of_the_manager_script_and_reports_a_missing_one(self):
+        script = self.root / self.cs.MANAGER_SCRIPT
+        script.unlink()                                                                                   # (TempRoot writes a fake service loop there)
+        self.assertEqual(self.cs._run_stop(self.root)[0], 127)                                            # a temp root without the manager script
+        script.write_text('import sys; print("args", sys.argv[1:])', encoding='utf-8')
+        code, out, _err = self.cs._run_stop(self.root)
+        self.assertEqual((code, out.strip()), (0, "args ['stop-instances']"))
+
+    def test_the_stop_op_needs_a_writer_server_and_the_runner(self):
+        import actions
+        stopper = self.cs.StopInstances(self.root, run=lambda root: (0, 'ok', ''))
+        self.assertIn('colab_stop_instances', actions.PIPELINE_OPS)
+        with self.assertRaises(guard.ReadOnly):
+            actions.pipeline_op(self.root, {'op': 'colab_stop_instances'}, {'read_only': True, 'colab_stop': stopper})
+        self.assertIsNone(stopper.thread)                                                                 # a read-only server starts nothing
+        with self.assertRaises(ValueError):
+            actions.pipeline_op(self.root, {'op': 'colab_stop_instances'}, {})
+        result = actions.pipeline_op(self.root, {'op': 'colab_stop_instances'}, {'colab_stop': stopper})
+        self.assertEqual((result['ok'], result['status']), (True, 'running'))
+        self.wait_for(lambda: stopper.view()['last'], what='the stop')
 
 
 class GateTransitionTest(TempRoot):

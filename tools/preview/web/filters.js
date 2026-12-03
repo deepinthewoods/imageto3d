@@ -1,8 +1,11 @@
 // Header filters (remembered in localStorage) and the grid size control. The filtered list of the active tab is
 // also what prev/next in a modal walk through, and what the tab counts show.
+// The Aligned tab has its own order (user 2026-12-02): Worst fit first (default; `card.fit.score`, the worst race's share of garment inside the
+// body at Amount 0, DESIGN_PHASE3.md K; sets without a score last, by name) or Name (the server's order).
 import { h, pretty, storage, $ } from './util.js';
 
-const DEFAULTS = { characters: true, monsters: true, race: '', kind: '', search: '' };
+const DEFAULTS = { characters: true, monsters: true, race: '', kind: '', search: '', alignedSort: 'worst' };
+const SORTS = [['worst', 'Worst fit first'], ['name', 'Name']];
 const KINDS = [['', 'All kinds'], ['outfit', 'Outfit'], ['armour', 'Armour'], ['monster', 'Monster'], ['legacy', 'Legacy']];
 const GRID_MAX = 14;
 
@@ -26,6 +29,13 @@ export function matches(card, f = filters) {
 
 export const applyFilters = cards => (cards || []).filter(card => matches(card));
 
+/** The order of a tab's (filtered) cards: the Aligned tab sorts worst fit first unless Name is chosen; every other tab keeps the server's order. */
+export function sortCards(tab, cards) {
+  if (tab !== 'aligned' || filters.alignedSort === 'name') return cards;
+  const score = card => (typeof card.fit?.score === 'number' ? card.fit.score : -1);
+  return [...cards].sort((a, b) => score(b) - score(a));      // stable: equal scores (and unscored sets) stay by name
+}
+
 function save() { storage.set('filters', filters); onChange(); }
 
 /** Build the filter row. `getRaces()` is read each time the race list is refreshed. */
@@ -42,11 +52,16 @@ export function mountFilters(container, changed) {
     oninput: e => { filters.search = e.target.value; save(); },
   });
   kindSelect.value = filters.kind;
+  const sortSelect = h('select', { class: 'filters-sort', title: 'Order of the Aligned tab', hidden: true,
+    onchange: e => { filters.alignedSort = e.target.value; save(); } }, SORTS.map(([value, label]) => h('option', { value, text: label })));
+  sortSelect.value = SORTS.some(([v]) => v === filters.alignedSort) ? filters.alignedSort : 'worst';
   const syncRace = () => { raceSelect.disabled = !filters.characters; };
   container.replaceChildren(checkbox('characters', 'Characters'), checkbox('monsters', 'Monsters'),
-    raceSelect, kindSelect, search);
+    raceSelect, kindSelect, search, sortSelect);
   syncRace();
   return {
+    /** The sort control is only shown on the Aligned tab. */
+    setTab(tab) { sortSelect.hidden = tab !== 'aligned'; },
     setRaces(races) {
       const keep = filters.race;
       // before the first state response the race list is empty: keep the stored race (offered as the only option) instead of clearing it

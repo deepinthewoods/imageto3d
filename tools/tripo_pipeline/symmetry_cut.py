@@ -39,6 +39,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import face_labels as fl  # noqa: E402
+import lod_levels  # noqa: E402
 import segment_first as sf  # noqa: E402
 import symmetry as sym  # noqa: E402
 from palette import Palette, ramp  # noqa: E402
@@ -824,7 +825,7 @@ def run_module(module_dir, out_dir, prep_dir, scan_json, levels=('0p4', '0p2', '
     mat_names = pal.material_names()
     outputs = {}
     for lv in levels:
-        frac = dict(LEVELS)[lv]
+        frac = lod_levels.fraction(lv)
         t0 = time.monotonic()
         pieces, rinfo = [], {}
         if pair is None:
@@ -976,7 +977,7 @@ def compute_metrics(M, mp, u, garment_role, outputs, cur, levels, pair_left, glb
             if pair_left is not None:   # the labelled LOD keeps the concept's one-sided gear: take the left from the pipeline's wearable (its mirrored copies)
                 left = pair_left
                 dwear, iw = cKDTree(wear_pts).query(cent[left], workers=WORKERS)
-                lab_cur[left] = np.where(dwear < 2 * dict(LEVELS)[lv] + 1e-3, wear_roles[iw], 0)
+                lab_cur[left] = np.where(dwear < 2 * lod_levels.fraction(lv) + 1e-3, wear_roles[iw], 0)
             ch = lab_cur != proto_lab
             flip = (lab_cur > 0) != (proto_lab > 0)
             role_only = ch & ~flip

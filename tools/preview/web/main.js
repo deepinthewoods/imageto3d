@@ -3,10 +3,10 @@
 import { onConflict } from './api.js';
 import { state, refresh, startPolling, subscribe } from './state.js';
 import { TAB_NAMES, isPlaceholder, isPage, PLACEHOLDERS, renderTabs, GROUPS } from './tabs.js';
-import { applyFilters, applySize, mountFilters, stepSize } from './filters.js';
+import { applyFilters, applySize, mountFilters, sortCards, stepSize } from './filters.js';
 import { renderGrid } from './cards.js';
 import { closeModal, initModal, isModalOpen, openModal } from './modal.js';
-import { runAction } from './actions.js';
+import { runAction, trashSet } from './actions.js';
 import { toast } from './toast.js';
 import { $, badge, pretty, shortcutKey, storage } from './util.js';
 import { showConcept } from './concept.js';
@@ -15,6 +15,7 @@ import { showModel3d } from './model3d.js';
 import { showAligned, showCompleted } from './aligned.js';
 import { mountMix } from './mix.js';
 import { mountQueue } from './queue.js';
+import { saveStashedPaint } from './paint_stash.js';
 import { showMonster3d } from './monster3d.js';
 import { showReview } from './review.js';
 import { drawChip } from './status.js';
@@ -34,7 +35,7 @@ let filterUi = null;
 let page = null;               // {tab, unmount} of the mounted Mix / Queue page
 
 const isMonster = card => card.type === 'monster' || card.kind === 'monster';
-const visible = tab => applyFilters(state.tabs[tab] || []);
+const visible = tab => sortCards(tab, applyFilters(state.tabs[tab] || []));      // (also the modal's < > order)
 
 // ---- base toggle (concept fronts over the race base) -------------------------------------------------------------
 let baseMode = storage.get('baseMode', 'under');
@@ -87,6 +88,7 @@ function render() {
   const counts = Object.fromEntries(TABS.filter(t => !isPlaceholder(t) && !isPage(t)).map(t => [t, visible(t).length]));
   renderTabs(active, counts, selectTab);
   filterUi?.setRaces(state.races);
+  filterUi?.setTab(active);
   statusLine();
   const grid = $('grid');
   const placeholder = $('placeholder');
@@ -115,8 +117,10 @@ function render() {
   renderGrid(grid, cards, active, {
     onOpen: card => openCard(card),
     // 3D / Aligned / Completed sets: every verb (approve, back to 3D, unapprove) needs what the modal shows (LODs, Amounts, rev), so a
-    // hover button only opens the modal
-    onAction: (card, verb) => monsterAction(card, verb, active, openCard) || (MODEL_TABS.includes(active) && card.id.startsWith('set:') ? openCard(card) : runAction(card, verb, { tab: active })),
+    // hover button only opens the modal. The exception is Trash (a claimed set of any stage, confirmed first: actions.js trashSet).
+    onAction: (card, verb) => monsterAction(card, verb, active, openCard)
+      || (verb === 'trash' && card.id.startsWith('set:') ? trashSet(card, active)
+        : MODEL_TABS.includes(active) && card.id.startsWith('set:') ? openCard(card) : runAction(card, verb, { tab: active })),
   });
   applySize();
 }
@@ -253,7 +257,8 @@ function init() {
   if (!TABS.includes(active)) active = 'concepts';
   subscribe(render);
   render();
-  refresh().then(() => {
+  refresh().then(async () => {
+    await saveStashedPaint().catch(() => {});    // paint whose save failed earlier (e.g. an app restart) is saved first, then the card opens
     if (!hash.id) return;
     const card = (state.tabs[active] || []).find(c => c.id === hash.id);
     if (card) { replaceNext = true; openCard(card); }

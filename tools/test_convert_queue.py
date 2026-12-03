@@ -715,5 +715,154 @@ class OwnerTests(Base):
             convert_list.read_namespace_strict(self.root)
 
 
+class ColabBackendTests(Base):
+    """`--backend pixal3d_colab` (tools/pixal3d_colab_pipeline/DESIGN.md): dispatch, exit 5 = WAITING, the readiness filter."""
+
+    def stage(self, modules=('outfit', 'body_armor')):
+        self.job.mkdir(parents=True, exist_ok=True)
+        (self.job / '.tripo-job.json').write_text(json.dumps({
+            'set': 'set_a', 'job_id': 'abc', 'modules': [{'race_gender': 'human_male', 'module': m} for m in modules]}))
+
+    def out(self, module, root=None):
+        return (root or self.root) / 'models' / 'set_a' / 'abc' / 'human_male' / module
+
+    def module(self, module, state=None, backend='pixal3d_colab', status='submitted', root=None):
+        """A module folder: a submission record of `backend` (None = no record) and colab_state.json `state`."""
+        out = self.out(module, root)
+        out.mkdir(parents=True, exist_ok=True)
+        if backend:
+            (out / 'studio_submission.json').write_text(json.dumps({'backend': backend, 'status': status}))
+        if state:
+            (out / 'colab_state.json').write_text(json.dumps({'qid': 'q', 'state': state}))
+
+    def run_colab(self, *argv, jobs=None):
+        with mock.patch.object(cq, 'read_tripo_balance', side_effect=AssertionError('the Tripo balance was read')):
+            if jobs is None:
+                cq.main(['--sets', 'set_a', '--poll', '1', '--backend', 'pixal3d_colab', *argv])
+            else:
+                with mock.patch.object(cq, 'next_job', side_effect=jobs):
+                    cq.main(['--sets', 'set_a', '--poll', '1', '--backend', 'pixal3d_colab', *argv])
+
+    def test_dispatch_is_the_bare_backend_flag_without_balance_or_paid_flags(self):
+        self.stop_on_nap(1)
+        self.run_colab(jobs=[(self.job, True), (None, False)])
+        self.assertEqual(self.converts, [['--backend', 'pixal3d_colab']])
+        self.assertTrue(any('CONVERTED set_a--abc' in l for l in self.events()), self.events())
+
+    def test_waiting_exit_is_not_a_failure(self):
+        self.code = 5
+        self.stop_on_nap(1)
+        self.run_colab(jobs=[(self.job, True), (None, False)])
+        events = self.events()
+        self.assertTrue(any('WAITING set_a--abc' in l for l in events), events)
+        self.assertFalse(any('FAILED' in l or 'CONVERTED' in l for l in events), events)
+        self.assertFalse((self.batch / 'convert_locks' / 'set_a--abc.fails').exists())
+
+    def test_a_real_failure_still_counts(self):
+        self.code = 1
+        self.stop_on_nap(1)
+        self.run_colab(jobs=[(self.job, True), (None, False)])
+        self.assertEqual((self.batch / 'convert_locks' / 'set_a--abc.fails').read_text(), '1')
+        self.assertTrue(any('FAILED set_a--abc: convert_job exit 1' in l for l in self.events()))
+
+    def test_a_waiting_job_is_not_picked_again_in_a_tight_loop(self):
+        """Without a readiness change the job (no submission record yet) stays a candidate: the cooldown alone keeps this worker off it."""
+        self.stage()
+        self.code = 5
+        self.stop_on_nap(2)
+        self.run_colab()
+        self.assertEqual(self.converts, [['--backend', 'pixal3d_colab']])               # one run, then it idled (the naps)
+        self.assertGreaterEqual(len(self.naps), 2)
+        self.assertEqual(sum('WAITING set_a--abc' in l for l in self.events()), 1)
+
+    def test_the_cooldown_ends(self):
+        self.stage()
+        def convert(job, args):
+            self.converts.append(list(args))
+            if len(self.converts) >= 2:
+                self.my_stop()
+            return 5
+        with mock.patch.object(cq, 'WAIT_COOLDOWN', -1), mock.patch.object(cq, 'convert', convert):   # over at the next loop
+            self.run_colab()
+        self.assertGreaterEqual(len(self.converts), 2)
+        self.assertTrue(all(c == ['--backend', 'pixal3d_colab'] for c in self.converts))
+
+    def test_the_worker_does_not_exit_idle_while_modules_wait_on_colab(self):
+        self.stage()
+        self.module('outfit', 'generating')
+        self.module('body_armor', 'queued')
+        self.stop_on_nap(3)
+        with mock.patch.object(cq.portable, 'process_running', lambda pattern: False):   # the view runner and every convert_job are gone
+            self.run_colab()
+        self.assertFalse(any('exiting' in l and 'IDLE' in l for l in self.events()), self.events())
+        self.assertEqual(self.converts, [])
+
+    def test_readiness_filter(self):
+        self.stage(('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'))
+        record = json.loads((self.job / '.tripo-job.json').read_text())
+        waiting = ('staged', 'queued', 'generating', 'generated', 'downloading')
+        for module, state in zip('abcde', waiting):
+            self.module(module, state)
+        self.module('f', 'downloaded', status='exported')
+        self.module('g', 'failed')
+        # h: no submission record at all
+        self.assertEqual({m: cq.colab_ready(self.out(m)) for m in 'abcdefgh'},
+                         {'a': False, 'b': False, 'c': False, 'd': False, 'e': False, 'f': True, 'g': True, 'h': True})
+        self.assertEqual(cq.free_modules(self.job, record, backend='pixal3d_colab'), (3, 0))
+        self.assertEqual(cq.free_modules(self.job, record), (8, 0))                      # the default semantics are unchanged
+
+    def test_modules_waiting_on_colab_do_not_make_a_job_a_candidate(self):
+        self.stage()
+        for state in ('staged', 'queued', 'generating', 'generated', 'downloading'):
+            self.module('outfit', state)
+            self.module('body_armor', state)
+            counts, why = cq.candidate(self.job, backend='pixal3d_colab')
+            self.assertIsNone(counts, state)
+            self.assertIn('Colab', why)
+            self.assertIsNotNone(cq.candidate(self.job)[0], state)                       # other backends still see them
+        self.module('body_armor', 'downloaded', status='exported')
+        self.assertEqual(cq.candidate(self.job, backend='pixal3d_colab')[0], (1, 0))
+
+    def test_a_reduced_module_and_a_locked_one_are_not_ready(self):
+        self.stage()
+        self.module('outfit', 'downloaded', status='exported')
+        self.module('body_armor', 'downloaded', status='exported')
+        record = json.loads((self.job / '.tripo-job.json').read_text())
+        record['module_conversion'] = {'human_male/outfit': {}}
+        (self.out('outfit') / 'reduced').mkdir()
+        (self.out('outfit') / 'reduced' / 'manifest.json').write_text('{}')
+        self.assertEqual(cq.free_modules(self.job, record, backend='pixal3d_colab'), (1, 0))
+        locks = self.root / 'models' / 'set_a' / 'abc' / '.module_locks'
+        locks.mkdir()
+        (locks / 'human_male__body_armor.lock').write_text(str(os.getpid()))
+        self.assertEqual(cq.free_modules(self.job, record, backend='pixal3d_colab'), (0, 1))
+
+    def test_a_record_of_another_backend_and_an_unsubmitted_module_are_ready(self):
+        self.module('outfit', backend='tripo')                                           # convert_job collects it with Tripo
+        self.assertTrue(cq.colab_ready(self.out('outfit')))
+        self.assertTrue(cq.colab_ready(self.out('body_armor')))                          # nothing there: convert_job submits it
+        self.module('body_armor')                                                        # a Colab record without a readable state
+        self.assertFalse(cq.colab_ready(self.out('body_armor')))
+        (self.out('body_armor') / 'studio_submission.json').write_text('{broken')
+        self.assertFalse(cq.colab_ready(self.out('body_armor')))                         # an unreadable record is left alone
+
+    def test_job_eligible_takes_the_backend_and_keeps_the_default(self):
+        self.stage()
+        self.module('outfit', 'generating')
+        self.module('body_armor', 'queued')
+        self.assertTrue(cq.job_eligible(self.root, 'set_a--abc')[0])
+        ok, why = cq.job_eligible(self.root, 'set_a--abc', backend='pixal3d_colab')
+        self.assertFalse(ok)
+        self.assertIn('Colab', why)
+        self.module('outfit', 'downloaded', status='exported')
+        self.assertTrue(cq.job_eligible(self.root, 'set_a--abc', backend='pixal3d_colab')[0])
+
+    def test_next_job_skips_cooling_jobs(self):
+        self.stage()
+        self.assertEqual(cq.next_job({'set_a'}, backend='pixal3d_colab', skip={'set_a--abc'}), (None, False))
+        job, owner = cq.next_job({'set_a'}, backend='pixal3d_colab')
+        self.assertEqual((job, owner), (self.job, True))
+
+
 if __name__ == '__main__':
     unittest.main()

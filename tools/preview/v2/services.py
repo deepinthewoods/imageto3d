@@ -1,8 +1,9 @@
-"""Service manager of the v2 preview server: adopts and manages the three pipeline daemons (DESIGN_PHASE4.md sections A and I).
+"""Service manager of the v2 preview server: adopts and manages the four pipeline daemons (DESIGN_PHASE4.md sections A and I).
 
     supervisor  python -X utf8 -u tools/pipeline_supervisor.py run
     views       python -u tools/view_batch.py run --parallel <settings.view_parallel>
-    convert     python -X utf8 -u tools/convert_queue.py --sets-file .codex_jobs/_batch/convert_sets.txt --worker 1 [--no-tripo | --backend pixal3d | --fallback pixal3d]
+    convert     python -X utf8 -u tools/convert_queue.py --sets-file .codex_jobs/_batch/convert_sets.txt --worker 1 [--no-tripo | --backend pixal3d | --backend pixal3d_colab | --fallback pixal3d]
+    colab       python -X utf8 -u tools/pixal3d_colab_pipeline/colab_manager.py run      (Pixal3D on Google Colab; off by default, tools/pixal3d_colab_pipeline/DESIGN.md)
 
 API (every function takes `root`, so tests use a temp root with fake service scripts under `<root>/tools/`):
     begin_management(root)                 the services thread's first step: writes the conversion hold (I.1) before anything is started / adopted
@@ -152,6 +153,8 @@ class Service:
             cmd = [sys.executable, '-X', 'utf8', '-u', self.script, '--sets-file', '.codex_jobs/_batch/convert_sets.txt',
                    '--worker', str(MANAGED_WORKER)]
             return cmd + CONVERT_TRIPO_FLAGS.get(settings['tripo'], CONVERT_TRIPO_FLAGS['off'])
+        if self.name == 'colab':
+            return [sys.executable, '-X', 'utf8', '-u', self.script, 'run']
         raise ServiceError(f'{self.name} cannot be started')
 
 
@@ -161,6 +164,7 @@ CONVERT_TRIPO_FLAGS = {
     'auto': [],                                     # Tripo first, Hyper3D when the credits run out
     'pixal3d': ['--backend', 'pixal3d'],            # Pixal3D only: free, local GPU, the Tripo balance is never read
     'auto_pixal3d': ['--fallback', 'pixal3d'],      # Tripo first, Pixal3D when the credits run out
+    'pixal3d_colab': ['--backend', 'pixal3d_colab'],   # Pixal3D on Google Colab (the `colab` service submits, scales and downloads)
 }
 BACKEND_FLAGS = ('--no-tripo', '--backend', '--fallback')
 
@@ -184,6 +188,10 @@ SERVICES = {
                      lock_file='view_runner.lock'),
     'convert': Service('convert', 'tools/convert_queue.py', None, log_stems=('convert_win', 'convert_worker1_win', 'convert_worker_w1_win'),
                        events_log='convert_events.log'),
+    # the Colab manager keeps its own lock (if any); the app only adopts / starts it. Stopping it never stops the Colab runtimes (the manager
+    # stops idle ones itself; the Queue tab's "Stop Colab instances" runs `colab_manager.py stop-instances`)
+    'colab': Service('colab', 'tools/pixal3d_colab_pipeline/colab_manager.py', 'run', log_stems=('colab_win',), events_log='colab_events.log',
+                     lock_file='colab_manager.lock'),
 }
 PROBES = {   # processes that are looked for but never started or stopped here
     'convert_job': Service('convert_job', 'tools/tripo_pipeline/convert_job.py'),
@@ -426,7 +434,7 @@ def _match(root, svc: Service, cmd: list[str], cwd: str | None) -> bool:
 # ------------------------------------------------------------------------------------------------------------------------ discovery
 
 def scan_full(root, names=None) -> tuple[dict, dict]:
-    """({name: [instance]}, {name: [unverified instance]}) for the services (default all three) and probes named; an instance is {pid, ppid,
+    """({name: [instance]}, {name: [unverified instance]}) for the services (default all four) and probes named; an instance is {pid, ppid,
     create_time, cmdline, cwd}. A child that repeats its parent's command line (a launcher shim) is dropped in favour of the child."""
     table = {**SERVICES, **PROBES}
     wanted = [table[n] for n in (names or SERVICES)]
@@ -821,6 +829,8 @@ def hold_state(root) -> dict | None:
 def _spawn(root, svc: Service, settings: dict) -> dict:
     """Start the service detached; returns {pid, create_time, cmdline}. Logs are appended to <name>_win.out.log / .err.log."""
     cmd = svc.command(settings)
+    if svc.name == 'colab':
+        colab_stop_path(root).unlink(missing_ok=True)      # a stale stop request would make the new manager leave at once
     primary = {kind: batch(root) / f'{svc.log_stems[0]}.{kind}.log' for kind in ('out', 'err')}
     batch(root).mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
@@ -1503,6 +1513,37 @@ def _convert_stop_step(root, svc: Service, inst: dict, rec: dict, now: float) ->
     return False, 'stop requested; waiting for the worker to acknowledge it (convert_worker1.stopping)'
 
 
+# ------------------------------------------------------------------------------------------------------------- Colab manager stop
+
+COLAB_STOPPED = 'Colab manager stopped (its Colab runtimes keep running until the manager, or "Stop Colab instances", stops them)'
+COLAB_STOP_GRACE = 20.0       # seconds the manager gets to leave by itself (`colab_manager.stop`) before it is terminated by its verified handle
+
+
+def colab_stop_path(root) -> Path:
+    return batch(root) / 'colab_manager.stop'
+
+
+def _colab_stop_step(root, svc: Service, inst: dict, rec: dict | None = None, now: float | None = None) -> tuple[bool, str]:
+    """One step of a Colab manager stop. The manager is asked first: `.codex_jobs/_batch/colab_manager.stop` makes it finish its loop and exit
+    (it must not leave a half-written download). It is terminated by its verified handle only when it is still there COLAB_STOP_GRACE seconds
+    after the request (`rec['stop_requested']`). Its Colab runtimes are NOT stopped here (DESIGN.md Components 5): they idle out through the
+    next manager run, or through the Queue tab's "Stop Colab instances"."""
+    now = time.time() if now is None else now
+    path = colab_stop_path(root)
+    if not _process_alive(inst['pid'], inst['create_time']):
+        path.unlink(missing_ok=True)
+        return True, COLAB_STOPPED
+    requested = (rec or {}).get('stop_requested')
+    if not isinstance(requested, (int, float)) or now - float(requested) < COLAB_STOP_GRACE:
+        if not path.exists():
+            guard.write_atomic(path, f'{os.getpid()} {iso(now)}\n'.encode('utf-8'))
+        return False, 'stop requested; waiting for the Colab manager to finish its loop and exit'
+    gone = _terminate(root, svc, inst)
+    if gone:
+        path.unlink(missing_ok=True)
+    return gone, COLAB_STOPPED if gone else 'Colab manager is still exiting'
+
+
 # ------------------------------------------------------------------------------------------------------------- view runner stop (I.5)
 
 def legacy_runner(root, inst: dict) -> bool:
@@ -1642,6 +1683,16 @@ def stop(root, name: str, *, wait: float = 5.0, force: bool = False, then_start:
                 rec = read_record(root, name)
                 rec['stop_note'] = message
                 write_record(root, name, rec)
+        elif name == 'colab':
+            gone, message = _colab_stop_step(root, svc, inst, rec, now)
+            if not gone and _wait_gone(root, name, wait, inst):
+                colab_stop_path(root).unlink(missing_ok=True)
+                gone, message = True, COLAB_STOPPED
+            pending = not gone
+            if pending:
+                rec = read_record(root, name)
+                rec['stop_note'] = message
+                write_record(root, name, rec)
         else:
             gone, message = _convert_stop_step(root, svc, inst, rec, now)
             if not gone:
@@ -1761,11 +1812,13 @@ def _tick_one(root, svc: Service, found: list[dict], settings: dict, now: float,
             _completed(ctx, name, request, then_start, text, ok=False)
             rec = read_record(root, name)
         stopped = False
-        if name in ('convert', 'views') and rec.get('stop_requested'):
+        if name in ('convert', 'views', 'colab') and rec.get('stop_requested'):
             write_record(root, name, rec)
             try:
                 if name == 'convert':
                     gone, note = _convert_stop_step(root, svc, inst, rec, now)
+                elif name == 'colab':
+                    gone, note = _colab_stop_step(root, svc, inst, rec, now)
                 else:
                     gone, note = _views_stop_step(root, svc, inst, now)
             except ServiceError as error:
@@ -1806,7 +1859,7 @@ def _tick_one(root, svc: Service, found: list[dict], settings: dict, now: float,
         else:
             last = _last_err_line(root, svc)
             events += _backoff_or_hold(rec, now, 'exited unexpectedly' + (f' ({last})' if last else ''))
-    enabled = bool(settings['services'].get(name, True))
+    enabled = bool(settings['services'].get(name, app_settings.DEFAULTS['services'].get(name, True)))   # a name the settings omit: its default (colab: off)
     restart_now = bool(rec.get('then_start'))
     pending_restart = rec.get('restart_request') if isinstance(rec.get('restart_request'), dict) else None
     reason = None
@@ -1956,7 +2009,7 @@ def status_one(root, svc: Service, settings: dict | None = None, now: float | No
     running_cmd = rec.get('cmdline') if live else None
     return {
         'name': svc.name,
-        'enabled': bool(settings['services'].get(svc.name, True)),
+        'enabled': bool(settings['services'].get(svc.name, app_settings.DEFAULTS['services'].get(svc.name, True))),
         'state': state, 'message': message,
         'pid': rec.get('pid') if live else None,
         'uptime': round(now - rec['create_time']) if live and rec.get('create_time') else None,

@@ -4,8 +4,11 @@ pre-pipeline-v2 under experiments/shell_slots_20261122/geodiv.py).
 
 What the layers use: the game body of a race (`game_body`, subdivided where its triangles are long), slot parts (`parts`, `lower_arm`, `lower_leg`,
 `all_parts`, `game_faces`), the module loader re-exports from shell_slots (`load_shell`, `mirror_mesh`, ...), `relabel_off_body_skin`,
-`inflate_to_body` (a layer generated far too slim), `centre_limb_pieces` (gauntlets / boots standing off the game limbs), `kept_garment` and
-`fill_grouped` (the Amount morph: garment pushed out of the body, per limb group).
+`inflate_to_body` (a layer generated far too slim), `centre_limb_pieces` (gauntlets / boots standing off the game limbs), `fit_glove_hand` (a gloved
+hand posed differently from the game hand: the hand-fitted glove pair), `fit_boot_foot` (a boot whose foot does not follow the game foot: the
+foot-fitted boot pair), `kept_garment` and the Amount morph's fill: `coherent_fill` (since 2026-12-02: one smooth field on the game body moves
+the garment out of it, riders go along; README "The Amount fill") or, with layers.FILL_MODE 'legacy', `fill_grouped` (each garment vertex pushed
+out of the body on its own, per limb group) after `inflate_to_body`.
 """
 import sys
 from pathlib import Path
@@ -18,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from shell_slots import (SKIN, Mesh, ab, base_mesh, bf, components, compact, face_adjacency, load_npz,  # noqa: E402, F401  (several are re-exported: layers.py uses gd.load_shell, gd.ab, ...)
                          fill, fl, load_shell, log, mirror_mesh, module_identity, relabel_small_skin, split_edges,
-                         vertex_part, ROOT)
+                         vertex_part, ROOT, RAMP_PCT)
 
 _DENS = {'iso_in': None, 'anat': 1.0, 'ref': None}    # per-module values while a module is processed
 CODE_MTIME = max((Path(__file__).resolve().parent / f).stat().st_mtime for f in ('geodiv.py', 'shell_slots.py'))
@@ -92,6 +95,8 @@ def game_faces(body, slot):
 
 
 # ----------------------------------------------------------------------------------------------- inflate (a module generated too slim for its game body)
+# Used only by the legacy fill (layers.FILL_MODE 'legacy'); the coherent fill (2026-12-02) lifts a slim layer by its own field and needs no
+# separate widening (layers.INFLATE_LAYERS is False).
 
 INFLATE_GROUPS = {'torso': ('root.x', 'spine_01.x', 'spine_02.x', 'neck.x', 'skirt'),
                   'arm.l': ('arm_stretch.l', 'forearm_stretch.l'), 'arm.r': ('arm_stretch.r', 'forearm_stretch.r'),
@@ -303,6 +308,14 @@ def _joint(body, va, vb):
 CENTRE_LIMBS = True
 CENTRE_MAX_MM = 160.0      # a limb piece is moved at most this far across its limb (60 until 2026-11-24: a dwarf gauntlet generated 150 mm in front of the forearm stayed 90 mm off)
 CENTRE_FALLOFF_MM = 60.0   # ... the module around it follows over this
+CENTRE_MODES = ('shear', 'rigid', 'shift', 'none')
+CENTRE_MODE = 'shift'      # how a limb piece is moved onto the game limb (see centre_limb_pieces): 'shear' = per vertex, the offset fitted along the limb
+#                            (the piece is sheared when the fit has a slope); 'rigid' = one swing about the upper (elbow / knee) end + one move;
+#                            'shift' = one move (the fitted offset at the middle station); 'none' = not centred
+#                            Default 'shift' since 2026-12-02 (user, after a survey of all 143 gauntlet units, 'shear' before): the shear moved the two
+#                            ends of a limb opposite ways (hide_04 dwarf_female boot: knee end 18 mm back, foot 19 mm forward; gnome glove: hand 24 mm
+#                            forward); 'shift' never does: feet better in 22 / worse in 4 units, shins and forearms stay centred, gloves about neutral.
+CENTRE_RIGID_MAX_DEG = 15.0   # 'rigid': the piece is swung by at most this
 
 
 def _section_centre(V, F, c, a, s):
@@ -326,10 +339,37 @@ def _section_centre(V, F, c, a, s):
     return (np.array(mids) * np.array(lens)[:, None]).sum(0) / sum(lens)
 
 
+def _swing(u, v, max_deg):
+    """The rotation matrix that turns the unit vector u onto the unit vector v the short way (about u x v: a swing, no twist), by at most max_deg.
+    Returns (R, the angle applied in degrees, capped)."""
+    ax = np.cross(u, v)
+    n = float(np.linalg.norm(ax))
+    ang = float(np.arctan2(n, float(u @ v)))
+    if n < 1e-12 or ang < 1e-12:
+        return np.eye(3), 0., False
+    capped = ang > np.radians(max_deg)
+    ang = min(ang, float(np.radians(max_deg)))
+    k = ax / n
+    K = np.array([[0., -k[2], k[1]], [k[2], 0., -k[0]], [-k[1], k[0], 0.]])
+    return np.eye(3) + np.sin(ang) * K + (1. - np.cos(ang)) * (K @ K), float(np.degrees(ang)), bool(capped)
+
+
 def centre_limb_pieces(m, body, side='r'):
     """A gauntlet / boot module's generator puts the covered limb where it likes (no bare skin there to align with): each garment piece on the
-    forearm / shin is moved across the limb so its cross-section centres (middle 60 % of the game limb) match the game limb's (offset fitted as
-    o0 + o1 s along the limb, so a slight tilt is followed); the rest of the module follows over CENTRE_FALLOFF_MM. Returns notes."""
+    forearm / shin is moved across the limb so its cross-section centres (middle 60 % of the game limb) match the game limb's; the rest of the
+    module follows over CENTRE_FALLOFF_MM. How the piece is moved is CENTRE_MODE:
+      'shear'  the offset is fitted as o0 + o1 s along the limb and applied per vertex at its own s (clipped to the stations), so a tilt is followed
+               by SHEARING the piece: its two ends move differently (the hand / foot past the last station take that end's offset);
+      'rigid'  straight lines are fitted through the module's and the game limb's section centres; the piece (with its hand / foot) is swung about
+               the module line's point at the upper station (elbow / knee end) so the directions agree (at most CENTRE_RIGID_MAX_DEG), then moved
+               across the limb so the middle stations meet;
+      'shift'  the piece is moved by the fitted offset at the middle station (no slope, no turn);
+      'none'   nothing is moved.
+    The moves are across the limb only and at most CENTRE_MAX_MM. Returns notes (per limb: mode, and what was applied)."""
+    if CENTRE_MODE not in CENTRE_MODES:
+        raise ValueError(f'CENTRE_MODE must be one of {CENTRE_MODES}, got {CENTRE_MODE!r}')
+    if CENTRE_MODE == 'none':
+        return {'mode': 'none'}
     pn = body.part_names
     garm = m.role != SKIN
     pairs = face_adjacency(m.F, garm)
@@ -368,7 +408,7 @@ def centre_limb_pieces(m, body, side='r'):
             continue
         pf = np.isin(lab, comps)
         sl = np.linspace(s0 + .2 * (s1 - s0), s1 - .2 * (s1 - s0), 7)
-        offs, ss_ = [], []
+        offs, ss_, gcs, mcs = [], [], [], []
         for s_ in sl:
             gc = _section_centre(body.V, body.F[fm], c, a, s_)
             mc = _section_centre(m.V, m.F[pf], c, a, s_)
@@ -377,6 +417,8 @@ def centre_limb_pieces(m, body, side='r'):
             o = gc - mc
             offs.append(o - (o @ a) * a)
             ss_.append(s_)
+            gcs.append(gc)
+            mcs.append(mc)
         if len(offs) < 3:
             notes[limb] = 'too few sections'
             continue
@@ -384,15 +426,39 @@ def centre_limb_pieces(m, body, side='r'):
         A_ = np.c_[np.ones(len(ss_)), ss_]
         coef, *_ = np.linalg.lstsq(A_, offs, rcond=None)
         verts = np.unique(m.F[pf])
-        sv = np.clip((m.V[verts] - c) @ a, ss_.min(), ss_.max())
-        o = coef[0][None] + sv[:, None] * coef[1][None]
-        o -= np.outer(o @ a, a)
-        n_ = np.linalg.norm(o, axis=1, keepdims=True)
-        o = np.where(n_ > (CENTRE_MAX_MM / 1000 * _DENS['anat']), o * ((CENTRE_MAX_MM / 1000 * _DENS['anat'])) / np.maximum(n_, 1e-12), o)
+        cap = CENTRE_MAX_MM / 1000 * _DENS['anat']
+        applied = {}
+        if CENTRE_MODE == 'shear':
+            sv = np.clip((m.V[verts] - c) @ a, ss_.min(), ss_.max())
+            o = coef[0][None] + sv[:, None] * coef[1][None]
+            o -= np.outer(o @ a, a)
+            n_ = np.linalg.norm(o, axis=1, keepdims=True)
+            o = np.where(n_ > (CENTRE_MAX_MM / 1000 * _DENS['anat']), o * ((CENTRE_MAX_MM / 1000 * _DENS['anat'])) / np.maximum(n_, 1e-12), o)
+        else:
+            s_up, s_mid = float(ss_.min()), float((ss_.min() + ss_.max()) / 2)
+
+            def capped_across(t):                      # a move across the limb, at most CENTRE_MAX_MM
+                t = t - (t @ a) * a
+                n = float(np.linalg.norm(t))
+                return (t * cap / n, True) if n > cap else (t, False)
+            if CENTRE_MODE == 'shift':
+                t, t_capped = capped_across(coef[0] + s_mid * coef[1])
+                o = np.repeat(t[None], len(verts), 0)
+            else:                                      # 'rigid'
+                lm, *_ = np.linalg.lstsq(A_, np.array(mcs), rcond=None)      # the lines centre(s) = l[0] + s l[1] through the section centres
+                lg, *_ = np.linalg.lstsq(A_, np.array(gcs), rcond=None)
+                R, deg, r_capped = _swing(lm[1] / np.linalg.norm(lm[1]), lg[1] / np.linalg.norm(lg[1]), CENTRE_RIGID_MAX_DEG)
+                P = lm[0] + s_up * lm[1]               # the pivot: the module line at the upper station
+                mid = P + R @ (lm[0] + s_mid * lm[1] - P)
+                t, t_capped = capped_across(lg[0] + s_mid * lg[1] - mid)
+                o = (m.V[verts] - P) @ R.T + P + t - m.V[verts]
+                applied |= {'rotation_deg': round(deg, 2), 'rotation_capped': r_capped, 'pivot': [round(float(x), 4) for x in P]}
+            applied |= {'translation_mm': [round(float(x), 1) for x in t * 1000], 'translation_capped': t_capped}
         D[verts] = o
         moved_any[verts] = True
         notes[limb] = {'pieces': len(comps), 'axis': axis_from, 'offset_mm': [round(float(x), 1) for x in np.median(offs, 0) * 1000],
-                       'moved_mm_max': round(float(np.linalg.norm(o, axis=1).max() * 1000), 1)}
+                       'moved_mm_max': round(float(np.linalg.norm(o, axis=1).max() * 1000), 1), 'mode': CENTRE_MODE,
+                       'slope_mm_per_m': [round(float(x), 1) for x in coef[1] * 1000]} | applied
     if moved_any.any():
         e = np.unique(np.sort(np.concatenate([m.F[:, [0, 1]], m.F[:, [1, 2]], m.F[:, [2, 0]]]), axis=1), axis=0)
         w = np.linalg.norm(m.V[e[:, 0]] - m.V[e[:, 1]], axis=1) + 1e-9
@@ -404,6 +470,368 @@ def centre_limb_pieces(m, body, side='r'):
         ok = ~moved_any & (src >= 0) & (fall > 0)
         D[ok] = fall[ok, None] * D[src[ok]]
         m.V = m.V + D
+    return notes
+
+
+# ----------------------------------------------------------------------------------------------- glove hand fit
+
+HAND_FIT = True            # the layer builder also builds the hand-fitted glove pair (lower_arm_handfit.r/.l, layers.py); False: never
+HAND_FIT_MAX_DEG = 25.0    # the hand is turned about the wrist by at most this
+HAND_FIT_BLEND_MM = 15.0   # the turn fades in over 2 x this, centred on the wrist: nothing at 15 mm before it, all of it 15 mm past it
+HAND_FIT_REACH = 1.6       # only garment (and module vertices) within this many hand lengths of the wrist counts / moves
+HAND_FIT_STATIONS = (0.2, 0.85, 8)   # slab positions along the game hand (fractions of its length from the wrist): start, stop, number
+HAND_FIT_SLAB = 0.06       # a slab is this fraction of the hand length either side of its station
+HAND_FIT_MIN_SAMPLES = 10  # a station needs this many surface samples on the game hand AND on the glove
+HAND_FIT_MIN_STATIONS = 4
+HAND_FIT_SAMPLES = (6000, 20000)     # area-weighted surface samples of the game hand / of the glove (fixed seeds: builds are deterministic)
+
+
+def _surface_samples(T, n, seed):
+    """n area-weighted random points on the triangles T (k, 3, 3), from a fixed seed."""
+    ar = np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1)
+    rg = np.random.default_rng(seed)
+    i = rg.choice(len(T), n, p=ar / ar.sum())
+    u, v = rg.random((2, n))
+    k = u + v > 1
+    u[k], v[k] = 1 - u[k], 1 - v[k]
+    return T[i, 0] + u[:, None] * (T[i, 1] - T[i, 0]) + v[:, None] * (T[i, 2] - T[i, 0])
+
+
+def fit_glove_hand(m, body, side='r'):
+    """A gloved hand the generator posed differently from the game hand (breastplate_07 elf_female: the glove's fingers point straight where the
+    bare left hand, which pins the alignment, angles down: the game hand pokes out under the fingers, 11-17 mm) is turned about the wrist onto the
+    game hand. Run on a COPY of the module after `centre_limb_pieces` (which centres the forearm and lets the hand follow rigidly); `m.V` is changed.
+    The wrist J2 and elbow J1 are the joints of the game forearm; a = the forearm axis; L = the game hand's reach past the wrist along a. At
+    stations f L (f = HAND_FIT_STATIONS) the bounding-box centres of the game hand's and the glove's surface samples in a slab are compared: the
+    offset d (across a) is fitted as d(s) = s w (a line through the wrist), the hand is turned about J2, about a x w, by atan |w| (at most
+    HAND_FIT_MAX_DEG). Module vertices turn with a smoothstep weight over the wrist (HAND_FIT_BLEND_MM) and not at all farther than HAND_FIT_REACH
+    hand lengths from it, so the forearm, boots, legs and torso stay. Returns notes {status 'ok' | 'skipped', reason?, angle_deg, capped,
+    tip_offset_mm, centre_offset_mm_before / _after, stations}."""
+    pn = body.part_names
+    names = {k: f'{n}.{side}' for k, n in (('fore', 'forearm_stretch'), ('hand', 'hand'), ('up', 'arm_stretch'))}
+    for n in names.values():
+        if n not in pn or not (body.part == pn.index(n)).any():
+            return {'status': 'skipped', 'reason': f'the game body has no {n}'}
+    fa, ha, up = (pn.index(names[k]) for k in ('fore', 'hand', 'up'))
+    vf = set(body.F[body.part == fa].ravel())
+    J2 = _joint(body, vf, set(body.F[body.part == ha].ravel()))
+    J1 = _joint(body, vf, set(body.F[body.part == up].ravel()))
+    if np.linalg.norm(J2 - J1) < 1e-3:
+        return {'status': 'skipped', 'reason': 'the forearm has no usable axis'}
+    a = (J2 - J1) / np.linalg.norm(J2 - J1)
+    H = _surface_samples(body.V[body.F[body.part == ha]], HAND_FIT_SAMPLES[0], 0)
+    L = float(((H - J2) @ a).max())
+    if L < 1e-3:
+        return {'status': 'skipped', 'reason': 'the game hand does not reach past the wrist'}
+    near = np.linalg.norm(m.V - J2, axis=1) < HAND_FIT_REACH * L
+    garm = (m.role != SKIN) & near[m.F].all(1)
+    if not garm.any():
+        return {'status': 'skipped', 'reason': 'no garment near the wrist'}
+    G = _surface_samples(m.V[m.F[garm]], HAND_FIT_SAMPLES[1], 1)
+    bbc = lambda P: (P.min(0) + P.max(0)) / 2    # noqa: E731
+    ss, ds = [], []
+    f0, f1, nst = HAND_FIT_STATIONS
+    for f in np.linspace(f0, f1, nst):
+        s = f * L
+        h = H[np.abs((H - J2) @ a - s) < HAND_FIT_SLAB * L]
+        g = G[np.abs((G - J2) @ a - s) < HAND_FIT_SLAB * L]
+        if len(h) < HAND_FIT_MIN_SAMPLES or len(g) < HAND_FIT_MIN_SAMPLES:
+            continue
+        d = bbc(h) - bbc(g)
+        ss.append(s)
+        ds.append(d - (d @ a) * a)
+    if len(ss) < HAND_FIT_MIN_STATIONS:
+        return {'status': 'skipped', 'reason': f'only {len(ss)} of {nst} hand stations have enough surface on both the game hand and the glove '
+                                              f'(need {HAND_FIT_MIN_STATIONS})', 'stations': len(ss)}
+    ss, ds = np.array(ss), np.array(ds)
+    w = (ss[:, None] * ds).sum(0) / (ss ** 2).sum()
+    raw = float(np.degrees(np.arctan(np.linalg.norm(w))))
+    ang = min(raw, HAND_FIT_MAX_DEG)
+    before = float(np.linalg.norm(ds, axis=1).mean()) * 1000
+    after = float(np.linalg.norm(ds - ss[:, None] * w[None], axis=1).mean()) * 1000
+    notes = {'status': 'ok', 'angle_deg': round(ang, 2), 'capped': bool(raw > HAND_FIT_MAX_DEG), 'tip_offset_mm': round(float(np.linalg.norm(w)) * L * 1000, 1),
+             'centre_offset_mm_before': round(before, 1), 'centre_offset_mm_after': round(after, 1), 'stations': len(ss)}
+    if np.linalg.norm(w) < 1e-9 or ang <= 0:
+        return notes
+    axis = np.cross(a, w)
+    axis /= np.linalg.norm(axis)
+    blend = HAND_FIT_BLEND_MM / 1000 * _DENS['anat']
+    wt = np.clip(((m.V - J2) @ a + blend) / (2 * blend), 0., 1.)
+    wt = wt * wt * (3. - 2. * wt)
+    wt[~near] = 0.
+    mv = np.flatnonzero(wt > 0)                                      # the others keep their exact coordinates
+    th = (np.radians(ang) * wt[mv])[:, None]                         # per-vertex turn about the one axis: Rodrigues' formula
+    r = m.V[mv] - J2
+    V = m.V.copy()
+    V[mv] = J2 + r * np.cos(th) + np.cross(axis[None], r) * np.sin(th) + axis[None] * (r @ axis)[:, None] * (1. - np.cos(th))
+    m.V = V
+    return notes
+
+
+# ----------------------------------------------------------------------------------------------- boot foot fit
+
+FOOT_FIT = True               # the layer builder also builds the foot-fitted boot pair (lower_leg_footfit.r/.l, layers.py); False: never
+FOOT_FIT_MAX_DEG = 20.0       # the boot foot is turned about the vertical through the ankle by at most this
+FOOT_FIT_MAX_MM = 40.0        # ... moved across the foot by at most this
+FOOT_FIT_MAX_ALONG_MM = 60.0  # ... along it by at most this
+FOOT_FIT_MAX_UP_MM = 30.0     # ... and up / down by at most this
+FOOT_FIT_STRETCH = 1.25       # ... and lengthened along the foot (about its own middle) by at most this factor; never shortened
+FOOT_FIT_GROW = (1.25, 1.25)  # ... and made taller (about the game sole) / wider (about the game foot's middle line) by at most these; never smaller
+FOOT_FIT_BLEND = 0.45         # the move is whole up to the ankle joint's height and fades (smoothstep) to nothing over this fraction of the shin above it
+FOOT_FIT_REACH = 1.6          # only module vertices within this many foot reaches (ankle to the farthest foot point, on the ground plan) of the ankle move
+FOOT_FIT_STATIONS = (0.12, 0.88, 9)  # (start guess) slab positions along the game foot (fractions of the stretch both feet cover): start, stop, number
+FOOT_FIT_SLAB = 0.06          # a slab is this fraction of the foot length either side of its station
+FOOT_FIT_MIN_SAMPLES = 10     # a station needs this many surface samples on the game foot AND on the boot
+FOOT_FIT_MIN_STATIONS = 4
+FOOT_FIT_SAMPLES = (6000, 20000, 600, 250)  # area-weighted surface samples: game foot / boot foot (start guess); game foot (not its sole) / lower shin
+#                                              for the objective (fixed seeds: builds are deterministic)
+FOOT_FIT_END_PCT = 0.5        # the boot's heel / toe end and sole are this percentile of its samples (a stray triangle is not its end)
+FOOT_FIT_HEEL_MM = 4.0        # (start guess) the boot's back end at least this far behind the game heel, its front end this far in front of the toe
+FOOT_FIT_SOLE_MM = 1.0        # the boot's sole is put this far below the game sole
+FOOT_FIT_SHIN_WEIGHT = 0.5    # objective: mean outside distance (mm) of the game foot + this x that of the lower shin (below the blend's top) ...
+FOOT_FIT_COST_MM = 0.02       # ... + this per mm moved along / across (a move must buy coverage) ...
+FOOT_FIT_COST_DEG = 0.05      # ... + this per degree turned ...
+FOOT_FIT_COST_STRETCH = 10.0  # ... + this x (stretch - 1) and x (each growth - 1) ...
+FOOT_FIT_COST_SINK = 0.05     # ... + this per mm a boot sunk below the game sole is left there (lifting it can bare the foot's lower edges) ...
+FOOT_FIT_COST_ENDS = 0.1      # ... + this per mm the boot's back end is short of the game heel or its front end of the game toe (the small heel counts
+#                               little in the area mean, but a heel sticking out behind the boot is what is seen)
+FOOT_FIT_STEPS = ((8.0, 6.0, 3.0, 0.04, 0.04, 0.04, 4.0), (2.0, 2.0, 1.0, 0.02, 0.02, 0.02, 1.0))   # pattern search: first / last step of (along mm,
+#                                                                                       across mm, yaw deg, stretch, taller, wider, up mm)
+FOOT_FIT_MAX_EVALS = 150
+FOOT_FIT_MIN_GAIN_MM = 0.3    # a fit whose objective is not at least this much better than leaving the boot (both up-rule moves included) is not made
+FOOT_FIT_MIN_MOVE_MM = 0.5    # a fit that moves nothing by this much is not made
+
+
+def fit_boot_foot(m, body, side='r'):
+    """A boot whose foot the generator did not make follow the game foot (hide_04_scrap_fur_jerkin dwarf_female: the boot foot lies outward and
+    forward of the game foot and the game heel stays ~72 mm bare behind the boot; orc_male: the boot heel ~50 mm in front of the game heel) is
+    moved, turned and scaled onto the game foot about the ankle, so the game foot is covered by the boot. The result is an OPTIONAL second boot
+    pair (`lower_leg_footfit.r/.l`, layers.py) the user picks per race; the plain boots are never changed. Run on a COPY of the module after
+    `centre_limb_pieces` (which centres the shin and lets the foot follow); `m.V` is changed.
+    Frame: A = the game ankle (joint of the shin and the foot), K = the knee; up = Z; f = the main direction of the game foot on the ground plan,
+    towards the toe (the end farther from A); l = up x f (across the foot). The boot foot = the module's garment below the ankle's height, within
+    FOOT_FIT_REACH of A on the ground plan, on this leg's side.
+    The move (a vertex's weight w: 1 up to the ankle's height, smoothstep to 0 at FOOT_FIT_BLEND of the shin above it, 0 out of reach / on the
+    other leg's side): stretch along f by (k - 1) about the boot foot's middle, turn about the vertical through A by yaw, then shift by
+    along f + across l + up Z, then made taller about the game sole and wider about the game foot's middle line; every term times w.
+      up       rule: the boot sole (FOOT_FIT_END_PCT percentile) FOOT_FIT_SOLE_MM under the game sole (at most FOOT_FIT_MAX_UP_MM). A boot floating
+               above the game sole is lowered by the rule (fixed); a boot sunk below it may be lifted by 0 .. the rule (a search variable, each mm
+               left sunk costs FOOT_FIT_COST_SINK): lifting a deep boot bares the game foot's lower edges (builds: hide_04 human_female, elf_*).
+      start    v1's guess: yaw and across from the across-the-foot offsets of slab centres along f, stretch where the boot is shorter than the foot,
+               along so the boot's ends cover the game heel and toe (centred when it cannot).
+      search   from the better of no move and the guess, a compass search over (along, across, yaw, stretch) within the caps minimises
+               J = mean outside distance (mm) of game foot samples (not the sole) + FOOT_FIT_SHIN_WEIGHT x that of lower-shin samples
+                   + FOOT_FIT_COST_* x the size of the move,
+               the outside distance being the signed distance to the module's surface near the foot (bf.Body.measure, pseudonormal sign).
+    The fit is made only when J beats no move (up rule alone) by FOOT_FIT_MIN_GAIN_MM; else status 'skipped', reason 'already fits'.
+    Returns notes {status, reason?, yaw_deg, across_mm, along_mm, up_mm, stretch, capped [..], start {..}, evals, objective_mm {none, start, fit},
+    foot_out_pct / foot_out_mean_mm {before, after}, shin_out_mean_mm {before, after}, heel_cover_mm / toe_cover_mm {before, after}
+    (boot end beyond the game end, negative = the game foot sticks out), boot_len_mm, foot_len_mm, moved_mm_max}."""
+    pn = body.part_names
+    names = {k: f'{n}.{side}' for k, n in (('shin', 'leg_stretch'), ('foot', 'foot'), ('thigh', 'thigh_stretch'))}
+    for n in names.values():
+        if n not in pn or not (body.part == pn.index(n)).any():
+            return {'status': 'skipped', 'reason': f'the game body has no {n}'}
+    sh, fo, th = (pn.index(names[k]) for k in ('shin', 'foot', 'thigh'))
+    vs = set(body.F[body.part == sh].ravel())
+    A = _joint(body, vs, set(body.F[body.part == fo].ravel()))
+    K = _joint(body, vs, set(body.F[body.part == th].ravel()))
+    rise = float(K[2] - A[2])
+    if rise < 1e-3:
+        return {'status': 'skipped', 'reason': 'the shin has no usable height'}
+    mm = _DENS['anat'] / 1000
+    H = _surface_samples(body.V[body.F[body.part == fo]], FOOT_FIT_SAMPLES[0], 0)
+    f2 = np.linalg.eigh(np.cov((H[:, :2] - H[:, :2].mean(0)).T))[1][:, -1]
+    sA = (H[:, :2] - A[:2]) @ f2
+    if sA.max() < -sA.min():                                         # the toe is the end farther from the ankle
+        f2 = -f2
+    f = np.array([f2[0], f2[1], 0.])
+    up = np.array([0., 0., 1.])
+    lat = np.cross(up, f)
+    hs, ht = (H - A) @ f, (H - A) @ lat
+    g0, g1, gz = float(hs.min()), float(hs.max()), float(H[:, 2].min())
+    L = g1 - g0
+    if L < 1e-3:
+        return {'status': 'skipped', 'reason': 'the game foot has no length'}
+    reach = FOOT_FIT_REACH * float(np.linalg.norm(H[:, :2] - A[:2], axis=1).max())
+    other = f'foot.{"l" if side == "r" else "r"}'
+    mid = None
+    if other in pn and (body.part == pn.index(other)).any():        # never the other leg: this side of the plane half way between the feet
+        mid = (H[:, 0].mean() + body.V[np.unique(body.F[body.part == pn.index(other)]), 0].mean()) / 2
+
+    def weight(P):
+        """The move's weight at points P: 1 up to the ankle's height, smoothstep to 0 at FOOT_FIT_BLEND of the shin above, 0 out of reach."""
+        w = np.clip((P[:, 2] - A[2]) / (FOOT_FIT_BLEND * rise), 0., 1.)
+        w = 1. - w * w * (3. - 2. * w)
+        w[np.linalg.norm(P[:, :2] - A[:2], axis=1) >= reach] = 0.
+        if mid is not None:
+            w[(P[:, 0] - mid) * (A[0] - mid) <= 0] = 0.
+        return w
+
+    wt = weight(m.V)
+    near = wt > 0
+    garm = (m.role != SKIN) & (near & (m.V[:, 2] < A[2]))[m.F].all(1)
+    if not garm.any():
+        return {'status': 'skipped', 'reason': 'no garment below the ankle'}
+    G0 = _surface_samples(m.V[m.F[garm]], FOOT_FIT_SAMPLES[1], 1)
+    q = FOOT_FIT_END_PCT
+
+    def ends(G):
+        return tuple(float(x) for x in np.percentile((G - A) @ f, (q, 100 - q)))
+
+    bm = sum(ends(G0)) / 2                                            # the stretch's fixed point along f (from A): the boot foot's middle
+    upd = float(np.clip(gz - FOOT_FIT_SOLE_MM * mm - float(np.percentile(G0[:, 2], q)), -FOOT_FIT_MAX_UP_MM * mm, FOOT_FIT_MAX_UP_MM * mm))
+    up_capped = abs(gz - FOOT_FIT_SOLE_MM * mm - float(np.percentile(G0[:, 2], q))) > FOOT_FIT_MAX_UP_MM * mm
+
+    cl = float(ht.min() + ht.max()) / 2                               # the game foot's middle line across f (from A)
+    zs = gz - FOOT_FIT_SOLE_MM * mm                                   # the boot sole's height
+
+    def move(P, w, x):
+        """P (n,3) moved by x = (along, across, yaw rad, stretch, taller, wider, up) with weights w (n,)."""
+        s, t, th_, k, kz, kw, u = x
+        r = P - A
+        r = r + (w * (k - 1.) * (r @ f - bm))[:, None] * f
+        a = th_ * w                                                  # the turn f -> lat is the positive one about up (lat = up x f)
+        c, si = np.cos(a), np.sin(a)
+        rf, rl = r @ f, r @ lat
+        r = r + ((c - 1) * rf - si * rl)[:, None] * f + (si * rf + (c - 1) * rl)[:, None] * lat
+        r = r + w[:, None] * (s * f + t * lat + u * up)[None]
+        r = r + (w * (kw - 1.) * (r @ lat - cl))[:, None] * lat + (w * (kz - 1.) * (r[:, 2] + A[2] - zs))[:, None] * up
+        return A + r
+
+    one = np.ones(len(G0))
+
+    # ---- start guess (v1): slab centres across the foot, ends along it
+    def offsets(G):
+        gs, gt = (G - A) @ f, (G - A) @ lat
+        b0, b1 = ends(G)
+        lo, hi = max(g0, b0), min(g1, b1)
+        ss, ds = [], []
+        if hi - lo < .25 * L:
+            return np.array(ss), np.array(ds)
+        f0, f1, nst = FOOT_FIT_STATIONS
+        for fr in np.linspace(f0, f1, nst):
+            s = lo + fr * (hi - lo)
+            h = ht[np.abs(hs - s) < FOOT_FIT_SLAB * L]
+            g = gt[np.abs(gs - s) < FOOT_FIT_SLAB * L]
+            if len(h) < FOOT_FIT_MIN_SAMPLES or len(g) < FOOT_FIT_MIN_SAMPLES:
+                continue
+            ss.append(s)
+            ds.append((h.min() + h.max()) / 2 - (g.min() + g.max()) / 2)
+        return np.array(ss), np.array(ds)
+
+    caps = np.array([FOOT_FIT_MAX_ALONG_MM * mm, FOOT_FIT_MAX_MM * mm, np.radians(FOOT_FIT_MAX_DEG)])
+    # up: a boot floating above the game sole is lowered onto it (fixed); a boot sunk below it may be lifted up to it, as far as that pays
+    lo_b = np.array([-caps[0], -caps[1], -caps[2], 1., 1., 1., min(upd, 0.)])
+    hi_b = np.array([caps[0], caps[1], caps[2], max(FOOT_FIT_STRETCH, 1.), max(FOOT_FIT_GROW[0], 1.), max(FOOT_FIT_GROW[1], 1.), upd])
+    ss, ds = offsets(G0)
+    start = None
+    if len(ss) >= FOOT_FIT_MIN_STATIONS:
+        yaw = float(np.arctan(np.polyfit(ss, ds, 1)[0]))
+        x = np.array([0., 0., yaw, 1., 1., 1., upd])
+        _, ds2 = offsets(move(G0, one, x))
+        x[1] = float(ds2.mean()) if len(ds2) else 0.
+        b0, b1 = ends(G0)
+        x[3] = (L + 2 * FOOT_FIT_HEEL_MM * mm) / max(b1 - b0, 1e-6)
+        x = np.clip(x, lo_b, hi_b)
+        b0, b1 = ends(move(G0, one, x))
+        t_hi, t_lo = g0 - FOOT_FIT_HEEL_MM * mm - b0, g1 + FOOT_FIT_HEEL_MM * mm - b1
+        x[0] = float(np.clip(0., t_lo, t_hi)) if t_lo < t_hi else (t_lo + t_hi) / 2
+        start = np.clip(x, lo_b, hi_b)
+
+    # ---- objective: the game foot (not its sole) and lower shin outside the module surface near the foot
+    Tf = body.V[body.F[body.part == fo]]
+    nf = np.cross(Tf[:, 1] - Tf[:, 0], Tf[:, 2] - Tf[:, 0])
+    Tf = Tf[nf[:, 2] / np.maximum(np.linalg.norm(nf, axis=1), 1e-30) > -.5]
+    Pf = _surface_samples(Tf, FOOT_FIT_SAMPLES[2], 2)
+    Ts = body.V[body.F[body.part == sh]]
+    Ts = Ts[Ts[:, :, 2].min(1) < A[2] + FOOT_FIT_BLEND * rise]
+    Ps = _surface_samples(Ts, FOOT_FIT_SAMPLES[3], 3)
+    Ps = Ps[Ps[:, 2] < A[2] + FOOT_FIT_BLEND * rise]
+    near_xy = (np.linalg.norm(m.V[:, :2] - A[:2], axis=1) < 1.25 * reach) & (m.V[:, 2] < A[2] + .8 * rise)
+    Floc = m.F[near_xy[m.F].all(1)]                                  # the module surface the objective measures against (cheaper than all of it)
+    used = np.unique(Floc)
+    remap = np.full(len(m.V), -1)
+    remap[used] = np.arange(len(used))
+    Gb = bf.Body(m.V[used], remap[Floc], np.zeros(len(Floc), int), ['x'])   # built once: the samples are mapped back instead of moving the mesh
+    Pall = np.r_[Pf, Ps]
+
+    def outside(x):
+        """Outside distances (mm, >= 0) of the foot / shin samples from the MOVED module surface: each sample p is mapped back through the move
+        (q with move(q) = p, fixed-point iteration; the move is a smooth near-identity field) and measured against the unmoved surface."""
+        Q = Pall.copy()
+        for _ in range(8):
+            Q = Pall - (move(Q, weight(Q), x) - Q)
+        d = Gb.measure(Q)['d'] / mm
+        return np.clip(d[:len(Pf)], 0., None), np.clip(d[len(Pf):], 0., None)
+
+    cache = {}
+
+    def J(x):
+        key = tuple(np.round(x, 7))
+        if key not in cache:
+            df, dsh = outside(x)
+            cost = df.mean() + FOOT_FIT_SHIN_WEIGHT * (dsh.mean() if len(dsh) else 0.)
+            cost += FOOT_FIT_COST_MM * (abs(x[0]) + abs(x[1])) / mm + FOOT_FIT_COST_DEG * abs(np.degrees(x[2])) + FOOT_FIT_COST_STRETCH * (x[3:6] - 1.).sum()
+            cost += FOOT_FIT_COST_SINK * (upd - x[6]) / mm                     # the boot sole left below the game sole
+            e0, e1 = ends(move(G0, one, x))
+            cost += FOOT_FIT_COST_ENDS * (max(0., e0 - g0) + max(0., g1 - e1)) / mm
+            cache[key] = float(cost)
+        return cache[key]
+
+    x0 = np.clip(np.array([0., 0., 0., 1., 1., 1., 0.]), lo_b, hi_b)   # no move (but a floating boot lowered)
+    j0 = J(x0)
+    js = J(start) if start is not None else np.inf
+    x, jx = (start.copy(), js) if js < j0 else (x0.copy(), j0)
+    unit = np.array([mm, mm, np.radians(1.), 1., 1., 1., mm])
+    step, last = np.array(FOOT_FIT_STEPS[0]) * unit, np.array(FOOT_FIT_STEPS[1]) * unit
+    while len(cache) < FOOT_FIT_MAX_EVALS:
+        better = False
+        for i in range(len(x)):
+            for sg in (1., -1.):
+                y = x.copy()
+                y[i] = np.clip(y[i] + sg * step[i], lo_b[i], hi_b[i])
+                if y[i] == x[i]:
+                    continue
+                jy = J(y)
+                if jy < jx - 1e-6:
+                    x, jx, better = y, jy, True
+                    break
+        if not better:
+            if (step <= last + 1e-12).all():
+                break
+            step = np.maximum(step / 2, last)
+    df0, ds0 = outside(np.array([0., 0., 0., 1., 1., 1., 0.]))      # "before" = the boot as it is
+    df1, ds1 = outside(x)
+    G1 = move(G0, one, x)
+    b0, b1 = ends(G0)
+    c0, c1 = ends(G1)
+    capped = [n for n, v, c in zip(('along', 'across', 'yaw'), x[:3], hi_b[:3]) if abs(v) >= c - 1e-9]
+    capped += [n for n, v, c in zip(('stretch', 'taller', 'wider'), x[3:6], hi_b[3:6]) if c > 1. and v >= c - 1e-9]
+    capped += ['up'] if up_capped else []
+    notes = {'status': 'ok', 'yaw_deg': round(float(np.degrees(x[2])), 2), 'across_mm': round(float(x[1] / mm), 1), 'along_mm': round(float(x[0] / mm), 1),
+             'up_mm': round(float(x[6]) / mm, 1), 'up_rule_mm': round(float(upd / mm), 1), 'stretch': round(float(x[3]), 3), 'taller': round(float(x[4]), 3), 'wider': round(float(x[5]), 3), 'capped': capped, 'evals': len(cache),
+             'start': None if start is None else {'yaw_deg': round(float(np.degrees(start[2])), 2), 'across_mm': round(float(start[1] / mm), 1),
+                                                  'along_mm': round(float(start[0] / mm), 1), 'stretch': round(float(start[3]), 3)},
+             'objective_mm': {'none': round(j0, 2), 'start': None if start is None else round(js, 2), 'fit': round(jx, 2)},
+             'foot_out_pct': {'before': round(float((df0 > .05).mean() * 100), 1), 'after': round(float((df1 > .05).mean() * 100), 1)},
+             'foot_out_mean_mm': {'before': round(float(df0.mean()), 2), 'after': round(float(df1.mean()), 2)},
+             'shin_out_mean_mm': {'before': round(float(ds0.mean()), 2) if len(ds0) else None, 'after': round(float(ds1.mean()), 2) if len(ds1) else None},
+             'heel_cover_mm': {'before': round(float((g0 - b0) / mm), 1), 'after': round(float((g0 - c0) / mm), 1)},
+             'toe_cover_mm': {'before': round(float((b1 - g1) / mm), 1), 'after': round(float((c1 - g1) / mm), 1)},
+             'boot_len_mm': round(float((b1 - b0) / mm), 1), 'foot_len_mm': round(float(L / mm), 1)}
+    jnone = float(df0.mean() + FOOT_FIT_SHIN_WEIGHT * (ds0.mean() if len(ds0) else 0.) + FOOT_FIT_COST_ENDS * (max(0., b0 - g0) + max(0., g1 - b1)) / mm)
+    notes['objective_mm']['as_is'] = round(jnone, 2)
+    if jx > jnone - FOOT_FIT_MIN_GAIN_MM:
+        return notes | {'status': 'skipped', 'reason': f'already fits: the fit would gain {jnone - jx:.2f} mm (need {FOOT_FIT_MIN_GAIN_MM})'}
+    mv = np.flatnonzero(wt > 0)                                      # the others keep their exact coordinates
+    D = move(m.V[mv], wt[mv], x) - m.V[mv]
+    notes['moved_mm_max'] = round(float(np.linalg.norm(D, axis=1).max()) / mm, 1) if len(mv) else 0.
+    if notes['moved_mm_max'] < FOOT_FIT_MIN_MOVE_MM:
+        return notes | {'status': 'skipped', 'reason': 'the fit moves nothing'}
+    V = m.V.copy()
+    V[mv] = m.V[mv] + D
+    m.V = V
     return notes
 
 
@@ -535,8 +963,9 @@ def keep_winding(sub, F):
 
 
 def fill_grouped(out, body, margin):
-    """The Amount slider's fill, per limb group: a sleeve is pushed out of its own arm only, the rest out of the body without the arms (so arms that
-    hang close to the torso do not push sleeves sideways off it). Returns (U1, info)."""
+    """The LEGACY Amount fill (layers.FILL_MODE 'legacy'; the default is coherent_fill below), per limb group: a sleeve is pushed out of its own
+    arm only, the rest out of the body without the arms (so arms that hang close to the torso do not push sleeves sideways off it). Returns
+    (U1, info)."""
     vp = vertex_part(out, np.flatnonzero((out.role != SKIN) & (out.prov != 'patch')))
     pn = body.part_names
     groups = {}
@@ -570,4 +999,388 @@ def fill_grouped(out, body, margin):
             continue
         U1[sel] = Ug[sel]
         info[g] = {k: gi.get(k) for k in ('vertices_moved', 'moved_mm_max')}
+    return U1, info
+
+
+# ----------------------------------------------------------------------------------------------- the Amount fill: one coherent body field (2026-12-02)
+#
+# fill_grouped above pushes every garment vertex out of the body on its own (shell_slots.fill); the fold guards and the face push then held some
+# of it back. A layer is ONE welded mesh (its buttons, lapels and trims are not separate pieces): on the gnomes (a generated body far slimmer
+# than the game body) the details were pushed out while the guards held the panels under them back, so riders came off, panels stayed inside
+# and faces turned over. coherent_fill moves the garment by ONE smooth field that lives on the game body instead (README "The Amount fill").
+
+FILL_FIELD_EDGE_PCT = 2.0     # field mesh: the game body with every edge longer than this % of the height split (gnome 26 mm, human 36 mm)
+FILL_SIGMA_PCT = 4.0          # smoothing scale of the field (% of the height): the solve's sigma^2 L term and the direction field's smoother
+FILL_SMOOTH_STEPS = 40        # the direction field's smoother: (I + tau L)^-1 with tau = sigma^2 / (3 x this), applied FILL_NORMAL_SMOOTH times
+FILL_NORMAL_SMOOTH = 4
+FILL_KERNEL_SIGMA_PCT = 2.0   # a garment vertex reads the field through a Gaussian kernel of this width (% of the height) over its group's field
+FILL_KERNEL_DEPTH = 0.0       # ... vertices (+ this x its distance to the body), weighted by the facing of their normals
+FILL_DIR_SMOOTH_PCT = 8.0     # the move direction is also smoothed over the garment's own edges at this scale (no shear flips between neighbours)
+FILL_NO_PROJECT = ('head.x',)  # body parts never read (a collar projected onto the head's underside was pushed down into the coat)
+FILL_FACE_SAMPLES = np.array([[1 / 3, 1 / 3, 1 / 3], [.5, .5, 0], [0, .5, .5], [.5, 0, .5], [2 / 3, 1 / 6, 1 / 6], [1 / 6, 2 / 3, 1 / 6],
+                              [1 / 6, 1 / 6, 2 / 3]])
+#                               constraints: every garment vertex AND these barycentric points of every garment face (a big low-poly face pierced
+#                               in its middle is lifted too; this replaces the old face push)
+FILL_QP_RHO = 1000.0          # weight of a violated constraint in the quadratic solve
+FILL_PASSES = 4               # re-measures at the moved positions (moving along a curved field does not clear by exactly the field value)
+FILL_TOL_MM = 0.5             # a constraint met within this is met
+FILL_STUCK_FRAC = 0.7         # a constraint whose residual after a pass is more than this share of what it was is dropped (a crease: neck, armpit)
+FILL_SLOPE_CAP = 0.5          # the field's slope (lift per metre along the body) is capped at this: deep narrow creases stay a little inside
+FILL_FIELD_CAP = 1.25         # the field never exceeds this x the 99th percentile of the first needs, + the margin
+RIDER_SYNC = True             # riders (small role pieces lying on other garment: buttons, buckles, trims) copy the move of the surface under them
+RIDER_SHARE = 0.02            # a role piece smaller than this share of the layer's garment area is a rider ...
+RIDER_MAX_CM2 = 400.0         # ... and never larger than this (x (H / 1.8 m)^2)
+RIDER_REACH_PCT = 3.0         # ... with another garment surface within this % of the height of its vertices
+RIDER_BELOW_MM = 3.0          # a rider copies only a support point it is not more than this behind
+
+
+def _fill_laplacian(V, F):
+    E = np.unique(np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1), axis=0)
+    w = 1. / (np.linalg.norm(V[E[:, 0]] - V[E[:, 1]], axis=1) + 1e-9) ** 2
+    n = len(V)
+    W = sparse.coo_matrix((np.r_[w, w], (np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]])), shape=(n, n)).tocsr()
+    return sparse.diags(np.asarray(W.sum(1)).ravel()) - W
+
+
+def _fill_smoother(V, F, sigma, steps):
+    """The factorised (I + tau L)^-1, tau = sigma^2 / (3 steps)."""
+    from scipy.sparse.linalg import factorized
+    return factorized((sparse.identity(len(V)) + sigma ** 2 / (3. * steps) * _fill_laplacian(V, F)).tocsc())
+
+
+def fill_field_mesh(body):
+    """The field mesh: the game body with every edge longer than FILL_FIELD_EDGE_PCT of its height split (same surface, same parts). Cached on the
+    body object."""
+    cache = body.__dict__.setdefault('_fill_field', {})
+    if FILL_FIELD_EDGE_PCT not in cache:
+        V, F, part = body.V, body.F, body.part
+        lim = FILL_FIELD_EDGE_PCT / 100 * body.H
+        for _ in range(6):
+            E = np.unique(np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1), axis=0)
+            L = np.linalg.norm(V[E[:, 0]] - V[E[:, 1]], axis=1)
+            mark = {tuple(map(int, e)) for e in E[L > lim]}
+            if not mark:
+                break
+            V, F, par = split_edges(V, F, mark)
+            part = part[par]
+        fb = bf.Body(V, F, part, body.part_names)
+        fb.H, fb.o = body.H, body.o
+        cache[FILL_FIELD_EDGE_PCT] = fb
+    return cache[FILL_FIELD_EDGE_PCT]
+
+
+def _fill_groups(body):
+    """{group: part ids}: LIMB_GROUPS (the arms), 'core' = every other part (as fill_grouped)."""
+    pn = body.part_names
+    groups, used = {}, np.zeros(len(pn), bool)
+    for g, names in LIMB_GROUPS.items():
+        ids = [pn.index(n) for n in names if n in pn]
+        if ids:
+            groups[g] = ids
+            used[ids] = True
+    groups['core'] = list(np.flatnonzero(~used))
+    return groups
+
+
+def _fill_sub_body(fb, ids):
+    fm = np.isin(fb.part, ids)
+    if fm.sum() < 4:
+        return None
+    sub = keep_winding(bf.Body(fb.V, fb.F[fm], fb.part[fm], fb.part_names), fb.F[fm])
+    sub.H, sub.o = fb.H, fb.o
+    return sub
+
+
+def _smoothstep(x):
+    return x * x * (3 - 2 * x)
+
+
+def _fill_ramp(m, garm, H, ring_v):
+    """The seam ramp, garment vertices only: 0 on the ring vertices, smoothstep to 1 over shell_slots.RAMP_PCT of the height along the layer
+    (any face). Without rings (ring_v None) the old fill's ramp: 0 on vertices of non-garment faces, rising along the garment."""
+    w = np.zeros(len(m.V))
+    gv = np.unique(m.F[garm])
+    ramp = RAMP_PCT / 100 * H
+    if ring_v is not None:
+        ring_v = np.asarray(ring_v, np.int64)
+        if len(ring_v):
+            dist = fl.graph_distance(m, ring_v)
+            x = np.clip(np.where(np.isfinite(dist), dist, ramp) / ramp, 0., 1.)
+            w[gv] = _smoothstep(x)[gv]
+        else:
+            w[gv] = 1.
+        w[ring_v] = 0.
+        return w
+    pinned_v = np.unique(m.F[~garm])
+    sources = np.intersect1d(pinned_v, gv)
+    if len(sources):
+        dist = fl.graph_distance(m.subset(garm), sources)
+        w = np.clip(np.where(np.isfinite(dist), dist, ramp) / ramp, 0., 1.)
+    else:
+        w[gv] = 1.
+    w[pinned_v] = 0.
+    used = np.zeros(len(m.V), bool)
+    used[m.F[garm]] = True
+    w[~used] = 0.
+    return _smoothstep(w)
+
+
+def _kernel_weights(X, dist, tri, bb, sub, fb, N, sig):
+    """Per point of X (projected onto the group body `sub`: distance, triangle, barycentric weights): its normalised Gaussian kernel over the
+    group's field vertices within 2.5 sig + dist, weighted by (N . the closest point's normal)^2 (the point's own side of the body); the closest
+    triangle's corners when the ball is empty, its barycentric weights when every weight is 0. Returns (row, col, weight) arrays. Vectorised:
+    the per-point Python loop of the prototype made the chain-mail orc build twice as slow."""
+    import itertools
+    from scipy.spatial import cKDTree
+    n = len(X)
+    gverts = np.unique(sub.F)
+    nc = np.einsum('kj,kjd->kd', bb, N[sub.F[tri]])
+    sig = np.broadcast_to(np.asarray(sig, float), (n,))
+    lists = cKDTree(fb.V[gverts]).query_ball_point(X, 2.5 * sig + dist, return_sorted=False)   # (the per-point queries' order)
+    cnt = np.fromiter((len(x) for x in lists), np.int64, n)
+    row = np.repeat(np.arange(n), cnt)
+    col = gverts[np.fromiter(itertools.chain.from_iterable(lists), np.int64, int(cnt.sum()))]
+    empty = np.flatnonzero(cnt == 0)
+    if len(empty):
+        row, col = np.r_[row, np.repeat(empty, 3)], np.r_[col, sub.F[tri[empty]].ravel()]
+    dd = np.linalg.norm(fb.V[col] - X[row], axis=1) - dist[row]
+    w = np.exp(-.5 * (dd / sig[row]) ** 2) * np.clip((N[col] * nc[row]).sum(1), 0., None) ** 2
+    ws = np.bincount(row, w, n)
+    bad = ws < 1e-12
+    ok = ~bad[row]
+    row, col, w = row[ok], col[ok], w[ok] / ws[row[ok]]
+    if bad.any():
+        b = np.flatnonzero(bad)
+        row, col = np.r_[row, np.repeat(b, 3)], np.r_[col, sub.F[tri[b]].ravel()]
+        w = np.r_[w, (bb[b] / bb[b].sum(1, keepdims=True)).ravel()]
+    return row, col, w
+
+
+def _slope_cap(f, V, F, lam):
+    """The largest field <= f whose slope along the mesh edges never exceeds lam: f'_i = min_j (f_j + lam * graph distance(i, j)) (Dijkstra from a
+    virtual source joined to every vertex by an edge of weight f_j). Peaks narrower than f / lam are cut down."""
+    n = len(V)
+    E = np.unique(np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1), axis=0)
+    w = lam * np.linalg.norm(V[E[:, 0]] - V[E[:, 1]], axis=1) + 1e-12
+    src = np.full(n, n)
+    off = f - f.min() + 1e-9                                         # Dijkstra needs positive weights: shifted, then shifted back
+    G = sparse.coo_matrix((np.r_[w, w, off], (np.r_[E[:, 0], E[:, 1], src], np.r_[E[:, 1], E[:, 0], np.arange(n)])), shape=(n + 1, n + 1)).tocsr()
+    d = csgraph.dijkstra(G, directed=True, indices=n)[:n]
+    return np.minimum(f, d + f.min() - 1e-9)
+
+
+def _solve_field(A, b, L, sigma, f0=None, iters=12):
+    """min sigma^2 f'Lf + f'f + rho |(b - A f)+|^2 (active set, each step one Jacobi-preconditioned CG solve); f >= 0."""
+    from scipy.sparse.linalg import LinearOperator, cg
+    n = A.shape[1]
+    M0 = (sigma ** 2 * L + sparse.identity(n)).tocsr()
+    A = A.tocsr()
+    A2 = A.multiply(A).tocsc()
+    f = np.zeros(n) if f0 is None else f0.copy()
+    act_prev = None
+    for _ in range(iters):
+        act = (A @ f) < b - 1e-5
+        if act_prev is not None:
+            act |= act_prev & ((A @ f) < b + 1e-4)                  # rows just met stay active (no chattering)
+        if act_prev is not None and np.array_equal(act, act_prev):
+            break
+        act_prev = act
+        Aa = A[act]
+        dg = M0.diagonal() + FILL_QP_RHO * np.asarray(A2[act].sum(0)).ravel()
+        op = LinearOperator((n, n), matvec=lambda x, Aa=Aa: M0 @ x + FILL_QP_RHO * (Aa.T @ (Aa @ x)))
+        pre = LinearOperator((n, n), matvec=lambda x, dg=dg: x / dg)
+        f, _ = cg(op, FILL_QP_RHO * (Aa.T @ b[act]), x0=f, M=pre, rtol=1e-7, maxiter=800)
+    return np.maximum(f, 0.)
+
+
+def _role_pieces(m, garm):
+    """Per garment face its role piece (edge-connected faces of one role), -1 elsewhere."""
+    lab = np.full(len(m.F), -1)
+    nxt = 0
+    for r in np.unique(m.role[garm]):
+        sel = garm & (m.role == r)
+        l2 = components(len(m.F), face_adjacency(m.F, sel), sel)
+        u, inv = np.unique(l2[sel], return_inverse=True)
+        lab[sel] = inv.ravel() + nxt
+        nxt += len(u)
+    return lab
+
+
+_SUPPORT_B = np.array([[a, b, 1 - a - b] for a in np.linspace(0, 1, 6) for b in np.linspace(0, 1, 6) if a + b <= 1 + 1e-9])
+
+
+def _support_samples(V, F, sup):
+    fi = np.flatnonzero(sup)
+    P = np.einsum('kj,fjd->fkd', _SUPPORT_B, V[F[fi]]).reshape(-1, 3)
+    return P, np.repeat(fi, len(_SUPPORT_B)), np.tile(np.arange(len(_SUPPORT_B)), len(fi))
+
+
+def fill_riders(V, F, role, H):
+    """(rider face mask, rider-only vertex ids, support face mask) of a layer: role pieces smaller than RIDER_SHARE of its garment area (at most
+    RIDER_MAX_CM2 scaled by the height) lying within RIDER_REACH_PCT of other garment."""
+    from scipy.spatial import cKDTree
+    m = Mesh(V, F, role, 0, 'tripo')
+    garm = m.role != SKIN
+    if not garm.any():
+        return np.zeros(len(F), bool), np.zeros(0, int), garm
+    lab = _role_pieces(m, garm)
+    area = m.tri_area()
+    cap = min(RIDER_SHARE * area[garm].sum(), RIDER_MAX_CM2 * 1e-4 * (H / 1.8) ** 2)
+    small = np.flatnonzero(np.bincount(lab[garm], weights=area[garm]) < cap)
+    rf = np.isin(lab, small) & garm
+    sup = garm & ~rf
+    if not rf.any() or not sup.any():
+        return np.zeros(len(F), bool), np.zeros(0, int), sup
+    rv = np.setdiff1d(np.unique(F[rf]), np.unique(F[~rf]))          # vertices used ONLY by rider faces
+    if len(rv):
+        d, _ = cKDTree(_support_samples(V, F, sup)[0]).query(V[rv])
+        rv = rv[d < RIDER_REACH_PCT / 100 * H]
+    return rf, rv, sup
+
+
+def rider_sync(V, F, role, U1, H):
+    """Rider-only vertices take the move (U1 - V) of the closest point of the supporting garment they lie outside of (in place on U1)."""
+    from scipy.spatial import cKDTree
+    rf, rv, sup = fill_riders(V, F, role, H)
+    if not len(rv):
+        return {'riders_vertices': 0}
+    P, fi, si = _support_samples(V, F, sup)
+    _, kk = cKDTree(P).query(V[rv], k=min(12, len(P)))
+    kk = kk.reshape(len(rv), -1)
+    nf = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    nf /= np.maximum(np.linalg.norm(nf, axis=1, keepdims=True), 1e-18)
+    above = ((V[rv][:, None] - P[kk]) * nf[fi[kk]]).sum(2) > -RIDER_BELOW_MM / 1000   # the rider lies on the OUTSIDE of that support
+    ok = above.any(1)
+    rv, kk, above = rv[ok], kk[ok], above[ok]
+    if not len(rv):
+        return {'riders_vertices': 0, 'rider_faces': int(rf.sum())}
+    k = kk[np.arange(len(rv)), above.argmax(1)]
+    D = U1 - V
+    Dk = np.einsum('kj,kjd->kd', _SUPPORT_B[si[k]], D[F[fi[k]]])
+    before = np.linalg.norm(D[rv] - Dk, axis=1)
+    U1[rv] = V[rv] + Dk
+    return {'riders_vertices': int(len(rv)), 'rider_faces': int(rf.sum()), 'moved_back_mm_max': round(float(before.max() * 1000), 1),
+            'moved_back_mm_median': round(float(np.median(before) * 1000), 1)}
+
+
+def coherent_fill(out, body, margin, ring_v=None):
+    """The Amount slider's fill as ONE smooth field (layers.FILL_MODE 'coherent'; the legacy fill is fill_grouped). Returns (U1, info); info has
+    no string values (layers.amount_morph reads a string as a failed group).
+
+    The field f >= 0 lives on the game body's field mesh (fill_field_mesh) with a smoothed outward direction field N. Every garment vertex is
+    projected onto its limb group's part of the body (a sleeve onto its arm, the rest onto the body without the arms; never FILL_NO_PROJECT) and
+    reads the field through a Gaussian kernel (Wk); it moves by ramp x (Wk f) along the normalised Wk N, smoothed over the garment's edges. So
+    everything over the same patch of body (a coat panel, the lapel on it, the buttons sewn on it) moves by nearly the same vector and keeps its
+    offset and layer order. ramp = 0 on the ring vertices (ring_v), rising over RAMP_PCT of the height along the layer.
+    f is the smallest smooth field that clears the garment: one constraint per garment vertex and per FILL_FACE_SAMPLES point of every garment
+    face (ramp-weighted reading >= need = max(0, margin - signed distance to the group's body)), solved as a soft-constrained quadratic
+    (_solve_field) at FILL_SIGMA_PCT, the slope capped at FILL_SLOPE_CAP, the value at FILL_FIELD_CAP; FILL_PASSES re-measure and raise the
+    needs by the residual (constraints making no progress are dropped). Riders then copy the move of the surface under them (rider_sync)."""
+    import time
+    t0 = time.monotonic()
+    H = float(body.H)
+    garm = (out.role != SKIN) & (out.prov != 'game') & (out.prov != 'stitch')
+    U1 = out.V.copy()
+    if not garm.any():
+        return U1, {'no_garment': True}
+    ramp = _fill_ramp(out, garm, H, ring_v)
+    vp = vertex_part(out, np.flatnonzero(garm & (out.prov != 'patch')))
+    gvs = np.flatnonzero((vp >= 0) & (ramp > 0))
+    groups = _fill_groups(body)
+    fb = fill_field_mesh(body)
+    n = len(fb.V)
+    S = _fill_smoother(fb.V, fb.F, FILL_SIGMA_PCT / 100 * H, FILL_SMOOTH_STEPS)
+    N = fb.vn.copy()
+    for _ in range(FILL_NORMAL_SMOOTH):
+        N = np.c_[S(N[:, 0]), S(N[:, 1]), S(N[:, 2])]
+    N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
+    pn = body.part_names
+    subs = {g: _fill_sub_body(fb, [i for i in ids if pn[i] not in FILL_NO_PROJECT] or ids) for g, ids in groups.items()}   # projection
+    msubs = {g: _fill_sub_body(body, ids) for g, ids in groups.items()}                    # signed distance (the same surface, coarse)
+    nV = len(out.V)
+    grp = np.full(nV, '', '<U8')
+    rr, cc, vv = [], [], []
+    for g, ids in groups.items():
+        sel = gvs[np.isin(vp[gvs], ids)]
+        if not len(sel) or subs[g] is None:
+            continue
+        grp[sel] = g
+        dist, tri, bb = subs[g].closest(out.V[sel])
+        sig = FILL_KERNEL_SIGMA_PCT / 100 * H + FILL_KERNEL_DEPTH * dist
+        row, col, w = _kernel_weights(out.V[sel], dist, tri, bb, subs[g], fb, N, sig)
+        rr.append(sel[row])
+        cc.append(col)
+        vv.append(w)
+    if not rr:
+        return U1, {'no_garment': True}
+    Wk = sparse.coo_matrix((np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))), shape=(nV, n)).tocsr()
+    Ud = Wk @ N
+    Ud /= np.maximum(np.linalg.norm(Ud, axis=1, keepdims=True), 1e-12)
+    if FILL_DIR_SMOOTH_PCT > 0:                                     # neighbouring garment vertices share a direction (no shear flips)
+        Sg = _fill_smoother(out.V, out.F[garm], FILL_DIR_SMOOTH_PCT / 100 * H, 1)
+        Ud = np.c_[Sg(Ud[:, 0]), Sg(Ud[:, 1]), Sg(Ud[:, 2])]
+        Ud /= np.maximum(np.linalg.norm(Ud, axis=1, keepdims=True), 1e-12)
+    live = grp != ''
+    vi = np.flatnonzero(live)
+    Fs = out.F[np.flatnonzero(garm & live[out.F].all(1))]
+    A = sparse.vstack([sparse.diags(ramp[vi]) @ Wk[vi]] +
+                      [sum(sparse.diags(bta[j] * ramp[Fs[:, j]]) @ Wk[Fs[:, j]] for j in range(3)) for bta in FILL_FACE_SAMPLES]).tocsr()
+    rsum = np.r_[ramp[vi], np.concatenate([(bta[None] * ramp[Fs]).sum(1) for bta in FILL_FACE_SAMPLES])]
+    pg = np.r_[grp[vi], np.concatenate([grp[Fs[:, 0]] for _ in FILL_FACE_SAMPLES])]
+
+    def points(X):
+        return np.r_[X[vi], np.concatenate([np.einsum('j,fjd->fd', bta, X[Fs]) for bta in FILL_FACE_SAMPLES])]
+
+    def need_at(X):
+        P = points(X)
+        d = np.zeros(len(P))
+        for g in groups:
+            s = pg == g
+            if s.any() and msubs[g] is not None:
+                d[s] = msubs[g].measure(P[s])['d']
+        return np.maximum(margin - d, 0.)
+
+    def disp(f):
+        D = Ud * ((Wk @ f) * ramp)[:, None]
+        D[~live] = 0.
+        return D
+
+    tol = FILL_TOL_MM / 1000
+    need = need_at(out.V)
+    b = need * rsum
+    fcap = FILL_FIELD_CAP * float(np.percentile(need[need > 0], 99)) + margin if (need > 0).any() else 0.
+    Lf = _fill_laplacian(fb.V, fb.F)
+    sigma = FILL_SIGMA_PCT / 100 * H
+
+    def run(b_, f0=None):
+        f_ = _solve_field(A, b_, Lf, sigma, f0)
+        if FILL_SLOPE_CAP > 0:
+            f_ = _slope_cap(f_, fb.V, fb.F, FILL_SLOPE_CAP)
+        return np.minimum(f_, fcap)
+
+    f = run(b)
+    passes = [{'need_mm_max': round(float(need.max() * 1000), 1), 'points_needing': int((need > 0).sum())}]
+    prev = need.copy()
+    live_c = np.ones(len(need), bool)                               # constraints still raised (dropped when a pass made no progress)
+    for _ in range(FILL_PASSES - 1):
+        res = need_at(out.V + disp(f))
+        stuck = (res > tol) & (res > FILL_STUCK_FRAC * prev)        # moving along the field does not clear it (a concave crease, another part)
+        live_c &= ~stuck
+        passes.append({'residual_mm_max': round(float(res.max() * 1000), 1), 'points': int((res > tol).sum()), 'dropped': int((~live_c).sum())})
+        go = live_c & (res > tol)
+        if not go.any():
+            break
+        b = b + np.where(go, res, 0.) * rsum
+        prev = np.where(go, res, prev)
+        f = run(b, f)
+    D = disp(f)
+    res = need_at(out.V + D)
+    passes.append({'final_residual_mm_max': round(float(res.max() * 1000), 1), 'points': int((res > 2e-3).sum())})
+    U1 = out.V + D
+    info = {'passes': passes, 'field_mm_max': round(float(f.max() * 1000), 1), 'constraint_points': int(A.shape[0]), 'field_vertices': int(n)}
+    if RIDER_SYNC:
+        info['riders'] = rider_sync(out.V, out.F, out.role, U1, H)
+    mv = np.linalg.norm(U1 - out.V, axis=1) * 1000
+    info.update({'seconds': round(time.monotonic() - t0, 2), 'moved_mm_max': round(float(mv.max()), 1),
+                 'moved_mm_p90': round(float(np.percentile(mv[mv > .5], 90)), 1) if (mv > .5).any() else 0., 'vertices_moved': int((mv > .5).sum())})
     return U1, info

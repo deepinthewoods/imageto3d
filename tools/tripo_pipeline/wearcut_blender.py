@@ -15,6 +15,7 @@ Any failure leaves the old (`faces`) wearable of that level in place and is reco
 The full labelled levels and their evidence are never touched.
 
 Rewear (Blender): blender -b --factory-startup -t 3 --python wearcut_blender.py -- rewear <module_dir> [--levels 0p4,0p2,0p1] [--force]
+Reedit (Blender, post_select.py): blender -b --factory-startup -t 3 --python wearcut_blender.py -- reedit <module_dir> --lod 0p4 [--edits FILE]
 """
 from pathlib import Path
 import json
@@ -223,13 +224,15 @@ def fit_mirror_plane(base_parts, fit_info, lod_v, lod_f):
 
 # ----------------------------------------------------------------------------------------------- 3 + 4. run and install
 
-def run_wearcut(wc, module, palette_dict, plane_dict, levels, log, feature_labels=None):
+def run_wearcut(wc, module, palette_dict, plane_dict, levels, log, feature_labels=None, label_edits=None):
     (wc / 'palette.json').write_text(json.dumps(palette_dict, indent=1, default=float) + '\n')
     (wc / 'plane.json').write_text(json.dumps(plane_dict, indent=1, default=float) + '\n')
     command = [venv_python(), str(HERE / 'wearcut.py'), str(wc / 'prep'), str(wc), '--module', module,
                '--palette', str(wc / 'palette.json'), '--plane', str(wc / 'plane.json'), '--levels', ','.join(levels)]
     if feature_labels:
         command += ['--feature-labels', feature_labels]
+    if label_edits:
+        command += ['--label-edits', str(label_edits)]
     with open(log, 'w') as handle:
         run = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT)
     if run.returncode != 0:
@@ -374,13 +377,14 @@ def install(rm, out, info, module, pal, plane, result, levels, part_names, wc, l
 
 
 def cut_wearables(rm, out, info, module, pal, make_prep, plane_surface, base_parts, fit_info, levels=ALL_LEVELS, material_cache=None,
-                  palette_dict=None, feature_labels=None, live_objects=False):
+                  palette_dict=None, feature_labels=None, live_objects=False, label_edits=None, plane_dict=None, relabel=True):
     """Whole step; never raises. make_prep(dest): writes prep.npz/prep.json (reduction in-process data or rebuilt for a backfill);
     plane_surface(): (v, f) of the 0.1% level in the normalised frame. Sets info['wearable'] (and each level's record) and returns it.
     feature_labels: opt-in label pass spec (feature_hooks.py: studs | rings:secondary | rings:void...): wearcut.py applies it to the
     high-poly labels before the cut, then feature_relabel.py carries the corrected roles to the labelled full LODs (GLB, colours npz,
     manifest, review.blend; `live_objects` = the level objects are in the open Blender session, as in reduce_model.py). Recorded in
-    info['wearable']['feature_labels']."""
+    info['wearable']['feature_labels']. label_edits: the user's edit file of a chosen LOD (label_edits.py; reedit_module), passed to wearcut.py;
+    plane_dict: reuse this mirror plane instead of fitting it again; relabel False: never rewrite the labelled full LODs (post-select)."""
     t0 = time.monotonic()
     out = Path(out)
     wc = wearcut_dir(out)
@@ -397,12 +401,17 @@ def cut_wearables(rm, out, info, module, pal, make_prep, plane_surface, base_par
             make_prep(wc / 'prep')
         record['prep_seconds'] = round(time.monotonic() - t1, 1)
         t1 = time.monotonic()
-        lod_v, lod_f = plane_surface()
-        plane, plane_info = fit_mirror_plane(base_parts, fit_info, lod_v, lod_f)
+        if plane_dict is not None:
+            plane = sym.Plane(plane_dict['normal'], plane_dict['offset'])
+            plane_info = {k: v for k, v in plane_dict.items() if k not in ('normal', 'offset')}
+            plane_info['reused'] = True
+        else:
+            lod_v, lod_f = plane_surface()
+            plane, plane_info = fit_mirror_plane(base_parts, fit_info, lod_v, lod_f)
         record['plane_seconds'] = round(time.monotonic() - t1, 1)
         t1 = time.monotonic()
         result = run_wearcut(wc, module, palette_dict or info['palette'], {'normal': plane.n.tolist(), 'offset': plane.d, **{k: v for k, v in plane_info.items() if k not in ('normal', 'offset')}},
-                             levels, wc / 'wearcut.log', feature_labels)
+                             levels, wc / 'wearcut.log', feature_labels, label_edits)
         record['wearcut_seconds'] = round(time.monotonic() - t1, 1)
         if result.get('fallback'):
             raise ValueError(result['fallback'])
@@ -418,7 +427,11 @@ def cut_wearables(rm, out, info, module, pal, make_prep, plane_surface, base_par
                       wearcut_json=str((wc / 'wearcut.json')))
         if not ok:
             record['fallback_reason'] = 'every level failed to install: ' + '; '.join(per_level.values())
-        if feature_labels:
+        if result.get('label_edits'):
+            record['label_edits'] = result['label_edits']
+        if feature_labels and not relabel:
+            record['feature_labels'] = {'spec': feature_labels, 'full_levels': 'not relabelled (post-select re-cut)'}
+        elif feature_labels:
             record['feature_labels'] = relabel_full_levels(rm, out, info, pal, wc, result, levels, feature_labels, material_cache, live_objects)
     except Exception as error:  # noqa: BLE001
         traceback.print_exc()
@@ -497,27 +510,12 @@ def load_level_surface(manifest, path):
     return v, f.reshape(-1, 3)
 
 
-def rewear_module(rm, module_dir, levels=ALL_LEVELS, force=False, feature_labels=None):
-    """Re-run only the wearable step of a converted module from its saved outputs (source.glb, reduced/manifest.json, the level GLBs).
-    The previous wearable GLBs / sidecar arrays / wearable.blend are kept under their `_faces` names. Returns the manifest record.
-    feature_labels: an opt-in label pass spec (feature_hooks.py); the cached wearcut/prep is reused and, besides the wearable, the
-    labelled full LODs (GLB, colours npz, manifest, review.blend) get the corrected roles. A module that already ran the same spec is
-    skipped (no --force needed); the earlier files are NOT kept by this function (rewear.py / apply_feature_labels.py back them up)."""
-    import feature_hooks
+def module_context(rm, module_dir, info):
+    """What a re-cut of a converted module needs, exactly as the reduction had it: (palette_dict, pal, make_prep, plane_surface, base_parts,
+    fit_info). make_prep(dest) rebuilds wearcut/prep from source.glb when it is missing; plane_surface() is the 0.1% level for the plane fit."""
     module_dir = Path(module_dir).resolve()
     out = module_dir / 'reduced'
-    manifest_path = out / 'manifest.json'
-    info = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
     module = info.get('module') or module_dir.name
-    spec = feature_hooks.normalise_spec(feature_labels) if feature_labels else None
-    if feature_labels and spec is None:
-        raise ValueError('rewear --feature-labels none: a plain wearable comes back from the backup, not from a re-run')
-    done_spec = ((info.get('wearable') or {}).get('feature_labels') or {}).get('spec')
-    if (info.get('wearable') or {}).get('method') in ('cut', 'mixed') and not force and (spec is None or spec == done_spec):
-        print('REWEAR already cut, skipped', module_dir, flush=True)
-        return info['wearable']
-    if spec is None and done_spec and not force:
-        raise ValueError(f'this module ran feature labels {done_spec!r}: pass --feature-labels {done_spec} (or restore the backup) instead of --force without it')
     inputs = resolve_module_inputs(rm, module_dir, info)
     palette_dict = R.palette_dict(info)    # modules converted before palette.json existed: their legacy tricolor_v1 swatches
     pal = palette_from_dict(palette_dict)
@@ -594,6 +592,31 @@ def rewear_module(rm, module_dir, levels=ALL_LEVELS, force=False, feature_labels
                 return load_level_surface(info, p)
         raise FileNotFoundError('no lod_error_*.glb for the plane fit')
 
+    return palette_dict, pal, make_prep, plane_surface, base_parts, fit_info
+
+
+def rewear_module(rm, module_dir, levels=ALL_LEVELS, force=False, feature_labels=None):
+    """Re-run only the wearable step of a converted module from its saved outputs (source.glb, reduced/manifest.json, the level GLBs).
+    The previous wearable GLBs / sidecar arrays / wearable.blend are kept under their `_faces` names. Returns the manifest record.
+    feature_labels: an opt-in label pass spec (feature_hooks.py); the cached wearcut/prep is reused and, besides the wearable, the
+    labelled full LODs (GLB, colours npz, manifest, review.blend) get the corrected roles. A module that already ran the same spec is
+    skipped (no --force needed); the earlier files are NOT kept by this function (rewear.py / apply_feature_labels.py back them up)."""
+    import feature_hooks
+    module_dir = Path(module_dir).resolve()
+    out = module_dir / 'reduced'
+    manifest_path = out / 'manifest.json'
+    info = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+    module = info.get('module') or module_dir.name
+    spec = feature_hooks.normalise_spec(feature_labels) if feature_labels else None
+    if feature_labels and spec is None:
+        raise ValueError('rewear --feature-labels none: a plain wearable comes back from the backup, not from a re-run')
+    done_spec = ((info.get('wearable') or {}).get('feature_labels') or {}).get('spec')
+    if (info.get('wearable') or {}).get('method') in ('cut', 'mixed') and not force and (spec is None or spec == done_spec):
+        print('REWEAR already cut, skipped', module_dir, flush=True)
+        return info['wearable']
+    if spec is None and done_spec and not force:
+        raise ValueError(f'this module ran feature labels {done_spec!r}: pass --feature-labels {done_spec} (or restore the backup) instead of --force without it')
+    palette_dict, pal, make_prep, plane_surface, base_parts, fit_info = module_context(rm, module_dir, info)
     # keep what is replaced: the old wearable blend (rewritten at the end), the manifest as it was
     if (out / 'wearable.blend').exists() and not (out / 'wearable_faces.blend').exists():
         shutil.copy2(out / 'wearable.blend', out / 'wearable_faces.blend')
@@ -609,17 +632,58 @@ def rewear_module(rm, module_dir, levels=ALL_LEVELS, force=False, feature_labels
     return record
 
 
+def reedit_module(rm, module_dir, lod, edits_file):
+    """Post-select re-cut (post_select.py, 2026-11-27): the cut wearable of ONE level `lod`, with the user's label edits of that LOD
+    transferred to the high-poly labels (wearcut.py --label-edits). Reuses wearcut/prep (rebuilt from source.glb only when missing), the
+    saved mirror plane (wearcut/plane.json) and the module's feature label spec; never relabels the full LODs (the 3D approval pinned
+    lod_error_<lod>.glb). Replaces that level's wearable GLB / sidecar arrays, wearcut/labels.npz and wearcut.json (post_select.py backs them
+    up first); the module-level manifest `wearable` record stays, the re-cut is recorded in manifest `label_edits.<lod>`."""
+    module_dir = Path(module_dir).resolve()
+    out = module_dir / 'reduced'
+    manifest_path = out / 'manifest.json'
+    info = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+    if lod not in info.get('levels', {}):
+        raise ValueError(f'{module_dir}: no level {lod} in the manifest')
+    module = info.get('module') or module_dir.name
+    spec = ((info.get('wearable') or {}).get('feature_labels') or {}).get('spec')
+    palette_dict, pal, make_prep, plane_surface, base_parts, fit_info = module_context(rm, module_dir, info)
+    plane_path = wearcut_dir(out) / 'plane.json'
+    plane_dict = json.loads(plane_path.read_text(encoding='utf-8-sig')) if plane_path.is_file() else None
+    before = info.get('wearable')
+    before_level = json.loads(json.dumps(info['levels'][lod]))
+    record = cut_wearables(rm, out, info, module, pal, make_prep, plane_surface, base_parts, fit_info, (lod,), palette_dict=palette_dict,
+                           feature_labels=spec, label_edits=edits_file, plane_dict=plane_dict, relabel=False)
+    if before is not None:
+        info['wearable'] = before
+    if record.get('status') != 'done':      # nothing was installed: the level keeps its wearable and its manifest entry
+        info['levels'][lod] = before_level
+    info.setdefault('label_edits', {})[lod] = record
+    manifest_path.write_text(json.dumps(info, indent=2, sort_keys=True, default=float) + '\n')
+    return record
+
+
 def main(argv):
     import argparse
     ap = argparse.ArgumentParser(prog='blender -b --python wearcut_blender.py --', description='Re-run only the wearable step of a converted module.')
-    ap.add_argument('command', choices=['rewear'])
+    ap.add_argument('command', choices=['rewear', 'reedit'])
     ap.add_argument('module_dir')
     ap.add_argument('--levels', default=','.join(ALL_LEVELS))
     ap.add_argument('--force', action='store_true', help='run again even if the module already has a cut wearable (rebuilds the cached prep)')
     ap.add_argument('--feature-labels', metavar='SPEC', help='opt-in label pass (feature_hooks.py: studs | rings:secondary | rings:void): the wearable is '
                     're-cut with it and the labelled full LODs relabelled; reuses the cached wearcut/prep; skipped when the module already ran this spec')
+    ap.add_argument('--lod', help='reedit: the one level to re-cut')
+    ap.add_argument('--edits', help='reedit: the label edit file (<module>/reduced/label_edits/lod_<lv>.json); omitted = re-cut without edits')
     a = ap.parse_args(argv)
     import reduce_model as rm
+    if a.command == 'reedit':
+        if not a.lod:
+            ap.error('reedit needs --lod')
+        record = reedit_module(rm, a.module_dir, a.lod, a.edits)
+        print('REEDIT_DONE', json.dumps({k: record.get(k) for k in ('method', 'status', 'seconds', 'fallback_reason', 'label_edits')}, default=str),
+              flush=True)
+        if record.get('status') != 'done':
+            raise SystemExit(1)
+        return
     record = rewear_module(rm, a.module_dir, tuple(a.levels.split(',')), a.force, a.feature_labels)
     print('REWEAR_DONE', json.dumps({k: record.get(k) for k in ('method', 'status', 'seconds', 'fallback_reason')}), flush=True)
 

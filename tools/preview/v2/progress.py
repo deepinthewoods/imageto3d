@@ -6,7 +6,10 @@
     Facts(root, races, set_of) one snapshot for a whole catalog derivation: task index, supervisor holds, convert-list patterns,
                               `convert_locks/*.fails` counts and live job locks.
     unit_progress(...)        `progress` of one unit: views_done / views_total / views_state, fronts_state, held_reason / held_kind,
-                              converting_step, error (DESIGN_PHASE4.md H "Approved tab progress").
+                              convert_with / convert_with_blocked / view_actions / views_omitted (view_choices: what the user may do with the
+                              module's views in the Approved modal, user request 2026-11-28),
+                              converting_step, colab_state / colab_step (the module's `colab_state.json`: `colab: queued` ... shown without a module lock),
+                              error (DESIGN_PHASE4.md H "Approved tab progress").
     views_section / conversions_section / holds_section / status_summary / problems    GET /api/v2/queue and /api/v2/state.
 
 Task names (tools/view_batch.py): `views--<job prefix>--<race>--<module>[-<suffix>]` (the prefix is the job folder's set id, e.g. `S`,
@@ -17,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import sys
 import threading
 import time
@@ -25,7 +29,10 @@ HERE = Path(__file__).resolve().parent
 for _p in (HERE.parent, HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
+if str(HERE.parents[1] / 'tripo_pipeline') not in sys.path:
+    sys.path.insert(0, str(HERE.parents[1] / 'tripo_pipeline'))
 import convert_list  # noqa: E402
+import views_omitted  # noqa: E402  (tools/tripo_pipeline/views_omitted.py: the rules of three- / two-view modules)
 
 try:
     import psutil  # noqa: E402
@@ -347,9 +354,88 @@ class Facts:
 
 # ------------------------------------------------------------------------------------------------------------- unit progress
 
+# the module's `colab_state.json` states (tools/pixal3d_colab_pipeline/DESIGN.md) as the Approved tab / Queue tab words them; `downloaded` has no
+# label: the module is an ordinary local one again (reducing / post-processing)
+COLAB_LABELS = {
+    'staged': 'colab: uploading inputs',
+    'queued': 'colab: queued',
+    'generating': 'colab: generating',
+    'generated': 'colab: generated, waiting for download',
+    'downloading': 'colab: downloading',
+}
+COLAB_DEFERRED = 'colab: generated, in Drive (download later)'     # `generated` while the Queue setting colab_downloads is off
+COLAB_ERROR_CHARS = 120
+
+
+def colab_label(state, downloads: bool = True) -> str | None:
+    """The `colab_state.json` content of a module as its label (`colab: queued`, ... `colab: failed (<error>)`); None for `downloaded` or an
+    unusable file (a missing / corrupt / partial file is no Colab module). `downloads` = the Queue setting `colab_downloads`: while it is off a
+    `generated` module waits in Drive on purpose."""
+    if not isinstance(state, dict) or not isinstance(state.get('state'), str) or not state['state']:
+        return None
+    name = state['state']
+    if name == 'downloaded':
+        return None
+    if name == 'failed':
+        error = ' '.join(str(state.get('error') or '').split())
+        if len(error) > COLAB_ERROR_CHARS:
+            error = error[:COLAB_ERROR_CHARS - 3] + '...'
+        return f'colab: failed ({error})' if error else 'colab: failed'
+    if name == 'generated' and not downloads:
+        return COLAB_DEFERRED
+    return COLAB_LABELS.get(name) or f'colab: {name[:40]}'
+
+
+def colab_downloads(root) -> bool:
+    """The Queue setting `colab_downloads` (the manager downloads finished Colab results only when it is on)."""
+    import settings as app_settings
+    return bool(app_settings.load(root).get('colab_downloads'))
+
+
+def module_colab(root, model_set: str, job_id: str, race: str, module: str) -> dict | None:
+    """{state, label} of a module that has a `colab_state.json` and is not `downloaded` yet, else None. A module whose processing stage runs
+    on Colab CPU runtimes (`colab_reduce.json`, tools/pixal3d_colab_pipeline/REDUCE.md) gets its label from that file the same way."""
+    folder = Path(root) / 'models' / model_set / job_id / race / module
+    state = _json(folder / 'colab_state.json')
+    label = colab_label(state, colab_downloads(root) if isinstance(state, dict) and state.get('state') == 'generated' else True)
+    if label:
+        return {'state': state['state'], 'label': label}
+    reduce = _json(folder / 'colab_reduce.json')
+    label = reduce_label(reduce, colab_downloads(root) if isinstance(reduce, dict) and reduce.get('state') == 'processed' else True)
+    return {'state': reduce['state'], 'label': label} if label else None
+
+
+# `colab_reduce.json` states as labels; `downloaded` has none (the module is local again: convert_job finishes it)
+REDUCE_LABELS = {
+    'staged': 'colab cpu: waiting to upload',
+    'uploading': 'colab cpu: uploading',
+    'queued': 'colab cpu: queued',
+    'processing': 'colab cpu: processing',
+    'processed': 'colab cpu: processed, waiting for download',
+    'downloading': 'colab cpu: downloading',
+}
+
+
+def reduce_label(state, downloads: bool = True) -> str | None:
+    if not isinstance(state, dict) or not isinstance(state.get('state'), str) or not state['state'] or state['state'] == 'downloaded':
+        return None
+    name = state['state']
+    if name == 'failed':
+        error = ' '.join(str(state.get('error') or '').split())
+        if len(error) > COLAB_ERROR_CHARS:
+            error = error[:COLAB_ERROR_CHARS - 3] + '...'
+        return f'colab cpu: failed ({error})' if error else 'colab cpu: failed'
+    if name == 'processed' and not downloads:
+        return 'colab cpu: processed, in Drive (download later)'
+    return REDUCE_LABELS.get(name) or f'colab cpu: {name[:40]}'
+
+
 def module_step(root, model_set: str, job_id: str, race: str, module: str) -> str:
     """What a module being converted is doing now, from its files (convert_job.py writes module_conversion only at the end)."""
     folder = Path(root) / 'models' / model_set / job_id / race / module
+    colab = module_colab(root, model_set, job_id, race, module)
+    if colab:                                # waiting for / on Colab: the local files below are not the module's state
+        return colab['label']
     if (folder / 'reduced' / 'manifest.json').exists():
         return 'post-processing (split / align / winding)'
     if (folder / 'reduced').is_dir():
@@ -367,7 +453,129 @@ def module_step(root, model_set: str, job_id: str, race: str, module: str) -> st
 def empty_progress(error: str | None = None) -> dict:
     return {'views_done': None, 'views_total': None, 'views_state': None, 'views_task': None, 'views_attempts': None,
             'fronts_state': None, 'fronts_task': None, 'held_reason': None, 'held_kind': None, 'held_detail': None,
-            'converting_step': None, 'converting_pid': None, 'convert_fails': None, 'error': error}
+            'converting_step': None, 'converting_pid': None, 'convert_fails': None, 'colab_state': None, 'colab_step': None, 'error': error,
+            'convert_with': None, 'convert_with_blocked': None, 'view_actions': None, 'views_blocked': None, 'views_omitted': None}
+
+
+# ------------------------------------------------------------------------------------------------------------- view choices
+# What the USER may do with a module's views in the Approved modal (user request 2026-11-28; actions.py ops convert_with_views, view_exclude,
+# view_regenerate). The supported view sets are the ones of tools/tripo_pipeline/views_omitted.py and are not widened here.
+
+VIEW_STAGES = ('processing_views', 'multiview_ready')          # the stages whose units carry view choices
+TASK_BUSY = ('launching', 'running')                           # a Codex image job of the module is starting or running
+STAGED_REASON = ('the job is already staged for conversion (multiview_ready): its views and views_omitted.json are frozen in the job record, '
+                 'so they cannot change any more')
+BUSY_REASON = 'a Codex image job is generating views for this module right now; try again when it has finished'
+
+
+def omission_for(present) -> tuple[list[str] | None, str | None]:
+    """(omitted views, None) when the views `present` are a set a module can be converted from: all four ([]), three (one non-front view
+    missing) or two (front + back, both three-quarter views missing); else (None, why not). The rules of views_omitted.parse."""
+    present = set(present) & set(VIEWS)
+    if 'front' not in present:
+        return None, 'front.png is missing: the front view is always required'
+    missing = [v for v in VIEWS if v not in present]
+    if len(missing) <= 1 or sorted(missing) == sorted(views_omitted.TWO_VIEW_OMITTED):
+        return missing, None
+    have = ', '.join(v for v in VIEWS if v in present)
+    return None, (f'only {have} would be left: a module is converted from all four views, from three (one non-front view missing) or from '
+                  f'two (front + back); {" and ".join(missing)} would be missing')
+
+
+def marker_omitted(module_dir) -> tuple[list[str], str | None]:
+    """(omitted views of the module's views_omitted.json, None), ([], None) without a marker, ([], error) for an invalid one."""
+    try:
+        return views_omitted.omitted_views(module_dir), None
+    except (ValueError, OSError) as exc:
+        return [], str(exc)
+
+
+def view_choices(stage: str | None, present, task_state: str | None, has_task: bool, queue_views, omitted: list[str],
+                 converting: str | None = None) -> dict:
+    """The view choices of one module: {convert_with: {views, omitted} | None, convert_with_blocked: reason | None,
+    view_actions: {view: {exclude: {views, omitted} | None, exclude_blocked, regenerate: bool, regenerate_blocked}},
+    views_blocked: the reason that blocks every choice of the module (converting, staged, a Codex job in flight) | None}.
+    `present` = the view PNGs in the module folder, `task_state` / `has_task` / `queue_views` = the module's views task (its state, whether
+    it exists, the views it writes when its descriptor carries a prompt a new Codex job can be started from, else none), `omitted` = the
+    views its views_omitted.json already names, `converting` = why the module's conversion has started (None = it has not). Pure: actions.py calls it again on fresh
+    facts under its locks, so the buttons and the server never disagree on the rules."""
+    present = [v for v in VIEWS if v in set(present)]
+    common = converting or (STAGED_REASON if stage == 'multiview_ready' else None) or (BUSY_REASON if task_state in TASK_BUSY else None)
+    out = {'convert_with': None, 'convert_with_blocked': None, 'view_actions': {}, 'views_blocked': common}
+    missing, why = omission_for(present)
+    if len(present) < len(VIEWS) and not (missing is not None and sorted(missing) == sorted(omitted)):
+        if missing is None:
+            out['convert_with_blocked'] = why
+        elif common:
+            out['convert_with_blocked'] = common
+        else:
+            out['convert_with'] = {'views': present, 'omitted': missing}
+    for view in present:
+        entry = {'exclude': None, 'exclude_blocked': None, 'regenerate': False, 'regenerate_blocked': None}
+        if view == 'front':
+            entry['exclude_blocked'] = 'the front view is always required'
+        else:
+            rest = [v for v in present if v != view]
+            gone, reason = omission_for(rest)
+            if gone is None:
+                entry['exclude_blocked'] = f'without {view} {reason}'
+            elif common:
+                entry['exclude_blocked'] = common
+            else:
+                entry['exclude'] = {'views': rest, 'omitted': gone}
+        if common:
+            entry['regenerate_blocked'] = common
+        elif not has_task:
+            entry['regenerate_blocked'] = 'this module has no views task a new Codex job could be started from'
+        elif view not in set(queue_views or ()):
+            entry['regenerate_blocked'] = 'the views task of this module cannot generate this view (it has no prompt, or does not write it)'
+        else:
+            entry['regenerate'] = True
+        out['view_actions'][view] = entry
+    return out
+
+
+def submission_reason(root, model_set, job_id, race: str, module: str) -> str | None:
+    """Why the module's conversion counts as started (a submission record or reduced output under models/), else None."""
+    if not model_set or not job_id:
+        return None
+    folder = Path(root) / 'models' / str(model_set) / str(job_id) / race / module
+    for name in ('studio_submission.json', 'colab_state.json', 'reduced'):
+        if (folder / name).exists():
+            return f'the conversion of this module has already started (models/{model_set}/{job_id}/{race}/{module}/{name} exists)'
+    return None
+
+
+VIEW_FAILURE_CHARS = 220
+
+
+def view_failure(root, st: dict) -> tuple[str | None, str | None]:
+    """Why a views task failed (user 2026-11-28: show it in the Approved modal): (short reason, longer detail). From the status
+    `error` view_batch.py records for invalid outputs, else the Codex job report of the last attempt (result.md: its opening line is the
+    verdict, the bullets the attempts and checks), else the last line of its log (e.g. a codex CLI error)."""
+    jobs = st.get('jobs')
+    last = jobs[-1] if isinstance(jobs, list) and jobs else None
+    job = (last.get('job') if isinstance(last, dict) else last) if last else st.get('job')
+    lines = []
+    if isinstance(job, str) and job and '/' not in job and '\\' not in job:
+        folder = Path(root) / '.codex_jobs' / job
+        for name in ('result.md', 'log.txt'):
+            try:
+                text = (folder / name).read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                continue
+            got = [' '.join(x.split()) for x in text.splitlines() if x.strip()]
+            if name == 'log.txt':
+                got = got[-2:]
+            if got:
+                lines = got
+                break
+    err = ' '.join(str(st.get('error') or '').split())
+    reason = err or (lines[0] if lines else None)
+    detail = '\n'.join(([err] if err else []) + lines[:6]) or None
+    if reason and len(reason) > VIEW_FAILURE_CHARS:
+        reason = reason[:VIEW_FAILURE_CHARS - 3] + '...'
+    return reason, detail
 
 
 def unit_progress(root, set_name: str, unit: dict, job: dict | None, facts: Facts) -> dict:
@@ -396,15 +604,20 @@ def unit_progress(root, set_name: str, unit: dict, job: dict | None, facts: Fact
             outputs = set(task_outputs(root, name)) & set(VIEWS)
             out.update(views_state=state, views_task=name, views_attempts=st['attempts'])
             if state == 'failed' and not out['error']:
-                out['error'] = f'views task failed after {st["attempts"]} attempt(s): {name}'
+                reason, detail = view_failure(root, st)
+                out['error'] = f'views task failed after {st["attempts"]} attempt(s)' + (f': {reason}' if reason else f': {name}')
+                out['views_failure'] = detail or reason
         # the views the module ends with: the task's outputs plus the views already there (a legacy task kept the concept front; a
         # two-view gnome task writes back.png only); without a task (not queued yet) all four
         needed = (outputs | images) if outputs else (set(VIEWS) | images)
         total = len(needed)
         out.update(views_total=total, views_done=total if state == 'done' else len(images & needed))
+        _add_view_choices(root, out, job, race, module, images, state, name)
     else:
         total = len(images) or len(VIEWS)
         out.update(views_done=total, views_total=total)
+        if job is not None and job['stage'] == 'multiview_ready' and status not in ('reduced', 'pin_missing'):
+            _add_view_choices(root, out, job, race, module, images, None, None)
     # held: supervisor hold > held_conversions/ > excluded > not in the convert list
     reasons = facts.hold_reasons(set_name, job['name'] if job else None, race, module, claimed=job is not None or status != 'missing')
     stage = job['stage'] if job else None
@@ -428,12 +641,29 @@ def unit_progress(root, set_name: str, unit: dict, job: dict | None, facts: Fact
         holder = lock_holder(lock)
         if holder:
             out.update(converting_step=module_step(root, job['model_set'], job['id'], race, module), converting_pid=holder)
+    if job and status not in ('reduced', 'pin_missing', 'missing'):
+        # a Colab module waits without any module lock (the manager owns it): its own state, not the lock's
+        colab = module_colab(root, job['model_set'], job['id'], race, module)
+        if colab:
+            out.update(colab_state=colab['state'], colab_step=colab['label'])
     fails = facts.fails.get(job['name']) if job else None
     if fails and status in ('ready', 'converting', 'failed'):
         out['convert_fails'] = fails
         if fails >= CONVERT_MAX_TRIES and not out['error']:      # below the limit the worker simply tries again
             out['error'] = f'conversion failed {fails} times; the convert worker no longer takes this job (Reset in the Queue tab)'
     return out
+
+
+def _add_view_choices(root, out: dict, job: dict, race: str, module: str, images: set, state: str | None, name: str | None) -> None:
+    """Fill `convert_with`, `convert_with_blocked`, `view_actions` and `views_omitted` of a unit whose job is in VIEW_STAGES."""
+    module_dir = Path(root) / job['stage'] / job['name'] / race / module
+    omitted, marker_error = marker_omitted(module_dir)
+    converting = submission_reason(root, job.get('model_set'), job.get('id'), race, module)
+    queue_views = task_outputs(root, name) if name and _task_raw(root, name).get('prompt') else []
+    choices = view_choices(job['stage'], images, state, bool(name), queue_views, omitted, converting)
+    if marker_error and choices['convert_with']:
+        choices['convert_with'], choices['convert_with_blocked'] = None, marker_error
+    out.update(choices, views_omitted=omitted or None)
 
 
 def card_badges(units: list[dict]) -> list[dict]:
@@ -450,6 +680,12 @@ def card_badges(units: list[dict]) -> list[dict]:
     converting = sum(1 for u in live if u['status'] == 'converting')
     if converting:
         badges.append({'text': f'converting {converting}/{n}', 'tone': 'info'})
+    colab_failed = sum(1 for u in live if u['progress'].get('colab_state') == 'failed')
+    colab_waiting = sum(1 for u in live if u['progress'].get('colab_state') and u['progress']['colab_state'] != 'failed')
+    if colab_waiting:
+        badges.append({'text': f'colab {colab_waiting}/{n}', 'tone': 'info'})
+    if colab_failed:
+        badges.append({'text': f'colab failed {colab_failed}', 'tone': 'error'})
     held = sum(1 for u in live if u['progress']['held_kind'] in ('supervisor', 'held_conversions'))
     if held:
         badges.append({'text': f'held {held}', 'tone': 'warn'})
@@ -488,7 +724,56 @@ def views_section(root, now: float | None = None, limit: int = 200) -> dict:
             tail = (tail_text(launcher_root(root, name) / '.codex_jobs' / job / 'log.txt')
                     if isinstance(job, str) and job and '/' not in job and '\\' not in job and job not in ('.', '..') else '')
             failed.append({'name': name, 'attempts': st['attempts'], 'job': job, 'exit': st['exit'], 'log_tail': tail})
-    return {'counts': counts, 'by_kind': by_kind, 'running': running[:limit], 'failed': failed[:limit], 'total': len(index['tasks'])}
+    return {'counts': counts, 'by_kind': by_kind, 'running': running[:limit], 'failed': failed[:limit], 'total': len(index['tasks']),
+            'pause': views_limit_pause(root, now), 'jobs_in_processing_views': _count_job_folders(Path(root) / 'processing_views')}
+
+
+# the view runner's own log (services.py `views` log_stems); the LIMIT pause lives only in the runner's memory, its log line is the one record
+VIEWS_LOG_STEMS = ('views_win', 'view_batch_win8', 'view_batch_win')
+LIMIT_TAIL_BYTES = 65536
+_START_RE = re.compile(r'^\d{2}:\d{2}:\d{2} START ')
+_LIMIT_RE = re.compile(r'^(\d{2}:\d{2}:\d{2}) LIMIT (\S+?): (.*?), paused until (\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s*$')
+
+
+def _count_job_folders(folder: Path) -> int:
+    try:
+        with os.scandir(folder) as entries:
+            return sum(1 for e in entries if '--' in e.name and e.is_dir())
+    except OSError:
+        return 0
+
+
+def views_limit_pause(root, now: float | None = None) -> dict | None:
+    """The view runner's pause on a Codex usage limit, or None. tools/view_batch.py keeps `pause_until` in memory and logs
+    `HH:MM:SS LIMIT <task>: <reason>, paused until YYYY-MM-DD HH:MM`; the pause counts while the newest such line's time is still ahead and
+    the runner has not logged a START since (a restarted runner forgets the pause and starts jobs again). {reason, until (epoch), until_text,
+    at, task, limited (LIMIT lines of the same until)}. Read-only, a tail of the runner's out log."""
+    from datetime import datetime
+    now = time.time() if now is None else now
+    files = [batch(root) / f'{stem}.out.log' for stem in VIEWS_LOG_STEMS]
+    files = [f for f in files if f.exists()]
+    if not files:
+        return None
+    lines = tail_text(max(files, key=lambda f: f.stat().st_mtime), LIMIT_TAIL_BYTES).splitlines()
+    found, limited = None, 0
+    for line in lines:
+        if _START_RE.match(line):
+            found, limited = None, 0
+            continue
+        match = _LIMIT_RE.match(line.strip())
+        if match:
+            until_text = match.group(4)
+            limited = limited + 1 if found and found['until_text'] == until_text else 1
+            found = {'reason': match.group(3), 'until_text': until_text, 'at': match.group(1), 'task': match.group(2)}
+    if not found:
+        return None
+    try:
+        until = datetime.strptime(found['until_text'], '%Y-%m-%d %H:%M').timestamp()
+    except ValueError:
+        return None
+    if until <= now:
+        return None
+    return {**found, 'until': until, 'limited': limited}
 
 
 def _job_folder(root, job: str) -> Path | None:
@@ -499,9 +784,21 @@ def _job_folder(root, job: str) -> Path | None:
     return None
 
 
-def conversions_section(root) -> dict:
-    """`conversions` of GET /api/v2/queue: the job(s) a worker holds and the module(s) being converted, the convert_events.log tail, the jobs
-    with failures (Reset = op convert_reset) and the staged jobs the worker ignores (`convert_list.held_jobs`; Release = op release)."""
+def _lock_age(path: Path, now: float) -> tuple[float | None, float | None]:
+    """(started, elapsed) of a convert lock file: its mtime is when the holder claimed it (claim_module links a freshly written temp file), so
+    this is how long the job / module has been held. (None, None) when the file cannot be read."""
+    try:
+        started = path.stat().st_mtime
+    except OSError:
+        return None, None
+    return started, max(0.0, round(now - started, 1))
+
+
+def conversions_section(root, now: float | None = None) -> dict:
+    """`conversions` of GET /api/v2/queue: the job(s) a worker holds and the module(s) being converted (`started` / `elapsed`: how long the
+    holder has had the lock, for the "Now running" strip), the convert_events.log tail, the jobs with failures (Reset = op convert_reset) and
+    the staged jobs the worker ignores (`convert_list.held_jobs`; Release = op release)."""
+    now = time.time() if now is None else now
     locks = convert_locks(root)
     current = []
     for job, holder in sorted(locks['locks'].items()):
@@ -519,14 +816,59 @@ def conversions_section(root) -> dict:
             module_holder = lock_holder(module_locks / name)
             if module_holder:
                 race, _, module = name[:-5].partition('__')
+                started, elapsed = _lock_age(module_locks / name, now)
                 modules.append({'job': job, 'module': f'{race}/{module}', 'holder_pid': module_holder,
-                                'step': module_step(root, model_set, job_id, race, module)})
-        current += modules or [{'job': job, 'module': None, 'holder_pid': holder, 'step': None}]
+                                'step': module_step(root, model_set, job_id, race, module), 'started': started, 'elapsed': elapsed})
+        if not modules:
+            started, elapsed = _lock_age(batch(root) / 'convert_locks' / f'{job}.lock', now)
+            modules = [{'job': job, 'module': None, 'holder_pid': holder, 'step': None, 'started': started, 'elapsed': elapsed}]
+        current += modules
     return {'current': current, 'events_tail': tail_lines(batch(root) / 'convert_events.log'),
             'fails': [{'job': job, 'count': n, 'stuck': n >= CONVERT_MAX_TRIES} for job, n in sorted(locks['fails'].items())],
             'max_tries': CONVERT_MAX_TRIES,
             'held': convert_list.held_jobs(root),
             'excludes': [p for p in convert_list.patterns(root) if p.startswith('!')]}
+
+
+LANE_FRESH_S = 90.0                # the lane rewrites status.json at least every 10 s (tools/hyper3d_pipeline/lane.py STATUS_EVERY_S)
+LANE_SLOT_WAIT = 'submit: waiting for the submit slot'
+
+
+def hyper3d_lane_section(root, now: float | None = None) -> dict:
+    """`hyper3d_lane` of GET /api/v2/queue (the multi-tab Hyper3D lane, tools/hyper3d_pipeline/LANE.md): a cheap read of
+    `.codex_jobs/_batch/hyper3d_lane/status.json` and a count of `requests/*.json`; nothing is locked or written.
+    {alive, state, pid, slots, window, draining, gate, requests (files = queued + in tabs), queued, updated, age,
+    tabs: [{rid, key, job, set, phase, waiting (still waits for the submit slot), hold, opened, elapsed (s since `opened`), note}]}.
+    alive = the status file's pid is a live process and its heartbeat is fresh and not `stopped`; a dead lane lists no tabs."""
+    now = time.time() if now is None else now
+    folder = batch(root) / 'hyper3d_lane'
+    status = _json(folder / 'status.json')
+    status = status if isinstance(status, dict) else {}
+    try:
+        with os.scandir(folder / 'requests') as entries:
+            requests = sum(1 for e in entries if e.name.endswith('.json'))
+    except OSError:
+        requests = 0
+    pid = status.get('pid') if isinstance(status.get('pid'), int) and not isinstance(status.get('pid'), bool) else None
+    updated = status.get('updated')
+    try:
+        from datetime import datetime
+        age = round(now - datetime.fromisoformat(str(updated)).timestamp(), 1)
+    except (TypeError, ValueError, OverflowError, OSError):
+        age = None
+    alive = bool(pid and pid_alive(pid) and age is not None and age <= LANE_FRESH_S and status.get('state') != 'stopped')
+    tabs = []
+    for tab in (status.get('tabs') if alive and isinstance(status.get('tabs'), list) else []):
+        if not isinstance(tab, dict):
+            continue
+        job = str(tab.get('job') or '')
+        phase = str(tab.get('phase') or '')
+        tabs.append({'rid': tab.get('rid'), 'key': tab.get('key'), 'job': job, 'set': job.partition('--')[0] or None, 'phase': phase,
+                     'waiting': phase.startswith(LANE_SLOT_WAIT), 'hold': bool(tab.get('hold')), 'opened': tab.get('opened'),
+                     'elapsed': iso_age(tab.get('opened'), now), 'note': tab.get('note') or ''})
+    return {'alive': alive, 'state': status.get('state'), 'pid': pid, 'slots': status.get('slots'), 'window': bool(status.get('window')),
+            'draining': bool(status.get('draining')), 'gate': status.get('gate'), 'reason': status.get('reason'), 'requests': requests,
+            'queued': status.get('queued'), 'updated': updated, 'age': age, 'tabs': tabs}
 
 
 DRIFT = ' colour DRIFT'

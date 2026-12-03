@@ -39,6 +39,19 @@ and its own gate (`monster_lane.plan_starts`: the conversion hold, the manual pa
 `monster_lane.py run` (`monster_lane.task_argv`), and its result is judged by `monster_lane.finish_outcome` (done / requeue for "Hyper3D
 profile busy" or a gate that closed mid-run / failed; never an automatic retry of a paid step). Reconcile never cancels it for want of a set
 approval (`_approved_in`); a task whose frozen view list is gone is cancelled by the lane's own plan.
+
+LABEL REVIEW LANE (2026-11-27; label_review_lane.py). `label_review` tasks (the 3D dialog's Queue label review: full_pass.py, prepare ->
+Sonnet judges -> apply for one set) share the queue, the attempts, the wrapper and the adopt / orphan / kill machinery too. One at a time,
+outside the layer pool (`_start_label_reviews`; nothing starts in mode `pause`); checked right before the start (trashed / approved / not in
+3D any more -> failed with the reason); its verdict needs no publication; never retried automatically (max_attempts 1); reconcile never
+cancels it for want of an approval. Kill & retry stops its runner and wrapper; judges still running finish on their own (they only write
+decisions.json files), and the fresh attempt resumes from what they wrote.
+
+COLOUR LOD LANE (2026-11-29; colour_lod_lane.py). `colour_lod` tasks (the 3D dialog's Colour LODs: tools/tripo_pipeline/colour_lod.py <module_dir>
+--force, one task per unit) share the queue, the attempts, the wrapper and the adopt / orphan / kill machinery too. ONE at a time in the whole
+app, outside the layer pool (`_start_colour_lods`; nothing starts in mode `pause`); checked right before the start (trashed / approved / the
+unit gone or converted again -> failed with the reason); its verdict is the outcome (nothing is published); never retried automatically
+(max_attempts 1); reconcile never cancels it for want of an approval.
 """
 from __future__ import annotations
 
@@ -61,9 +74,12 @@ import serve  # noqa: E402  (tools/preview/serve.py, used as a library)
 import actions  # noqa: E402
 import builds  # noqa: E402
 import catalog  # noqa: E402
+import colour_lod_lane  # noqa: E402  (the colour_lod lane: colour-guided LODs of one unit at a time)
 import decisions  # noqa: E402
 import guard  # noqa: E402
+import label_review_lane  # noqa: E402  (the label_review lane: one whole-set label review at a time)
 import monster_lane  # noqa: E402  (phase 5: the monster_convert lane)
+import set_trash  # noqa: E402  (claimed sets in the trash stay stopped: DESIGN.md section 7)
 import settings as app_settings  # noqa: E402
 import taskqueue  # noqa: E402
 
@@ -75,6 +91,7 @@ except ImportError:      # the conservative fallback below
 REPO = HERE.parents[2]
 RUN_TASK = HERE / 'run_task.py'
 BUILD_PY = REPO / 'tools' / 'layers' / 'build.py'
+POST_SELECT_PY = REPO / 'tools' / 'tripo_pipeline' / 'post_select.py'   # the layers lane's command (it runs BUILD_PY itself)
 PRESENCE_FILE = Path('C:/Users/niall/.claude/presence.json')
 PRESENCE_FRESH_S = 30.0
 AWAY_IDLE_S = 300.0
@@ -362,8 +379,9 @@ class Orchestrator:
 
     def __init__(self, root: Path, *, argv_for=None, idle=None, interval: float = INTERVAL, stale_interval: float = STALE_INTERVAL,
                  scan_stale: bool = True, require_approval: bool = True, reconcile_queue: bool = True,
-                 monster_ready: threading.Event | None = None) -> None:
+                 monster_ready: threading.Event | None = None, app_url: str | None = None) -> None:
         self.root = Path(root)
+        self.app_url = app_url                         # this server's URL, for the label review lane (None: the default port)
         self.queue = taskqueue.for_root(self.root)
         self.argv_for = argv_for or self.default_argv
         self.idle = idle or idle_seconds
@@ -475,6 +493,14 @@ class Orchestrator:
         pool = pool_status(self.root, idle, None)
         started = self._start_queued(pool['limit'], now)
         try:
+            started += self._start_label_reviews(pool, now)
+        except Exception as exc:  # noqa: BLE001  (never stops the layer builds)
+            self.errors = (self.errors + [f'label review lane: {type(exc).__name__}: {exc}'])[-20:]
+        try:
+            started += self._start_colour_lods(pool, now)
+        except Exception as exc:  # noqa: BLE001  (never stops the layer builds)
+            self.errors = (self.errors + [f'colour LOD lane: {type(exc).__name__}: {exc}'])[-20:]
+        try:
             started += self._start_monsters(now, idle)
         except Exception as exc:  # noqa: BLE001  (a damaged monster root never stops the layer builds)
             self.errors = (self.errors + [f'monster lane: {type(exc).__name__}: {exc}'])[-20:]
@@ -570,6 +596,10 @@ class Orchestrator:
     def _approved(self, task: dict) -> bool:
         if task['lane'] == monster_lane.LANE:                  # the lane's own check (its frozen view list still stands), always applied
             return monster_lane.task_wanted(self.root, task)[0]
+        if task['lane'] == label_review_lane.LANE:             # an unapproved set in the 3D stage, not in the trash
+            return label_review_lane.wanted(self.root, task)[0]
+        if task['lane'] == colour_lod_lane.LANE:               # a reduced unit of an unapproved set in the 3D stage, not in the trash
+            return colour_lod_lane.wanted(self.root, task)[0]
         return not self.require_approval or actions.task_approved(self.root, task)
 
     def _publication_problem(self, task: dict, verdict: dict) -> str | None:
@@ -581,7 +611,7 @@ class Orchestrator:
         if task['lane'] == 'bare':
             ptr = builds.bare_pointer(self.root, str(args.get('race') or task.get('unit')), fresh=True)
         else:
-            if not args.get('module_dir') or args.get('lod') not in decisions.LOD_LEVELS:
+            if not args.get('module_dir') or args.get('lod') not in decisions.ALL_LODS:
                 return 'the task names no module / LOD'
             ptr = builds.pointer_at(Path(args['module_dir']), args['lod'], fresh=True)
         if not ptr or ptr.get('build_id') != build_id:
@@ -602,6 +632,10 @@ class Orchestrator:
             catalog.invalidate()
             return
         ok, error, retryable = classify(result)
+        if task['lane'] in (label_review_lane.LANE, colour_lod_lane.LANE):   # its verdict is the outcome: nothing is published, nothing is retried by itself
+            self.queue.finish(task['id'], task.get('token'), ok, result, error)
+            catalog.invalidate()
+            return
         if ok:
             problem = self._publication_problem(task, result.get('last_json'))
             if problem is None:
@@ -842,7 +876,8 @@ class Orchestrator:
         """Make the queue agree with the decisions (the queue is a derived cache, review F7 / F9). Idempotent. Every NEW database (missing,
         replaced, repaired, or the first one this orchestrator sees) first merges the surviving attempts into it by attempt identity, whatever
         rows it already holds (re-check R5, phase 4 review F12); each set is reconciled on its own (a failure is logged, R10)."""
-        out = {'repaired': None, 'adopted': 0, 'recovered': [], 'queued': {}, 'cancelled': 0, 'revoked': [], 'quarantined': [], 'errors': []}
+        out = {'repaired': None, 'adopted': 0, 'recovered': [], 'queued': {}, 'cancelled': 0, 'revoked': [], 'quarantined': [], 'errors': [],
+               'trash': {}}
         health = self.queue.check()
         if health.get('corrupt'):
             out['repaired'] = self.repair_queue()
@@ -856,6 +891,21 @@ class Orchestrator:
                     self.queue.event('adopt', note)
                 self._claims_scanned = self._db_identity()
         out['recovered'] = actions.recover_transactions(self.root)
+        try:
+            # sets in the trash stay stopped (DESIGN.md section 7): task descriptors that appeared since are withdrawn, missing exclude lines
+            # put back. They are not in derived['sets'], so nothing below queues, cancels for another reason or revokes anything of theirs.
+            kept = set_trash.enforce(self.root)
+            out['trash'] = {k: v for k, v in kept.items() if k != 'errors' and v}
+            for set_name, names in (kept.get('withdrawn') or {}).items():
+                self.queue.event('trash', f'{set_name} is in the trash: withdrew {len(names)} task descriptor(s) that appeared ({", ".join(names[:4])})')
+            for set_name, lines in (kept.get('excluded') or {}).items():
+                self.queue.event('trash', f'{set_name} is in the trash: put back {", ".join(lines)} in convert_sets.txt')
+            for text in kept.get('errors') or []:
+                out['errors'].append(text)
+                if text not in self.errors:
+                    self.errors = (self.errors + [text])[-20:]
+        except Exception as exc:  # noqa: BLE001  (the trash never stops the builds of the other sets)
+            self.errors = (self.errors + [f'trash: {type(exc).__name__}: {exc}'])[-20:]
         derived = catalog.derive_all(self.root)
         for name, info in sorted(derived['sets'].items()):
             try:
@@ -865,7 +915,8 @@ class Orchestrator:
                 out['errors'].append(text)
                 self.errors = (self.errors + [text])[-20:]
         out['cancelled'] = self._cancel_withdrawn(derived)
-        if out['queued'] or out['cancelled'] or out['revoked'] or out['quarantined'] or out['recovered'] or out['repaired'] or out['adopted']:
+        if out['queued'] or out['cancelled'] or out['revoked'] or out['quarantined'] or out['recovered'] or out['repaired'] or out['adopted'] \
+                or out['trash']:
             catalog.invalidate()
         return out
 
@@ -916,7 +967,7 @@ class Orchestrator:
 
     @staticmethod
     def _approved_in(derived: dict, task: dict) -> bool:
-        if task['lane'] == monster_lane.LANE:                  # no set approval: the lane's plan cancels the unwanted ones itself
+        if task['lane'] in (monster_lane.LANE, label_review_lane.LANE, colour_lod_lane.LANE):   # no set approval: each lane cancels / fails its unwanted ones itself
             return True
         args = task.get('args') if isinstance(task.get('args'), dict) else {}
         if task['lane'] == 'bare':
@@ -1044,11 +1095,18 @@ class Orchestrator:
         of THIS project root (never the builder's default, the real repository's cache), module builds to `<module_dir>/layers`."""
         if task['lane'] == monster_lane.LANE:
             return monster_lane.task_argv(self.root, task)
+        if task['lane'] == label_review_lane.LANE:
+            return label_review_lane.task_argv(self.root, task, getattr(self, 'app_url', None))
+        if task['lane'] == colour_lod_lane.LANE:
+            return colour_lod_lane.task_argv(self.root, task)
         args = task.get('args') or {}
         if task['lane'] == 'bare':
             race = str(args['race'])
             return [sys.executable, str(BUILD_PY), 'bare', race, '--out', str(builds.bare_root(self.root) / race)]
-        argv = [sys.executable, str(BUILD_PY), 'module', str(args['module_dir']), '--lod', str(args['lod']), '--out', str(Path(args['module_dir']) / 'layers')]
+        # tools/tripo_pipeline/post_select.py (2026-11-27): the post-select step at THIS LOD (deferred split / align / fit / winding; with label
+        # edits the edited shadow module), then tools/layers/build.py on the build source (builds.build_source), its stdout passed through.
+        # Same command shape as build.py's `module` form; --expect-source-sha256 is the pinned digest of the DEFAULT LOD GLB.
+        argv = [sys.executable, str(POST_SELECT_PY), 'module', str(args['module_dir']), '--lod', str(args['lod']), '--out', str(Path(args['module_dir']) / 'layers')]
         if isinstance(args.get('glb_sha256'), str):
             argv += ['--expect-source-sha256', args['glb_sha256']]
         return argv
@@ -1089,6 +1147,36 @@ class Orchestrator:
                 started += 1
         return started
 
+    def _start_label_reviews(self, pool: dict, now: float) -> int:
+        """The label review lane (label_review_lane.py): ONE at a time, outside the layer pool; nothing starts while the mode is `pause`.
+        A queued review whose set is not reviewable any more (trashed, approved, left the 3D stage) fails with that reason instead of starting."""
+        if pool.get('mode') == 'pause' or self.queue.count(taskqueue.ACTIVE, lanes=(label_review_lane.LANE,)) >= label_review_lane.LIMIT:
+            return 0
+        for task in self.queue.next_queued(label_review_lane.LANE, 20, now):
+            ok, why = label_review_lane.wanted(self.root, task)
+            if not ok:
+                self.queue.fail_queued(task['id'], f'not started: {why}')
+                catalog.invalidate()
+                continue
+            if self._spawn(task):
+                return 1
+        return 0
+
+    def _start_colour_lods(self, pool: dict, now: float) -> int:
+        """The colour LOD lane (colour_lod_lane.py): ONE at a time in the whole app, outside the layer pool; nothing starts while the mode is
+        `pause`. A queued task whose unit is not eligible any more (trashed, approved, left the 3D stage, converted again) fails with that reason."""
+        if pool.get('mode') == 'pause' or self.queue.count(taskqueue.ACTIVE, lanes=(colour_lod_lane.LANE,)) >= colour_lod_lane.LIMIT:
+            return 0
+        for task in self.queue.next_queued(colour_lod_lane.LANE, 20, now):
+            ok, why = colour_lod_lane.wanted(self.root, task)
+            if not ok:
+                self.queue.fail_queued(task['id'], f'not started: {why}')
+                catalog.invalidate()
+                continue
+            if self._spawn(task):
+                return 1
+        return 0
+
     def _start_monsters(self, now: float, idle: float | None) -> int:
         """The monster lane (limit 1, its own gate; independent of the layer pool): cancel what its plan no longer wants, start what it may.
         With managed services nothing starts before the manager asserted the startup conversion hold (phase 5 review F2)."""
@@ -1124,7 +1212,9 @@ class Orchestrator:
         try:
             for key in ('result', 'claim'):
                 paths[key].unlink(missing_ok=True)
-            env = monster_lane.TASK_ENV if task['lane'] == monster_lane.LANE else TASK_ENV
+            env = monster_lane.TASK_ENV if task['lane'] == monster_lane.LANE else \
+                label_review_lane.TASK_ENV if task['lane'] == label_review_lane.LANE else \
+                colour_lod_lane.TASK_ENV if task['lane'] == colour_lod_lane.LANE else TASK_ENV
             spec = {'id': task['id'], 'attempt': attempt, 'token': token, 'argv': self.argv_for(task), 'env': env, 'log': str(paths['log']),
                     'err': str(paths['err']), 'result': str(paths['result']), 'claim': str(paths['claim']), 'cwd': str(REPO),
                     'task': {'key': task['key'], 'lane': task['lane'], 'set': task.get('set_name'), 'unit': task.get('unit'),
@@ -1566,6 +1656,10 @@ def queue_state(root: Path, active: bool, now: float | None = None) -> dict:
     for task, view in zip(tasks, views):                        # a monster row's failure + disposition revision, as ONE outcome
         if task['lane'] == monster_lane.LANE and task['state'] in ('failed', 'cancelled'):
             publish_outcome(root, task, view)
+        elif task['lane'] == label_review_lane.LANE and task['state'] in taskqueue.ACTIVE:
+            view['step'] = label_review_lane.step_of(root, task)        # "preparing 3/11", "judging 2/8", "applying" (the Now running strip)
+        elif task['lane'] == colour_lod_lane.LANE and task['state'] in taskqueue.ACTIVE:
+            view['step'] = colour_lod_lane.step_of(root, task)          # "colour LODs: human_male/outfit"
     try:
         monsters = monster_lane.lane_status(root)
     except Exception as exc:  # noqa: BLE001  (display only: a damaged monster root never breaks the queue view)

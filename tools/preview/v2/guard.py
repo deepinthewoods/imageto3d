@@ -354,7 +354,10 @@ def check_recovering(root: Path, set_name: str) -> None:
     """Refuse (409 `recovering`) a write of a set with an unresolved interrupted change."""
     pending = set_intents(root, set_name)
     if pending:
-        state = 'needs a manual choice in Trash > Recovery' if any(r.get('conflict') for r in pending) else 'is being recovered'
+        # only an interrupted WRITE (files_tx) is recovered by itself; a conflict, or any other kind (an interrupted trash / restore of the
+        # set: set_trash.py), waits for Complete / Roll back
+        manual = any(r.get('conflict') or r.get('kind') != 'files_tx' for r in pending)
+        state = 'needs a manual choice in Trash > Recovery' if manual else 'is being recovered'
         raise Recovering(f'{set_name} has an interrupted change ({pending[0].get("label")}) that {state}; try again when it is resolved')
 
 

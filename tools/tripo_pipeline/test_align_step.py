@@ -161,14 +161,16 @@ class ModuleBusyTest(unittest.TestCase):
 
 
 class ConvertJobAlignSwitchTest(unittest.TestCase):
-    """convert_job.main: the step runs by default, --no-align and config.json align.enabled=false skip it; it is recorded either way."""
+    """convert_job.main: with config.json post_reduce.defer false (the pre-2026-11-27 behaviour) the step runs by default, --no-align and
+    config.json align.enabled=false skip it; it is recorded either way. With the default (defer true) nothing after the reduction runs except
+    fix_winding on the labelled LODs (test_deferred_by_default)."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def run_job(self, argv=(), config=None):
+    def run_job(self, argv=(), config=None, defer=False):
         job = self.root / 'processing' / 's--j'
         (job / 'human_male' / 'outfit').mkdir(parents=True)
         (job / '.tripo-job.json').write_text(json.dumps({'set': 's', 'job_id': 'j', 'modules': [{'race_gender': 'human_male', 'module': 'outfit'}]}))
@@ -200,7 +202,8 @@ class ConvertJobAlignSwitchTest(unittest.TestCase):
                     'levels': {'0.4': {'triangles': 5, 'mesh_checks_pass': True, 'material_review_required': False}}}))
             return mock.Mock(returncode=0)
         patches = [mock.patch.object(convert_job, 'ROOT', self.root), mock.patch.object(convert_job.subprocess, 'run', fake_run),
-                   mock.patch.object(convert_job, 'segment_first_python', return_value='venv-python')]
+                   mock.patch.object(convert_job, 'segment_first_python', return_value='venv-python'),
+                   mock.patch.object(convert_job, 'post_reduce_deferred', return_value=defer)]
         if config is not None:
             patches.append(mock.patch.object(convert_job, 'align_config', return_value=config))
         for patcher in patches:
@@ -211,6 +214,17 @@ class ConvertJobAlignSwitchTest(unittest.TestCase):
 
     def scripts(self, commands):
         return [Path(c).name for command in commands for c in command if c.endswith(('align_body.py', 'body_fit.py'))]
+
+    def test_deferred_by_default(self):
+        commands, entry = self.run_job(defer=True)
+        self.assertEqual(self.scripts(commands), [])
+        self.assertEqual((entry['split']['status'], entry['align']['status']), ('deferred', 'deferred'))
+        winding = [c for c in commands if any(x.endswith('fix_winding.py') for x in c)]
+        self.assertEqual(len(winding), 1)
+        targets = [x for x in winding[0] if x.endswith('.glb')]
+        self.assertTrue(all(Path(t).name.startswith('lod_error_') for t in targets))
+        self.assertNotIn(str(self.root / 'models/s/j/human_male/outfit'), winding[0])     # never the whole module
+        self.assertIn('--apply', winding[0])
 
     def test_runs_by_default_and_is_recorded(self):
         commands, entry = self.run_job()

@@ -3,9 +3,9 @@
 Usage (from the imageto3d folder):
   python3 tools/tripo_pipeline/convert_job.py <set>--<job-id> [--dry-run] [--separable] [--piece-colours]
       [--split-method segment-first|per-face|none]
-      [--backend tripo|hyper3d|formy3d|pixal3d] [--allow-paid --accept-preview]   (--allow-paid: hyper3d + formy3d, --accept-preview: hyper3d)
+      [--backend tripo|hyper3d|formy3d|pixal3d|pixal3d_colab] [--allow-paid --accept-preview]   (--allow-paid: hyper3d + formy3d, --accept-preview: hyper3d)
       [--max-submits N] [--wearable-method cut|faces] [--knee-cops] [--feature-labels studs|rings[:secondary|:void]|none]
-      [--no-align]
+      [--no-align] [--no-colour-lod] [--ignore-pause] [--hyper3d-lane]
 
 - Takes the job from multiview_ready/ (moving it to processing/) or continues one already in processing/.
 - Modules run strictly one after another: Studio disables Generate while another model of the
@@ -21,6 +21,10 @@ Usage (from the imageto3d folder):
   pays for a new generation: the last attempt stays as the module output, the module is flagged
   `free_retries_exhausted` / `needs_manual_review` in the job record, the job state becomes
   `converted_with_errors`, and the script prints ERROR lines and exits 1.
+- DEFERRED (user decision 2026-11-27, config.json `post_reduce.defer`, default true): the split / align / winding steps below no longer run
+  here; the conversion ends after the reduction plus fix_winding on the three labelled LODs only (so the file the 3D tab paints and the 3D
+  approval pins is final), recorded as split/align {status: deferred} and winding {scope: labelled LODs}. They run for the approved LOD in
+  the app's layer task (post_select.py). With `"defer": false` the old behaviour below applies.
 - Split step (after the reduction, resumable, never fails the conversion): a `piece_colours` `body_armor` module is cut
   into rigid pieces by SEGMENT-FIRST (the default): segment_first_prep.py in Blender -> <module>/segment_first/prep/, then
   segment_first.py (venv python with numpy + scipy) -> <module>/segment_first/{levels,pieces,segment_first.json}. If that
@@ -42,6 +46,15 @@ Usage (from the imageto3d folder):
   are inside-out (not cavities). Only those triangles' corner order changes. Record: module_conversion.<race>/<module>.winding
   {status, glbs, glbs_fixed, faces_fixed, pieces_needing_review}; per-GLB detail <module>/reduced/winding.json; originals of changed
   GLBs kept as <name>.glb.prewinding. Older modules: `fix_winding.py --all --apply`.
+- Colour LOD step (user decision 2026-11-29: "always for new models, always both the normal ones and the colour ones"; never deferred,
+  never fails or holds the conversion): right after the reduction every module also gets the colour-guided levels 0p8c / 0p4c / 0p2c /
+  0p1c (`colour_lod.py <module>`, about 10-20 s; README "Colour-guided LODs"). Where the reduction ran: on this PC (`reduce_location`
+  local) this process runs it after the post-reduce steps; on a Colab CPU runtime the runner (tools/pixal3d_colab_pipeline/reduce_runner.py)
+  runs it there and the files come back with the download. Safety net: a finished module whose colour levels are missing (a Colab
+  result from an older code snapshot, a remote colour failure) gets one local run before it is recorded. Log <module>/colour_lod_step.log;
+  record module_conversion.<race>/<module>.colour_lod {status done|failed|skipped, levels {<lv>: {triangles, wearable_triangles}}, seconds,
+  warnings, error?, where colab|local, remote? (what the runtime reported when the local run replaced it)}. `config.json` `colour_lod`
+  {enabled (default true), levels (default all four)} and `--no-colour-lod` switch it off. Completeness stays the standard levels alone.
 - Three-view modules: a module folder with `views_omitted.json` (or a job record entry `views_omitted`) is submitted with
   the views that exist (the backends skip the omitted slot) and reduced with `--omit-views <view>`, so surfaces only the
   omitted camera saw count as unseen in the texture-visibility weighting. Recorded in module_conversion.<key>.views_omitted.
@@ -83,6 +96,11 @@ Usage (from the imageto3d folder):
   converts), writes `.codex_jobs/_batch/drain_exits/<pid>_<ms>.json` = {pid, ppid, job, module, step, time, fails_before, parent_aware,
   lock_released} and exits 76 (DRAIN_EXIT; not 75, which is a busy Tripo browser profile). A current convert_queue.py (it sets $IMAGETO3D_DRAIN_AWARE) never counts that exit as a
   failure; the manager restores the failure count an older worker wrote for it. Re-running the job continues it.
+--ignore-pause (2026-11-27, user-requested single local run): with `--backend pixal3d` only (refused for tripo / hyper3d / formy3d /
+  pixal3d_colab, with --allow-paid / --accept-preview, and for a module whose submission belongs to another backend) the process does not
+  wait for PAUSE, supervisor_pause.json or the pause modes (`pause`, `pause-conversions`). CONVERT_HOLD and CONVERT_DRAIN still close the
+  gate. Default off. It only affects this process's own gate; the supervisor still freezes the heavy descendants of a convert_job.py
+  while a pause exists unless it is told to skip `--ignore-pause` runs (pipeline_supervisor.heavy_processes).
 --dry-run: opens Studio, fills the form and screenshots it without pressing Generate.
 --max-submits N: submit at most N new modules in this run (e.g. what the Tripo credit balance covers); the others are
   skipped, the job stays in processing/ with state `partially_converted` and the script exits 3. Re-run (e.g. with
@@ -103,6 +121,20 @@ Usage (from the imageto3d folder):
   generation runs at collect (resumable). Its output is closed, one component, ~1M faces, 2048 atlas, turned to Tripo's facing.
   A mesh the reduction flags as broken is regenerated with the next seed, up to config.json `retries` times (no cost).
   See tools/pixal3d_pipeline/README.md.
+--backend pixal3d_colab (user, 2026-11-26): the same Pixal3D generator on Google Colab GPU runtimes, driven by tools/pixal3d_colab_pipeline/
+  (design: DESIGN.md there). Submit stages the inputs and queues them on Drive, the colab manager (an app service) generates and downloads
+  them; collect only checks the download. A module whose GLB is not downloaded yet is WAITING: its module lock is released, the other
+  modules go on, and the job ends with exit code 5 (never a failure; convert_queue reports WAITING and does not count it in `.fails`).
+  A broken mesh is regenerated with the next seed (`--seed-offset`), which leaves the module waiting again.
+--hyper3d-lane (2026-11-27; tools/hyper3d_pipeline/LANE.md; passed by convert_queue.py while the Queue setting `hyper3d_parallel` is above 1):
+  a Hyper3D module is not driven by this process. It is queued for the multi-tab lane (tools/hyper3d_pipeline/lane.py: one Firefox window,
+  one tab per module, the same submit / collect steps and guards) and WAITS: module lock released, exit 5, like a Colab module. When the
+  lane has exported it, the next run links source.glb and reduces it here as before. A module the lane failed stops the run with the
+  lane's message (exit 1) and is queued again by the next run. Without the flag a module whose lane request still exists waits while a
+  lane is alive; otherwise the request is withdrawn and the module is converted serially, so a job continues under either mode.
+Exit codes: 0 all converted; 1 an error (any module); 5 WAITING (a Colab module is not downloaded yet, or a Hyper3D module is in the lane; only when no error); 3 modules
+  skipped by --max-submits; 4 other workers still own modules; 76 DRAIN. Order: errors -> 1, waiting -> 5, skipped -> 3, unfinished -> 4;
+  a mixed run reports the first that applies (the modules that did convert are recorded either way).
 """
 from pathlib import Path
 import json
@@ -118,6 +150,7 @@ TOOLS = ROOT / 'tools/tripo_pipeline'
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 import feature_hooks  # noqa: E402
+import lod_levels  # noqa: E402
 import portable  # noqa: E402
 import views_omitted  # noqa: E402
 from tripo_browser_lock import tripo_browser_lock  # noqa: E402
@@ -125,10 +158,16 @@ from wearcut_rules import wearable_record  # noqa: E402
 HYPER3D = ROOT / 'tools/hyper3d_pipeline'
 FORMY3D = ROOT / 'tools/formy3d_pipeline'
 PIXAL3D = ROOT / 'tools/pixal3d_pipeline'
-BACKENDS = ('tripo', 'hyper3d', 'formy3d', 'pixal3d')
+COLAB_BACKEND = 'pixal3d_colab'
+COLAB = ROOT / 'tools/pixal3d_colab_pipeline'
+BACKENDS = ('tripo', 'hyper3d', 'formy3d', 'pixal3d', COLAB_BACKEND)
+PIXAL3D_BACKENDS = ('pixal3d', COLAB_BACKEND)   # same generator: the same broken-mesh check and seed regeneration
+WAITING_EXIT = 5       # exit code: a Colab module is generated/downloaded elsewhere and not ready yet (never a failure)
+COLAB_NOT_READY = 5    # colab_backend.py collect: the GLB is not downloaded yet
 PAUSE = ROOT / '.codex_jobs/_batch/PAUSE'   # tools/pipeline_supervisor.py: no paid step while it exists (scope "conversions")
 CONVERT_HOLD = ROOT / '.codex_jobs/_batch/CONVERT_HOLD'   # preview app service manager (DESIGN_PHASE4 I.1): no paid step while it exists
 _IMPORT_ROOT = ROOT
+IGNORE_PAUSE = False   # main(): --ignore-pause (local pixal3d only): PAUSE / the pause modes are not waited for; CONVERT_HOLD / CONVERT_DRAIN still are
 GATE_POLL = 15   # seconds between looks at PAUSE / CONVERT_HOLD while a paid step waits
 DRAIN_EXIT = 76  # exit code (75 = Tripo browser busy, tripo_browser_lock.EXIT_BUSY): left a closed gate because CONVERT_DRAIN exists; the module is deferred, never a failure
 DRAIN_AWARE_ENV = 'IMAGETO3D_DRAIN_AWARE'   # set by a convert_queue.py that does not count DRAIN_EXIT as a failure
@@ -137,6 +176,7 @@ BLENDER = portable.default_blender()   # $BLENDER, else /usr/local/bin/blender (
 portable.utf8_environment()            # Windows: child python / Blender processes read and write UTF-8
 SPLIT_METHODS = ('segment-first', 'per-face', 'none')
 WEARABLE_METHODS = ('cut', 'faces')
+COLOUR_LOD_TIMEOUT = 900   # seconds for one colour_lod.py run (it takes about 10-20 s here; the Colab job timeout is 3600 s)
 
 
 def _load_paid_gate():
@@ -207,6 +247,8 @@ def conversion_gate():
         return f'CONVERT_HOLD: {data.get("reason") or "conversion hold"}'
     if drain_requested():
         return f'CONVERT_DRAIN: {(_gate_json(drain_files()[0]) or {}).get("reason") or "conversion drain"}'
+    if IGNORE_PAUSE:   # --ignore-pause: hold and drain above are never overridden, the pauses below are
+        return None
     if pause.exists():
         data = _gate_json(pause)
         scope = (data or {}).get('scope')
@@ -471,7 +513,120 @@ def pixal3d_retries():
         return 2
 
 
+def _lane_client():
+    """tools/hyper3d_pipeline/lane_client.py (the file protocol of the Hyper3D multi-tab lane, stdlib only), loaded by path on first
+    use: that folder never joins sys.path (its workflow.py / palette.py must not shadow this folder's)."""
+    import importlib.util
+    if 'hyper3d_lane_client' not in sys.modules:
+        spec = importlib.util.spec_from_file_location('hyper3d_lane_client', HYPER3D / 'lane_client.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules['hyper3d_lane_client'] = module
+    return sys.modules['hyper3d_lane_client']
+
+
+def hyper3d_lane_route(key, views, out, options, lane_mode):
+    """Where a Hyper3D module goes (tools/hyper3d_pipeline/LANE.md). Returns None when THIS process handles it now (the serial
+    submit / collect, or the reduction of a module the lane exported), else the `waiting: ...` text: the module is in the lane.
+    SystemExit when the lane failed the module (its result is cleared, so the next run queues it again).
+    `lane_mode` (--hyper3d-lane): a module that is not exported yet is queued for the lane. Without it nothing is queued; a
+    request left from lane mode keeps the module waiting while a lane is alive and is withdrawn otherwise."""
+    lane = _lane_client()
+    submission = out / 'studio_submission.json'
+    if lane.waiting(ROOT, out):
+        if lane_mode or lane.lane_alive(ROOT) or not lane.cancel(ROOT, out):
+            return 'waiting: in the Hyper3D lane (queued or in a tab)'
+        print(f'== {key}: the Hyper3D lane is off (hyper3d_parallel 1) and not running; its queued request is withdrawn, '
+              f'converting here', flush=True)
+        return None
+    result = lane.result(out)
+    if result and result.get('state') == 'failed':
+        lane.clear_result(out)
+        error = str(result.get('error') or '')
+        if not ('TimeoutError' in error and 'can be resumed later' in error):
+            raise SystemExit(f'{key}: the Hyper3D lane stopped this module: {error}; fix what it reported and re-run '
+                             f'(the next run queues it again); record {submission}')
+        # 2026-11-28: a plain stage timeout (Hyper3D slow; the model is saved) is queued again at once: its next tab only collects,
+        # and every paid step keeps its own guard (an unresolved click is never repeated). Failing the job for it used the job's
+        # retries one module per run (6 stale timeouts after the overnight stall left 3 jobs stuck with exported, unreduced modules).
+        print(f'== {key}: the Hyper3D lane timed out on this module ({error[:80]}); queued again to resume it', flush=True)
+    if not lane_mode:
+        return None
+    if submission.exists():
+        try:
+            state = json.loads(submission.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError) as error:
+            raise SystemExit(f'{key}: submission record unreadable ({error}); inspect {submission}')
+        if state.get('status') == 'exported' and 'GLB' in state.get('exports', {}):
+            return None     # the lane (or the serial path) exported it: collect_and_reduce skips the collect and reduces
+    lane.enqueue(ROOT, out, views, key=key, job=_RUN.get('job'), allow_paid=bool((options or {}).get('allow_paid')),
+                 accept_preview=bool((options or {}).get('accept_preview')))
+    return 'waiting: queued for the Hyper3D lane'
+
+
+class ColabNotReady(Exception):
+    """collect of a pixal3d_colab module said NOT_READY (exit 5): not downloaded yet, so the module waits (never an error). Also raised
+    while the module's processing stage runs on a Colab CPU runtime (reduce_location colab_cpu); the argument is the summary text."""
+
+
+def _reduce_backend():
+    """tools/pixal3d_colab_pipeline/reduce_backend.py (the Colab CPU processing stage), imported on first use."""
+    if str(COLAB) not in sys.path:
+        sys.path.insert(0, str(COLAB))
+    import reduce_backend  # noqa: PLC0415
+    return reduce_backend
+
+
+def colab_reduce_handover(key, out, remote):
+    """The processing stage on Colab CPU runtimes (Queue setting `reduce_location` = colab_cpu; tools/pixal3d_colab_pipeline/REDUCE.md).
+    Called by collect_and_reduce when the module is collected and not reduced yet. Returns normally when THIS process must reduce it
+    locally; raises ColabNotReady while the module is (or is now) handed to Colab; SystemExit for a remote failure while the setting
+    still says colab_cpu. A module that is already in the Colab queue stays there whatever the setting says now."""
+    rb = _reduce_backend()
+    state = rb.read_state(out) or {}
+    name = state.get('state')
+    if name in rb.WAITING:
+        raise ColabNotReady(f'waiting: processing on Colab CPU ({name})')
+    if name == 'downloaded':
+        raise SystemExit(f'{key}: the Colab processing result is marked downloaded but {out / "reduced" / "manifest.json"} is missing; '
+                         f'run `python tools/pixal3d_colab_pipeline/reduce_backend.py requeue {out}` after checking the folder')
+    where = rb.location(ROOT)
+    if name == 'failed':
+        if where == 'colab_cpu':
+            raise SystemExit(f'{key}: the processing on Colab failed ({state.get("error")}); requeue it with '
+                             f'`python tools/pixal3d_colab_pipeline/reduce_backend.py requeue {out}` or set reduce_location to local')
+        print(f'== {key}: the Colab processing failed earlier ({str(state.get("error"))[:120]}); reducing locally (reduce_location local)',
+              flush=True)
+        return
+    if where != 'colab_cpu':
+        return
+    rid = rb.submit(out, remote)
+    print(f'== {key}: processing handed to Colab CPU ({rid}); the colab service uploads, processes and downloads it', flush=True)
+    raise ColabNotReady('waiting: processing on Colab CPU (staged)')
+
+
+def reduce_flags(separable=False, piece_colours=False, omit_views=(), wearable_method=None, knee_cops=False, feature_labels=None):
+    """reduce_model.py's options after `-- <source> <reduced>` for this module."""
+    return ((['--separable'] if separable else []) + (['--adaptive-hue', 'on'] if piece_colours else [])
+            + (['--omit-views', ','.join(omit_views)] if omit_views else [])
+            + (['--wearable-method', wearable_method] if wearable_method else [])
+            + (['--knee-cops'] if knee_cops else [])
+            + (['--feature-labels', feature_labels] if feature_labels else []))
+
+
+def reduce_command(source, reduced, separable=False, piece_colours=False, omit_views=(), wearable_method=None, knee_cops=False,
+                   feature_labels=None):
+    """The reduction command (Blender + reduce_model.py) of one module; the Colab CPU runner builds it with this same function."""
+    return [BLENDER, '-b', '-t', '6', '--python', str(TOOLS / 'reduce_model.py'), '--', str(source), str(reduced)] \
+        + reduce_flags(separable, piece_colours, omit_views, wearable_method, knee_cops, feature_labels)
+
+
 def submit_command(backend, views, out, dry_run=False, options=None):
+    if backend not in BACKENDS:   # never the Studio fall-through for a backend nobody routed (e.g. a typo in an old record)
+        raise SystemExit(f'unknown backend {backend!r} (known: {BACKENDS})')
+    if backend == COLAB_BACKEND:   # free; queues the inputs on Drive, the colab manager generates and downloads them
+        options = options or {}
+        return [sys.executable, str(COLAB / 'colab_backend.py'), 'submit', str(views), str(out)]             + (['--seed-offset', str(options['seed_offset'])] if options.get('seed_offset') else [])
     if backend == 'pixal3d':   # local and free: submit only stages the inputs, the generation runs at collect
         options = options or {}
         return [sys.executable, str(PIXAL3D / 'pixal3d_backend.py'), 'submit', str(views), str(out)] \
@@ -484,10 +639,14 @@ def submit_command(backend, views, out, dry_run=False, options=None):
     if backend == 'hyper3d':
         return [hyper3d_python(), str(HYPER3D / 'rodin_backend.py'), 'submit', str(views), str(out)] \
             + (['--dry-run'] if dry_run else [])
-    return ['node', str(TOOLS / 'studio.mjs'), 'submit', str(views), str(out)]
+    return ['node', str(TOOLS / 'studio.mjs'), 'submit', str(views), str(out)]   # tripo (the only backend left)
 
 
 def collect_command(backend, out, options=None):
+    if backend not in BACKENDS:
+        raise SystemExit(f'unknown backend {backend!r} (known: {BACKENDS})')
+    if backend == COLAB_BACKEND:
+        return [sys.executable, str(COLAB / 'colab_backend.py'), 'collect', str(out)]
     if backend == 'pixal3d':
         return [sys.executable, str(PIXAL3D / 'pixal3d_backend.py'), 'collect', str(out)]
     if backend == 'formy3d':
@@ -497,7 +656,7 @@ def collect_command(backend, out, options=None):
         return [hyper3d_python(), str(HYPER3D / 'rodin_backend.py'), 'collect', str(out)] \
             + (['--allow-paid'] if options.get('allow_paid') else []) \
             + (['--accept-preview'] if options.get('accept_preview') else [])
-    return ['node', str(TOOLS / 'studio.mjs'), 'collect', str(out)]
+    return ['node', str(TOOLS / 'studio.mjs'), 'collect', str(out)]   # tripo
 
 
 def option_value(argv, name, default=None):
@@ -595,10 +754,14 @@ def module_omitted_views(job, race, module, entry=None):
 
 
 def collect_and_reduce(key, out, backend='tripo', options=None, separable=False, piece_colours=False, omit_views=(), wearable_method=None,
-                       knee_cops=False, feature_labels=None):
-    """Collect a submitted module from Studio (if needed), then reduce it; returns (state, manifest)."""
+                       knee_cops=False, feature_labels=None, remote=None):
+    """Collect a submitted module from Studio (if needed), then reduce it; returns (state, manifest). `remote`: the processing spec for the
+    Colab CPU stage (main builds it; colab_reduce_handover decides from the Queue setting reduce_location); None = always local (the
+    regeneration loops)."""
     submission = out / 'studio_submission.json'
     state = json.loads(submission.read_text(encoding='utf-8-sig'))
+    if backend not in BACKENDS:
+        raise SystemExit(f'{key}: unknown backend {backend!r}; inspect {submission}')
     if state.get('backend', 'tripo') != backend:
         raise SystemExit(f'{key}: submission record belongs to backend {state.get("backend", "tripo")!r}, '
                          f'not {backend!r}; inspect {submission}')
@@ -621,6 +784,8 @@ def collect_and_reduce(key, out, backend='tripo', options=None, separable=False,
                     # submission and each seed regeneration, which always ends in this collect.
                     wait_for_gate(key, 'the local Pixal3D generation')
                 run = subprocess.run(collect_command(backend, out, options), cwd=ROOT)
+                if backend == COLAB_BACKEND and run.returncode == COLAB_NOT_READY:
+                    raise ColabNotReady(key)   # no wait_for_gate: the collect is only a state check, the generation is elsewhere
             if run.returncode != 0:  # a guard stop (credits/permissions/sign-in) leaves the module resumable
                 raise SystemExit(f'{key}: {backend} collect stopped (exit {run.returncode}); '
                                  f'fix what it printed and re-run; record {submission}')
@@ -632,14 +797,14 @@ def collect_and_reduce(key, out, backend='tripo', options=None, separable=False,
         except OSError:
             shutil.copy2(state['exports']['GLB']['path'], source)
     manifest = out / 'reduced' / 'manifest.json'
+    if not manifest.exists() and remote is not None:
+        colab_reduce_handover(key, out, dict(remote, reduce={'separable': bool(separable), 'piece_colours': bool(piece_colours),
+                                                             'omit_views': list(omit_views or ()), 'wearable_method': wearable_method,
+                                                             'knee_cops': bool(knee_cops), 'feature_labels': feature_labels}))
     if not manifest.exists():
         print(f'== {key}: reduce', flush=True)
-        subprocess.run([BLENDER, '-b', '-t', '6', '--python', str(TOOLS / 'reduce_model.py'), '--',
-                        str(source), str(out / 'reduced')] + (['--separable'] if separable else []) + (['--adaptive-hue', 'on'] if piece_colours else [])
-                       + (['--omit-views', ','.join(omit_views)] if omit_views else [])
-                       + (['--wearable-method', wearable_method] if wearable_method else [])
-                       + (['--knee-cops'] if knee_cops else [])
-                       + (['--feature-labels', feature_labels] if feature_labels else []), check=True, cwd=ROOT)
+        subprocess.run(reduce_command(source, out / 'reduced', separable, piece_colours, omit_views, wearable_method, knee_cops,
+                                      feature_labels), check=True, cwd=ROOT)
     return state, json.loads(manifest.read_text(encoding='utf-8-sig'))
 
 
@@ -905,6 +1070,54 @@ def winding_step(out, module):
     return record
 
 
+def post_reduce_deferred():
+    """config.json `post_reduce.defer` (default true; user decision 2026-11-27): the conversion ends after the reduction. Split / align / fit /
+    winding run later, for the LOD the user approves in the app's 3D tab (tools/tripo_pipeline/post_select.py, inside the layer task)."""
+    try:
+        cfg = json.loads((TOOLS / 'config.json').read_text(encoding='utf-8-sig')).get('post_reduce') or {}
+    except (OSError, ValueError):
+        cfg = {}
+    return cfg.get('defer', True) is not False
+
+
+def glb_triangle_materials(path):
+    """[(material index, index count)] per primitive of a GLB (stdlib): fix_winding only reorders corners inside the index buffers, so this
+    list, i.e. the material of every triangle in face-index order, must be the same before and after."""
+    data = Path(path).read_bytes()
+    size = int.from_bytes(data[12:16], 'little')
+    js = json.loads(data[20:20 + size])
+    return [(prim.get('material'), js['accessors'][prim['indices']]['count'] if 'indices' in prim else None)
+            for mesh in js.get('meshes', []) for prim in mesh.get('primitives', [])]
+
+
+def labelled_winding_step(out, module):
+    """fix_winding.py --apply on the three labelled LODs only (reduced/lod_error_<lv>.glb), right after the reduction, so the file the user
+    paints in the 3D tab and the 3D approval pins does not change afterwards (post_select.py never rewrites it). Checks that the per-triangle
+    materials are unchanged (a GLB that changed otherwise is put back from its .prewinding copy). Never raises."""
+    log = out / 'winding_step.log'
+    glbs = [out / 'reduced' / f'lod_error_{lv}.glb' for lv in ('0p4', '0p2', '0p1') if (out / 'reduced' / f'lod_error_{lv}.glb').is_file()]
+    record = {'status': 'failed', 'scope': 'labelled LODs (lod_error_<lv>.glb); the rest runs after the LOD choice (post_select.py)'}
+    try:
+        before = {g: glb_triangle_materials(g) for g in glbs}
+        summary = out / 'reduced' / 'winding_labelled.json'
+        run_logged([segment_first_python(), str(TOOLS / 'fix_winding.py'), *map(str, glbs), '--apply', '--summary', str(summary)], log,
+                   'fix_winding.py', env=dict(os.environ, MODULE_LOCK_OWNER=str(os.getpid())))
+        changed = [g.name for g in glbs if glb_triangle_materials(g) != before[g]]
+        for name in changed:          # cannot happen with fix_winding (corner order only); never keep such a file
+            backup = out / 'reduced' / f'{name}.prewinding'
+            if backup.is_file():
+                shutil.copy2(backup, out / 'reduced' / name)
+        rep = {k2: v for v1 in json.loads(summary.read_text(encoding='utf-8')).values() for k2, v in v1.items()}
+        record.update(status='done' if not changed else 'failed', glbs=len(rep), glbs_fixed=sum(1 for v in rep.values() if v.get('fixed')),
+                      faces_fixed=sum(v.get('flipped', 0) for v in rep.values() if v.get('fixed')))
+        if changed:
+            record['error'] = f'per-triangle materials changed in {changed}; restored from .prewinding'
+    except Exception as error:  # noqa: BLE001  never fails the conversion
+        record['error'] = str(error)[:300]
+        print(f'WARNING {out.parent.name}/{module}: labelled-LOD winding failed ({error}); the GLBs are unchanged', flush=True)
+    return record
+
+
 def align_summary(record):
     """One-line digest of an align_step record for the `== <key>: align ...` line."""
     align, fit = record.get('align') or {}, record.get('fit') or {}
@@ -918,6 +1131,149 @@ def align_summary(record):
     if record.get('error'):
         parts.append(record['error'][:120])
     return ', '.join(parts)
+
+
+def post_reduce_steps(out, module, method, why='', feature_labels=None, no_align=None, timings=None, key=None):
+    """The steps after the reduction, in order (each never fails the conversion): split_step, align_step (unless `no_align`, the reason it
+    is off), winding_step. Returns (split, align, winding) records. `timings`: a dict that gets split_s / align_s / winding_s. The Colab
+    CPU runner (tools/pixal3d_colab_pipeline/reduce_runner.py) runs this same function remotely."""
+    key = key or f'{out.parent.name}/{module}'
+    timings = {} if timings is None else timings
+    started = time.time()
+    split = split_step(out, module, method, why, feature_labels)
+    timings['split_s'] = round(time.time() - started, 1)
+    if method != 'none':
+        print(f'== {key}: split {split["status"]} ({split["method"]})', flush=True)
+    started = time.time()
+    align = {'status': 'skipped', 'why': no_align} if no_align else align_step(out, module)
+    timings['align_s'] = round(time.time() - started, 1)
+    print(f'== {key}: align {align["status"]} ({no_align or align_summary(align)})', flush=True)
+    started = time.time()
+    winding = winding_step(out, module)
+    timings['winding_s'] = round(time.time() - started, 1)
+    print_winding(key, winding)
+    return split, align, winding
+
+
+def print_winding(key, winding):
+    print(f'== {key}: winding {winding["status"]} ({winding.get("faces_fixed", 0)} faces fixed in {winding.get("glbs_fixed", 0)} GLBs'
+          f'{", " + str(winding["pieces_needing_review"]) + " pieces need review" if winding.get("pieces_needing_review") else ""}'
+          f'{", " + winding["error"][:120] if winding.get("error") else ""})', flush=True)
+
+
+def colour_lod_config():
+    """config.json `colour_lod` block as (enabled, levels): enabled unless `"enabled": false`; `levels` = its valid colour level ids in
+    display order, all four (lod_levels.COLOUR) when absent or without a valid id."""
+    try:
+        cfg = json.loads((TOOLS / 'config.json').read_text(encoding='utf-8-sig')).get('colour_lod') or {}
+    except (OSError, ValueError):
+        cfg = {}
+    wanted = cfg.get('levels') if isinstance(cfg.get('levels'), list) else []
+    levels = lod_levels.order([lv for lv in dict.fromkeys(wanted) if isinstance(lv, str) and lod_levels.is_colour(lv)])
+    return cfg.get('enabled', True) is not False, levels or list(lod_levels.order(lod_levels.COLOUR))
+
+
+def colour_lod_disabled_reason(args):
+    """Why the colour LOD step is off (`--no-colour-lod`, config.json colour_lod.enabled false), else None."""
+    if '--no-colour-lod' in args:
+        return '--no-colour-lod'
+    if not colour_lod_config()[0]:
+        return 'config.json colour_lod.enabled is false'
+    return None
+
+
+def colour_lod_missing(out, levels):
+    """The colour levels of `levels` that are not complete in <out>/reduced (labelled GLB, colours npz and wearable GLB)."""
+    red = Path(out) / 'reduced'
+    return [lv for lv in levels if not all((red / name).is_file() for name in
+                                           (f'lod_error_{lv}.glb', f'lod_error_{lv}_colors.npz', f'lod_error_{lv}__wearable.glb'))]
+
+
+def colour_lod_levels(out, levels):
+    """{lv: {triangles, wearable_triangles}} of the complete colour levels (reduced/colour_lods.json)."""
+    red = Path(out) / 'reduced'
+    missing = colour_lod_missing(out, levels)
+    return {lv: {k: lod_levels.level_info(red, lv).get(k) for k in ('triangles', 'wearable_triangles')} for lv in levels if lv not in missing}
+
+
+def colour_lod_step(out, module, levels=None, where='local'):
+    """Make the module's colour-guided levels (colour_lod.py <out> --levels ...; made at conversion time since 2026-11-29); never raises.
+    Returns {status done|failed, levels {<lv>: {triangles, wearable_triangles}}, seconds, warnings, error?, where}; log
+    <out>/colour_lod_step.log. The interpreter is the numpy + scipy python of the split step and Blender is this module's BLENDER (both
+    passed on explicitly: $SEGMENT_FIRST_PYTHON / $BLENDER on a Colab runtime); our pid goes in $MODULE_LOCK_OWNER so that the module
+    lock this process holds does not make the script refuse the module. The Colab CPU runner calls this same function (`where` colab)."""
+    levels = list(levels or colour_lod_config()[1])
+    record = {'status': 'failed', 'levels': {}, 'seconds': None, 'warnings': [], 'where': where}
+    log = Path(out) / 'colour_lod_step.log'
+    started = time.time()
+    try:
+        try:
+            python = segment_first_python()
+        except FileNotFoundError:
+            python = sys.executable        # colour_lod.py looks for a numpy + scipy python itself when this one has none
+        command = [python, '-X', 'utf8', str(TOOLS / 'colour_lod.py'), str(out), '--levels', ','.join(levels)]
+        env = dict(os.environ, MODULE_LOCK_OWNER=str(os.getpid()), BLENDER=str(BLENDER), PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+        with open(log, 'w', encoding='utf-8') as handle:
+            run = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT, env=env,
+                                 timeout=COLOUR_LOD_TIMEOUT)
+        verdict = None
+        for line in reversed(log.read_text(encoding='utf-8', errors='replace').strip().splitlines()):
+            if line.startswith('{'):
+                try:
+                    verdict = json.loads(line)
+                except ValueError:
+                    verdict = None
+                break
+        if not isinstance(verdict, dict):
+            raise RuntimeError(f'colour_lod.py exited {run.returncode} without a result line (log {log})')
+        record['warnings'] = [str(w)[:200] for w in (verdict.get('warnings') or [])][:20]
+        if verdict.get('status') != 'ok' or run.returncode != 0:
+            raise RuntimeError(str(verdict.get('error') or f'colour_lod.py exited {run.returncode} (log {log})'))
+        missing = colour_lod_missing(out, levels)
+        if missing:
+            raise RuntimeError(f'colour_lod.py reported ok but {", ".join(missing)} are missing (log {log})')
+        record['status'] = 'done'
+    except Exception as error:  # noqa: BLE001  the colour levels must never fail the conversion
+        record['error'] = f'{type(error).__name__}: {error}'[:400]
+        print(f'WARNING {Path(out).parent.name}/{module}: colour LOD step failed ({record["error"]}); the reduction is intact', flush=True)
+    try:
+        record['levels'] = colour_lod_levels(out, levels)
+    except Exception:  # noqa: BLE001
+        pass
+    record['seconds'] = round(time.time() - started, 1)
+    return record
+
+
+def colour_lod_after_reduce(out, module, key, args, remote_steps=None):
+    """The colour LOD record of a module that is reduced (locally, or downloaded from a Colab CPU runtime); never raises. Off
+    (`--no-colour-lod` / config) -> {status skipped, why}. Complete levels are kept: the runner's record when the runtime made them
+    (`where` colab), else a note that they were already there. Missing levels (the local path; a Colab result from an older code
+    snapshot; a remote colour failure) are made here once (`where` local, with what the runtime reported as `remote`)."""
+    try:
+        why = colour_lod_disabled_reason(args)
+        if why:
+            return {'status': 'skipped', 'why': why}
+        levels = colour_lod_config()[1]
+        remote = (remote_steps or {}).get('colour_lod')
+        remote = remote if isinstance(remote, dict) else None
+        if not colour_lod_missing(out, levels):
+            if remote and remote.get('status') == 'done':
+                record = dict(remote, where='colab')
+            else:
+                record = {'status': 'done', 'levels': colour_lod_levels(out, levels), 'seconds': 0.0, 'warnings': [], 'where': 'local',
+                          'note': 'the colour levels were already there'}
+        else:
+            record = colour_lod_step(out, module, levels, 'local')
+            if remote_steps is not None:
+                record['remote'] = ({k: remote.get(k) for k in ('status', 'error', 'why', 'seconds') if remote.get(k) is not None} if remote
+                                    else {'status': 'missing', 'error': 'the Colab runner made no colour levels (older code snapshot)'})
+    except Exception as error:  # noqa: BLE001  never fails the conversion
+        record = {'status': 'failed', 'levels': {}, 'seconds': None, 'warnings': [], 'where': 'local', 'error': f'{type(error).__name__}: {error}'[:400]}
+    print(f'== {key}: colour LODs {record["status"]} ({record.get("where", "-")}'
+          f'{", " + ", ".join(record["levels"]) if record.get("levels") else ""}'
+          f'{", " + str(record["seconds"]) + " s" if record.get("seconds") else ""}'
+          f'{", " + str(record["error"])[:160] if record.get("error") else ""})', flush=True)
+    return record
 
 
 def regenerate_reason(info):
@@ -950,6 +1306,12 @@ def main(argv):
     if backend not in BACKENDS:
         raise SystemExit(f'--backend must be one of {BACKENDS}, not {backend!r}')
     options = {'allow_paid': '--allow-paid' in argv[1:], 'accept_preview': '--accept-preview' in argv[1:]}
+    lane_mode = '--hyper3d-lane' in argv[1:]   # Hyper3D modules go to the multi-tab lane (tools/hyper3d_pipeline/LANE.md)
+    global IGNORE_PAUSE
+    IGNORE_PAUSE = '--ignore-pause' in argv[1:]
+    if IGNORE_PAUSE and (backend != 'pixal3d' or options['allow_paid'] or options['accept_preview']):
+        raise SystemExit('--ignore-pause is only for the free local backend: use it with --backend pixal3d, without --allow-paid / '
+                         '--accept-preview (it is refused for tripo, hyper3d, formy3d and pixal3d_colab)')
     requested_split = option_value(argv[1:], '--split-method')
     max_submits = int(option_value(argv[1:], '--max-submits', -1))
     wearable_method = option_value(argv[1:], '--wearable-method')
@@ -986,7 +1348,7 @@ def main(argv):
     _RUN.update(job=job_name, record=None if dry_run else record_path, lock=None)
     record.setdefault('module_conversion', {})
     locks = ROOT / 'models' / record['set'] / record['job_id'] / '.module_locks'
-    summary, errors, elsewhere = {}, [], []
+    summary, errors, elsewhere, waiting = {}, [], [], []
     for entry in record['modules']:
         race, module = entry['race_gender'], entry['module']
         key = f'{race}/{module}'
@@ -1036,18 +1398,39 @@ def main(argv):
                 continue
         if submission.exists():  # collect with the backend that submitted it
             module_backend = json.loads(submission.read_text(encoding='utf-8-sig')).get('backend', 'tripo')
+            if module_backend not in BACKENDS:   # an unknown string must never fall through to Tripo Studio
+                raise SystemExit(f'{key}: submission record belongs to unknown backend {module_backend!r} (known: {BACKENDS}); '
+                                 f'inspect {submission}')
         else:
             module_backend = backend
             submits += 1
+        if IGNORE_PAUSE and module_backend != 'pixal3d':   # a submission another backend already made is collected by that backend
+            raise SystemExit(f'{key}: --ignore-pause is only for the local pixal3d backend, but this module belongs to {module_backend!r}')
+        if module_backend == 'hyper3d' and not dry_run:
+            # the multi-tab lane (LANE.md): with --hyper3d-lane the module is queued there and waits; without it this is a no-op
+            # unless a request from lane mode is still there
+            lane_wait = hyper3d_lane_route(key, job / race / module, out, options, lane_mode)
+            if lane_wait:
+                try:
+                    lock.unlink(missing_ok=True)   # the lane works on the module: leave it free for the run that reduces it
+                except PermissionError:
+                    pass   # Windows: the lane already opened this lock for its tab (2026-11-27 crash); the lane holds the module now
+                _RUN['lock'] = None
+                waiting.append(key)
+                summary[key] = lane_wait
+                print(f'== {key}: WAITING ({lane_wait[9:]}); module lock released', flush=True)
+                continue
         if not submission.exists():
             print(f'== {key}: submit', flush=True)
             if module_backend == 'tripo':   # the Tripo browser lock; a real submit re-checks the pause/hold under it
                 run_studio(submit_command(module_backend, job / race / module, out, dry_run), key, 'a new Tripo submission',
                            paid=not dry_run, check=True, cwd=ROOT, env=env)
+            elif dry_run and module_backend == COLAB_BACKEND:
+                print(f'== {key}: dry run: nothing is queued on Colab', flush=True)
             else:
                 if not dry_run:
                     wait_for_gate(key, f'a new {module_backend} submission')
-                if module_backend in ('formy3d', 'pixal3d'):
+                if module_backend in ('formy3d', 'pixal3d', COLAB_BACKEND):
                     run = subprocess.run(submit_command(module_backend, job / race / module, out, dry_run, options), cwd=ROOT, env=env)
                     if run.returncode != 0:  # a guard stop (--allow-paid/price/sign-in; pixal3d: bad inputs) leaves the module resumable
                         raise SystemExit(f'{key}: {module_backend} submit stopped (exit {run.returncode}); '
@@ -1059,9 +1442,25 @@ def main(argv):
                         raise subprocess.CalledProcessError(run.returncode, command)
         if dry_run:
             summary[key] = (f'dry run: inputs staged in {out / "pixal3d_input"}, nothing generated' if module_backend == 'pixal3d'
+                            else 'dry run: nothing queued on Colab' if module_backend == COLAB_BACKEND
                             else f'dry run: form filled, nothing submitted; screenshot {out / "before_submit.png"}')
             continue
-        state, info = collect_and_reduce(key, out, module_backend, options, separable, piece_colours, omit_views, wearable_method, knee_cops, feature_labels)
+        method, why = choose_split_method(requested_split, module, piece_colours, separable)
+        no_align = align_disabled_reason(argv[1:])
+        remote = {'key': key, 'set': record['set'], 'job_id': record['job_id'], 'race': race, 'module': module, 'backend': module_backend,
+                  'split': {'method': method, 'why': why}, 'feature_labels': feature_labels, 'no_align': no_align,
+                  'colour_lod': {'enabled': colour_lod_disabled_reason(argv[1:]) is None, 'levels': colour_lod_config()[1]}}
+        try:
+            state, info = collect_and_reduce(key, out, module_backend, options, separable, piece_colours, omit_views, wearable_method, knee_cops,
+                                             feature_labels, remote=remote)
+        except ColabNotReady as wait:
+            lock.unlink(missing_ok=True)   # the generation / download / processing happens elsewhere: leave the module free for the next run
+            _RUN['lock'] = None
+            waiting.append(key)
+            note = str(wait.args[0]) if wait.args and str(wait.args[0]).startswith('waiting') else ''
+            summary[key] = note or 'waiting: Colab generation / download not finished'
+            print(f'== {key}: WAITING ({note[9:] if note else "the Colab result is not downloaded yet"}); module lock released', flush=True)
+            continue
         # Hyper3D/formy3d retries cost credits, so only Tripo's free-retry loop runs; a broken mesh is flagged
         reason = regenerate_reason(info) if module_backend == 'tripo' else None
         previous = record['module_conversion'].get(key, {})
@@ -1091,6 +1490,31 @@ def main(argv):
             reason = regenerate_reason(info)
         # pixal3d is local and free: a broken mesh is regenerated with the next seed (each attempt is kept beside the module)
         seed_offset = 0
+        if module_backend == COLAB_BACKEND:
+            # a regeneration is a Colab round trip: it leaves the module waiting (the next run reduces the new download), so the
+            # attempts already made are the folders beside the module, not a loop counter
+            seed_offset = len(list(out.parent.glob(module + '_attempt*')))
+            reason = pixal3d_regenerate_reason(info)
+            if reason and seed_offset < pixal3d_retries():
+                seed_offset += 1
+                failed = out.parent / f'{module}_attempt{seed_offset:02d}_{reason["slug"]}'
+                if failed.exists():
+                    failed = out.parent / f'{module}_attempt{seed_offset:02d}_{reason["slug"]}_{int(time.time())}'
+                os.rename(out, failed)
+                print(f'== {key}: {reason["text"]}; moved to {failed.name}; regenerating on Colab with seed offset {seed_offset}', flush=True)
+                run = subprocess.run(submit_command(COLAB_BACKEND, job / race / module, out, options={'seed_offset': seed_offset}), cwd=ROOT)
+                if run.returncode != 0:
+                    if not (out / 'studio_submission.json').exists():   # never leave the module without its record: put the attempt back
+                        if out.exists():   # a half-staged resubmit is set aside, never deleted
+                            n = len(list(out.parent.glob(module + '_resubmit_failed*'))) + 1
+                            os.rename(out, out.parent / f'{module}_resubmit_failed{n:02d}')
+                        os.rename(failed, out)
+                    raise SystemExit(f'{key}: {COLAB_BACKEND} resubmit stopped (exit {run.returncode}); the previous attempt is {failed}')
+                lock.unlink(missing_ok=True)
+                _RUN['lock'] = None
+                waiting.append(key)
+                summary[key] = f'waiting: regenerating on Colab (seed offset {seed_offset})'
+                continue
         while module_backend == 'pixal3d' and pixal3d_regenerate_reason(info) and seed_offset < pixal3d_retries():
             seed_offset += 1
             reason = pixal3d_regenerate_reason(info)
@@ -1102,23 +1526,39 @@ def main(argv):
                 raise SystemExit(f'{key}: pixal3d resubmit stopped (exit {run.returncode}); the previous attempt is {failed}')
             state, info = collect_and_reduce(key, out, 'pixal3d', options, separable, piece_colours, omit_views, wearable_method,
                                              knee_cops, feature_labels)
-        if module_backend == 'pixal3d' and pixal3d_regenerate_reason(info):
-            errors.append(f'{key}: {pixal3d_regenerate_reason(info)["text"]}; still broken after {seed_offset} pixal3d regeneration(s), '
+        if module_backend in PIXAL3D_BACKENDS and pixal3d_regenerate_reason(info):
+            errors.append(f'{key}: {pixal3d_regenerate_reason(info)["text"]}; still broken after {seed_offset} {module_backend} regeneration(s), '
                           f'needs manual review')
-        elif module_backend != 'tripo' and regenerate_reason(info):
+        elif module_backend not in PIXAL3D_BACKENDS and module_backend != 'tripo' and regenerate_reason(info):
+            # (pixal3d / pixal3d_colab are judged above by the share left AFTER the strip; the raw enclosed share of a
+            # Pixal3D mesh is ~50% by design and says nothing)
             errors.append(f'{key}: {regenerate_reason(info)["text"]}; {module_backend} has no free retry, '
                           f'needs manual review (do not pay for another generation blindly)')
-        method, why = choose_split_method(requested_split, module, piece_colours, separable)
-        split = split_step(out, module, method, why, feature_labels)
-        if method != 'none':
-            print(f'== {key}: split {split["status"]} ({split["method"]})', flush=True)
-        no_align = align_disabled_reason(argv[1:])
-        align = {'status': 'skipped', 'why': no_align} if no_align else align_step(out, module)
-        print(f'== {key}: align {align["status"]} ({no_align or align_summary(align)})', flush=True)
-        winding = winding_step(out, module)
-        print(f'== {key}: winding {winding["status"]} ({winding.get("faces_fixed", 0)} faces fixed in {winding.get("glbs_fixed", 0)} GLBs'
-              f'{", " + str(winding["pieces_needing_review"]) + " pieces need review" if winding.get("pieces_needing_review") else ""}'
-              f'{", " + winding["error"][:120] if winding.get("error") else ""})', flush=True)
+        remote_steps = _reduce_backend().steps(out) if (out / 'colab_reduce.json').exists() else None
+        if post_reduce_deferred():
+            # user decision 2026-11-27 (config.json post_reduce.defer): split / align / fit / winding of the derived files run for the LOD the
+            # user approves in the 3D tab (post_select.py, inside the layer task); here only the labelled LODs get their winding fixed, so the
+            # file that is painted and pinned stays final. Local and Colab-reduced modules alike (the Colab runner only reduces).
+            later = 'deferred: runs on the LOD approved in the 3D tab (post_select.py)'
+            split = {'requested': method, 'method': method, 'why': why, 'status': 'deferred', 'note': later}
+            align = {'status': 'deferred', 'why': no_align or later}
+            winding = labelled_winding_step(out, module)
+            print(f'== {key}: {"reduced on Colab CPU " + str(remote_steps.get("rid")) + "; " if remote_steps else ""}split / align / fit '
+                  f'deferred until the LOD is approved; labelled LODs winding {winding["status"]} ({winding.get("faces_fixed", 0)} faces)',
+                  flush=True)
+        elif remote_steps:
+            # reduced on a Colab CPU runtime (reduce_location colab_cpu): ONLY reduce_model ran there. Split / align / fit / winding are
+            # not pre-processed (user, 2026-11-27): they run later, on the LOD the user picks in the 3D tab after its labels are cleaned.
+            why = 'reduced on Colab CPU; runs after the LOD is chosen'
+            split = {'requested': method, 'method': method, 'why': why, 'status': 'skipped'}
+            align, winding = {'status': 'skipped', 'why': why}, {'status': 'skipped', 'why': why}
+            print(f'== {key}: reduced on Colab CPU ({remote_steps.get("rid")}, {remote_steps.get("timings", {}).get("reduce_s")} s); '
+                  f'split / align / winding deferred until the LOD is chosen', flush=True)
+        else:
+            split, align, winding = post_reduce_steps(out, module, method, why, feature_labels, no_align, key=key)
+        # colour-guided levels (user decision 2026-11-29): always made at conversion time, never deferred. A Colab-reduced module brings
+        # them along; whatever is missing is made here once. A failure is only recorded.
+        colour = colour_lod_after_reduce(out, module, key, argv[1:], remote_steps)
         levels = info['levels']
         review = [k for k, v in levels.items()
                   if not v['mesh_checks_pass'] or v['material_review_required']]
@@ -1128,6 +1568,10 @@ def main(argv):
                                             'split': split,
                                             'align': align,
                                             'winding': winding,
+                                            'colour_lod': colour,
+                                            **({'processed_on': {'where': 'colab_cpu', 'rid': remote_steps.get('rid'),
+                                                                 'code': remote_steps.get('code'), 'timings': remote_steps.get('timings'),
+                                                                 'host': remote_steps.get('host')}} if remote_steps else {}),
                                             'wearable': wearable_record(info),
                                             **({'views_omitted': omit_views} if omit_views else {}),
                                             **({'knee_cops': knee_cop_record(info)} if knee_cops else {}),
@@ -1175,6 +1619,9 @@ def main(argv):
         print(f'ERROR {line}', file=sys.stderr)
     if errors:
         raise SystemExit(1)
+    if waiting:   # after errors (a real failure wins), before 3 / 4: the job is not done and a later run will collect it
+        print(f'WAITING {len(waiting)} module(s) not ready yet (on Colab, or in the Hyper3D lane): {waiting}', file=sys.stderr)
+        raise SystemExit(WAITING_EXIT)
     if skipped:
         print(f'PARTIAL {len(skipped)} module(s) not submitted (--max-submits {max_submits}): {skipped}', file=sys.stderr)
         raise SystemExit(3)

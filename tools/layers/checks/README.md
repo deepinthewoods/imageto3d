@@ -18,7 +18,7 @@ prototype's flat layout `<dir>/<race>/<slot>__<set>.glb` (+ `scenes/`) under `ex
 | `notes_stats.py <race ...>` | From the layer notes: wall crossings, body strips (full / narrow) per slot, seams joined, legs centred |
 | `legs_notes.py <set stem> <race ...>` | Leg-centring and buried-garment notes of torso layers |
 | `leg_offsets.py <race> <set part> [module] [--lod L] [--job ID]` | Fore-aft / lateral offset of each generated leg from the game leg along thigh and shin; LOD default = the module's newest build pointer, else 0p4; races without game legs (gnome) are skipped |
-| `double_layer_scan_layers.py <build dir> ...` | Share of garment (role is not `skin`) that is an inner wall (double layer) per layer of the given builds |
+| `double_layer_scan_layers.py <build dir> ...` | Share of garment (role is not `skin`, provenance not `backing`) that is an inner wall (double layer) per layer of the given builds |
 | `flap_faces.py <glb> <race> <knee x,y,z>` | Garment faces pushed out below a knee at Amount 100, with their Amount 0 depth |
 | `gpu_cache_repro.py` | Repro of the shared GPU buffer bug (a shallow copy of a body released its buffer); prints "GPU still on: True" when fixed |
 | `band_report.py <race> <set ...>` | Bare layer sizes and, per set's torso layer, the seams and body strips used |

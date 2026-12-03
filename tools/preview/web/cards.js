@@ -17,7 +17,7 @@ const TONE_OF_STATUS = {
 function progressBadges(progress, existing = []) {
   const counts = {};
   const lines = [];
-  const sum = { done: 0, total: 0, converting: 0, held: 0, unlisted: 0, failed: 0, units: 0 };
+  const sum = { done: 0, total: 0, converting: 0, held: 0, unlisted: 0, failed: 0, units: 0, colab: 0, colabFailed: 0 };
   let record = false;
   for (const [race, modules] of Object.entries(progress || {})) {
     const parts = [];
@@ -27,12 +27,15 @@ function progressBadges(progress, existing = []) {
         sum.units += 1;
         sum.done += Number(value.views_done) || 0;
         sum.total += Number(value.views_total) || 0;
-        if (value.converting_step) sum.converting += 1;
+        if (value.colab_state === 'failed') sum.colabFailed += 1;
+        else if (value.colab_state) sum.colab += 1;                 // waiting for / on Colab (the module's colab_state.json), no module lock needed
+        if (value.converting_step && !String(value.converting_step).startsWith('colab:')) sum.converting += 1;
         if (value.held_reason === 'not in convert list') sum.unlisted += 1;
         else if (value.held_reason) sum.held += 1;
         if (value.error) sum.failed += 1;
         const bits = [value.views_total ? `views ${value.views_done ?? 0}/${value.views_total}` : null,
-          value.converting_step ? `converting ${value.converting_step}` : null, value.held_reason ? `held: ${value.held_reason}` : null,
+          value.converting_step && !String(value.converting_step).startsWith('colab:') ? `converting ${value.converting_step}` : null,
+          value.colab_step || null, value.held_reason ? `held: ${value.held_reason}` : null,
           value.error ? `failed: ${value.error}` : null].filter(Boolean);
         parts.push(`${pretty(module)}: ${bits.join(', ') || value.status || 'ok'}`);
       } else {
@@ -53,6 +56,8 @@ function progressBadges(progress, existing = []) {
     const count = (n, of) => `${n}${of ? `/${of}` : ''}`;
     if (sum.total && sum.done < sum.total && !have('views')) out.push(make(`views ${count(sum.done, sum.total)}`, 'info'));
     if (sum.converting && !have('converting')) out.push(make(`converting ${count(sum.converting, sum.units)}`, 'info'));
+    if (sum.colab && !have('colab')) out.push(make(`colab ${count(sum.colab, sum.units)}`, 'info'));
+    if (sum.colabFailed && !have('colab failed')) out.push(make(`colab failed ${sum.colabFailed}`, 'error'));
     if (sum.held && !have('held')) out.push(make(sum.held > 1 ? `held ${sum.held}` : 'held', 'warn'));
     if (sum.unlisted && !have('not in convert list')) out.push(make('not in convert list', 'warn'));
     if (sum.failed && !have('failed')) out.push(make(sum.failed > 1 ? `failed ${sum.failed}` : 'failed', 'error'));

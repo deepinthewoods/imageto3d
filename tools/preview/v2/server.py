@@ -30,6 +30,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 import sys
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -42,9 +43,12 @@ for _p in (HERE.parent, HERE):
 import serve  # noqa: E402  (tools/preview/serve.py, used as a library)
 import actions  # noqa: E402
 import builds  # noqa: E402
+import colab_status  # noqa: E402
 import catalog  # noqa: E402
 import decisions  # noqa: E402
 import guard  # noqa: E402
+import label_review_lane  # noqa: E402
+import paint_labels  # noqa: E402
 import modes  # noqa: E402
 import orchestrator  # noqa: E402
 import progress  # noqa: E402
@@ -64,9 +68,43 @@ PLACEHOLDER = ('<!doctype html><html><head><meta charset="utf-8"><title>Preview 
                '<p>Preview v2 backend is running. The web app (tools/preview/web/index.html) has not been written yet.</p></body></html>')
 META = re.compile(r'<meta\s+name="v2-token"[^>]*>', re.I)
 BAD_PATH_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')       # drive letters / alternate streams / wildcards: none belongs in a served path
-POST_PATHS = ('/api/v2/action', '/api/v2/lod', '/api/v2/thumbnail', '/api/v2/amount', '/api/v2/queue')
+POST_PATHS = ('/api/v2/action', '/api/v2/lod', '/api/v2/thumbnail', '/api/v2/amount', '/api/v2/shoes', '/api/v2/hand_fit', '/api/v2/foot_fit', '/api/v2/queue',
+              '/api/v2/label_edits', '/api/v2/mirror')
 SERVICES_OFF = 'service management is off (start the server with --manage-services)'
 CREDITS_TTL = 20.0               # seconds a credits snapshot (Hyper3D submission scan) is reused by GET /api/v2/queue
+
+
+# GET /api/v2/layers (user 2026-12-02: switching races in the Aligned dialog took ~5 s per race): catalog.layers_for_race reads the whole
+# derivation (catalog.derive_all, reused for only 1 s), so nearly every race switch paid a full derivation. The answer of EVERY race is now
+# made from one derivation and reused for LAYERS_TTL seconds while nothing was written through the app (catalog.invalidate, which every
+# write and every finished task calls); with catalog.STATE_TTL = 0 nothing is reused.
+LAYERS_TTL = 30.0
+_LAYERS: dict[tuple[str, str], tuple[float, int, dict]] = {}
+_LAYERS_LOCK = threading.Lock()
+
+
+def layers_cached(root: Path, race: str) -> dict:
+    if not catalog.STATE_TTL > 0 or not LAYERS_TTL > 0:
+        return catalog.layers_for_race(root, race)
+    key = (str(root), race)
+
+    def hit() -> dict | None:
+        entry = _LAYERS.get(key)
+        return entry[2] if entry and entry[1] == catalog._GEN[0] and time.monotonic() - entry[0] < LAYERS_TTL else None
+
+    if (found := hit()) is not None:
+        return found
+    with _LAYERS_LOCK:
+        if (found := hit()) is not None:
+            return found
+        gen = catalog._GEN[0]
+        races = catalog.derive_all(root)['races']
+        if race not in races:
+            return catalog.layers_for_race(root, race)         # (raises NotFound)
+        made = time.monotonic()
+        for other in races:
+            _LAYERS[(str(root), other)] = (made, gen, catalog.layers_for_race(root, other))
+        return _LAYERS[key][2]
 
 
 def queue_health(root: Path) -> dict | None:
@@ -179,7 +217,9 @@ def queue_extras(root: Path, ctx: dict) -> dict:
     return {'services': services_view(ctx), 'mode': modes.snapshot(root), 'credits': credits_now, 'run_all_estimate': run_all_estimate(root, credits_now),
             'disk': disk,
             'views': progress.views_section(root), 'conversions': progress.conversions_section(root),
+            'hyper3d_lane': progress.hyper3d_lane_section(root),
             'holds': progress.holds_section(root, lambda prefix: catalog.job_set(prefix, races, root)), 'settings': app_settings.load(root),
+            'colab': colab_status.view(root, ctx, app_settings.load(root)),
             'settings_health': app_settings.health(root, reload=False), 'convert_hold': hold}
 
 
@@ -271,29 +311,45 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
             self.end_headers()
             self.wfile.write(body)
 
-        def send_bytes(self, raw: bytes, content_type: str, cache: str | None = None) -> None:
+        def send_bytes(self, raw: bytes, content_type: str, cache: str | None = None, etag: str | None = None) -> None:
             self.send_response(200)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(raw)))
             self.send_header('X-Content-Type-Options', 'nosniff')
             if cache:
                 self.send_header('Cache-Control', cache)
+            if etag:
+                self.send_header('ETag', etag)
             self.end_headers()
             self.wfile.write(raw)
 
         def fail(self, status: int, message: str, **extra) -> None:
             self.send_json(status, {'ok': False, 'error': message} | extra)
 
-        def send_file(self, file: Path, status: int, cache: str | None = None, content_type: str | None = None) -> None:
+        def send_file(self, file: Path, status: int, cache: str | None = None, content_type: str | None = None, revalidate: bool = False) -> None:
             if file is None:
                 self.send_error(status)
                 return
+            etag = None
+            if revalidate:      # ETag from mtime + size: the browser asks again every time and gets a 304 while the file is unchanged
+                try:
+                    st = file.stat()
+                except OSError:
+                    self.send_error(404)
+                    return
+                etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+                if etag in [t.strip() for t in (self.headers.get('If-None-Match') or '').split(',')]:
+                    self.send_response(304)
+                    self.send_header('ETag', etag)
+                    self.send_header('Cache-Control', cache or 'no-cache')
+                    self.end_headers()
+                    return
             try:
                 data = file.read_bytes()
             except OSError:
                 self.send_error(404)
                 return
-            self.send_bytes(data, content_type or mimetypes.guess_type(file.name)[0] or 'application/octet-stream', cache)
+            self.send_bytes(data, content_type or mimetypes.guess_type(file.name)[0] or 'application/octet-stream', cache, etag)
 
         # ------------------------------------------------------------------------------------------------- host / origin
         def host_ok(self) -> bool:
@@ -335,7 +391,7 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                 self.send_json(200, data)
             elif path == '/api/v2/layers':
                 try:
-                    self.send_json(200, catalog.layers_for_race(root, (query.get('race') or [''])[0]))
+                    self.send_json(200, layers_cached(root, (query.get('race') or [''])[0]))
                 except catalog.NotFound as exc:
                     self.fail(404, str(exc))
             elif path == '/api/v2/queue':
@@ -347,11 +403,30 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                     self.fail(404, str(exc))
                 except (ValueError, OSError) as exc:
                     self.fail(400, str(exc))
+            elif path == '/api/v2/label_review':         # the set's label review: lane status + its summary file (label_review_lane.py)
+                try:
+                    self.send_json(200, label_review_lane.view(root, (query.get('id') or [''])[0]))
+                except catalog.NotFound as exc:
+                    self.fail(404, str(exc))
+                except (ValueError, OSError) as exc:
+                    self.fail(400, str(exc))
+            elif path == '/api/v2/label_edits':          # face label edits of a reduced LOD (paint_labels.py; the 3D modal's paint mode)
+                try:
+                    self.send_json(200, paint_labels.get(root, query))
+                except catalog.NotFound as exc:
+                    self.fail(404, str(exc))
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    self.fail(400, str(exc))
             elif path.startswith('/api/'):
                 self.send_error(404)
             elif path.startswith('/files/'):
                 file, status = files_lookup(root, path)
-                self.send_file(file, status, 'private, max-age=3600')
+                # GLBs are revalidated (user 2026-12-02): a reduced LOD url carries no version and a colour LOD is rebuilt in place, so an hour
+                # of max-age could show (and paint on) the old mesh. The dialogs keep the bytes in memory (viewer.js fetchGlb): one 304 per page.
+                if file is not None and file.suffix.lower() == '.glb':
+                    self.send_file(file, status, 'private, no-cache', revalidate=True)
+                else:
+                    self.send_file(file, status, 'private, max-age=3600')
             elif path.startswith(serve.monsters.FILE_PREFIX):
                 file, status = mfiles_lookup(root, path)
                 self.send_file(file, status)
@@ -397,9 +472,10 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                     catalog.invalidate()
                     self.send_json(200, result)
                     return
-                body = json.loads(self.read_body(BODY_LIMIT))
-                handler = {'/api/v2/action': actions.perform, '/api/v2/lod': actions.set_lod, '/api/v2/amount': actions.set_amount,
-                           '/api/v2/queue': lambda r, b: actions.queue_op(r, b, ctx)}[split.path]
+                body = json.loads(self.read_body(paint_labels.POST_LIMIT if split.path == '/api/v2/label_edits' else BODY_LIMIT))
+                handler = {'/api/v2/action': actions.perform, '/api/v2/lod': actions.set_lod, '/api/v2/amount': actions.set_amount, '/api/v2/shoes': actions.set_shoes,
+                           '/api/v2/hand_fit': actions.set_hand_fit, '/api/v2/foot_fit': actions.set_foot_fit, '/api/v2/queue': lambda r, b: actions.queue_op(r, b, ctx), '/api/v2/label_edits': paint_labels.save,
+                           '/api/v2/mirror': actions.set_mirror}[split.path]
                 result = handler(root, body)
                 if split.path == '/api/v2/queue' and isinstance(body, dict) and body.get('op') == 'settings' and ctx.get('hosts') is not None:
                     # newly allowed host names are accepted at once (a removed one only after a restart)
@@ -476,11 +552,14 @@ def create_server(root: Path = DEFAULT_ROOT, host: str = '127.0.0.1', port: int 
         server.lock = lock
         ctx['notes'] = actions.recover_at_start(root)
         ctx['tripo'] = orchestrator.TripoCheck(root)
+        ctx['colab_stop'] = colab_status.StopInstances(root)
         # with --manage-services the manager exists first: the monster dispatcher waits for its `hold_asserted` (set once the startup conversion
         # hold exists), so no monster conversion starts before the hold (phase 5 review F2); without it the CONVERT_HOLD / PAUSE files decide
         manager = orchestrator.ServiceManager(root, interval=services_interval) if manage_services else None
         if run_orchestrator:
-            runner = orchestrator.Orchestrator(root, monster_ready=getattr(manager, 'hold_asserted', None))
+            # app_url: the label review lane's tasks write their label edits through THIS server (its port)
+            runner = orchestrator.Orchestrator(root, monster_ready=getattr(manager, 'hold_asserted', None),
+                                               app_url=f'http://127.0.0.1:{server.server_port}')
             if runner.start():
                 server.orchestrator = runner
                 ctx['orchestrator'] = True

@@ -203,6 +203,40 @@ def chosen_lod(entry):
     return lod if lod in LODS else None
 
 
+class EditsNotProcessed(ValueError):
+    """The module has label edits for the LOD (painted in the preview app's 3D tab) whose edited outputs do not exist yet."""
+
+
+def label_edits_active(entry, lod):
+    """The user painted label edits for this LOD: `<module>/reduced/label_edits/lod_<lod>.json` with a non-empty `faces` object (the rule of
+    tools/tripo_pipeline/label_edits.edits_active and tools/preview/v2/builds.edits_active)."""
+    data = read_json(Path(entry['dir']) / 'reduced' / 'label_edits' / f'lod_{lod}.json')
+    return isinstance(data, dict) and isinstance(data.get('faces'), dict) and bool(data['faces'])
+
+
+def edited_entry(entry, lod):
+    """The entry to import at `lod`: unchanged without label edits; with them the edited SHADOW module that
+    tools/tripo_pipeline/post_select.py made for that LOD (`<project>/post_select/lod_<lod>/<set>/<job>/<race>/<module>`: the re-cut wearable,
+    its aligned / fitted copies and rigid pieces with the user's labels; the defaults in models/ are never rewritten). EditsNotProcessed when
+    the edits are newer than the shadow (post-select has not run for them: approve the set in the app's 3D tab, or run post_select.py)."""
+    if not label_edits_active(entry, lod):
+        return entry
+    mod = Path(entry['dir'])
+    edits = mod / 'reduced' / 'label_edits' / f'lod_{lod}.json'
+    rec = read_json(mod / 'post_select' / f'lod_{lod}.json') or {}
+    shadow = mod.resolve().parents[4] / 'post_select' / f'lod_{lod}' / Path(*mod.resolve().parts[-4:])
+    import hashlib
+    digest = hashlib.sha256(edits.read_bytes()).hexdigest()
+    ok = (rec.get('status') in ('done', 'done_with_warnings') and (rec.get('key') or {}).get('edits_sha256') == digest
+          and (shadow / 'reduced' / f'lod_error_{lod}__wearable.glb').is_file())
+    if not ok:
+        raise EditsNotProcessed(f"{entry['set_id']}/{entry['race']}/{entry['module']} has label edits for LOD {lod} that are not processed yet "
+                                f"(post-select record: {rec.get('status') or 'none'}); approve the set in the app's 3D tab or run "
+                                f"tools/tripo_pipeline/post_select.py {mod} --lod {lod}")
+    return {**entry, 'dir': str(shadow), 'reduced': str(shadow / 'reduced'), 'manifest': str(shadow / 'reduced' / 'manifest.json'),
+            'default_dir': entry['dir'], 'label_edits': {'lod': lod, 'file': str(edits), 'sha256': digest}}
+
+
 def resolve_lod(entry, lod='auto'):
     """`lod` as given, or ('auto' / empty) the preview's choice, else the default level; must be a converted level."""
     lod = lod if lod not in (None, '', 'auto') else (chosen_lod(entry) or LODS[0])

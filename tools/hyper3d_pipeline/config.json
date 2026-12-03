@@ -70,5 +70,7 @@
   "free_retries": false,
   "stage_timeout_s": 1800,
   "download_timeout_s": 900,
+  "lane_submit_slots": 1,
+  "lane_status": "multi-tab lane only (lane.py, LANE.md; never read by the serial path): how many tabs may be between their workspace upload and their bound model URL at once. 1 = one upload form at a time; raise it only after a supervised run showed that two filled forms / two pending previews in one window do not affect each other. How many tabs are in flight in total is the Queue setting hyper3d_parallel.",
   "cost_table_status": "generate hover prices (live 2026-10-22, empty workspace); the rest from the web client's code literals. Cheapest downloadable path = Medium or lower (free preview) + 0.5 geometry confirm = 0.5 total; High adds 0.5 at generate."
 }

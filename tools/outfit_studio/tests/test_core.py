@@ -166,6 +166,52 @@ class ChannelTest(unittest.TestCase):
         self.assertEqual(merged[0]['role'], 'primary')
 
 
+class EditedEntryTest(unittest.TestCase):
+    """pipeline_source.edited_entry: label edits of a LOD switch the import to the post-select shadow module (2026-11-27)."""
+
+    def setUp(self):
+        import json
+        self.json = json
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mod = Path(self.tmp.name) / 'models' / 's' / 'j1' / 'human_male' / 'body_armor'
+        (self.mod / 'reduced').mkdir(parents=True)
+        self.entry = {'set_id': 's', 'race': 'human_male', 'module': 'body_armor', 'dir': str(self.mod), 'reduced': str(self.mod / 'reduced'),
+                      'manifest': str(self.mod / 'reduced' / 'manifest.json'), 'levels': ['0p4']}
+        self.shadow = Path(self.tmp.name).resolve() / 'post_select' / 'lod_0p4' / 's' / 'j1' / 'human_male' / 'body_armor'
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_edits(self, faces):
+        p = self.mod / 'reduced' / 'label_edits' / 'lod_0p4.json'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(self.json.dumps({'schema': 1, 'lod': '0p4', 'faces': faces}))
+        import hashlib
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def test_no_edits_is_the_entry(self):
+        self.assertIs(ps.edited_entry(self.entry, '0p4'), self.entry)
+        self.write_edits({})
+        self.assertIs(ps.edited_entry(self.entry, '0p4'), self.entry)
+
+    def test_processed_edits_use_the_shadow(self):
+        digest = self.write_edits({'5': 'secondary'})
+        with self.assertRaises(ps.EditsNotProcessed):
+            ps.edited_entry(self.entry, '0p4')
+        rec = self.mod / 'post_select' / 'lod_0p4.json'
+        rec.parent.mkdir(parents=True)
+        rec.write_text(self.json.dumps({'status': 'done', 'key': {'edits_sha256': digest}}))
+        (self.shadow / 'reduced').mkdir(parents=True)
+        (self.shadow / 'reduced' / 'lod_error_0p4__wearable.glb').write_bytes(b'x')
+        e = ps.edited_entry(self.entry, '0p4')
+        self.assertEqual((Path(e['dir']), Path(e['reduced'])), (self.shadow, self.shadow / 'reduced'))
+        self.assertEqual(e['default_dir'], str(self.mod))
+        self.assertEqual(ps.wearable_path(e, '0p4', fitted=False), self.shadow / 'reduced' / 'lod_error_0p4__wearable.glb')
+        self.write_edits({'5': 'primary'})                       # edited again after the run: not processed
+        with self.assertRaises(ps.EditsNotProcessed):
+            ps.edited_entry(self.entry, '0p4')
+
+
 class SourceTest(unittest.TestCase):
     def test_weld_pairs_components(self):
         V, F = grid(2)

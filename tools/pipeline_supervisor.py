@@ -19,7 +19,8 @@ only when the scope lists "views" (a manual `mode pause`, and a user-active paus
 conversions only, so views generate at any time and conversions run while the user is away), and
 convert_job.py starts no paid step. "Finish, then freeze": every descendant of a running convert_job.py OF THIS CHECKOUT
 (its script path, resolved against the process's working directory, is <root>/tools/tripo_pipeline/convert_job.py) that is
-blender, or a python running a script under tools/tripo_pipeline/ (other than convert_job.py), is SIGSTOPped (re-checked each
+blender, or a python running a script under tools/tripo_pipeline/ (other than convert_job.py), is SIGSTOPped (except those of a
+convert_job.py started with `--ignore-pause`, the user-requested local pixal3d run that does not wait for the pause) (re-checked each
 tick); network steps (codex image jobs, Hyper3D/rodin_backend, firefox, geckodriver, node studio.mjs, Xvfb) are never frozen.
 Frozen pids (with start times) are in paused_pids.json. Resuming (or exiting, or SIGTERM) removes PAUSE and SIGCONTs exactly
 the processes recorded there whose pid AND start time still match (nothing else, review_v2_phase4 finding 7). A process whose
@@ -396,6 +397,7 @@ def heavy_processes(rows, root=None):
         children.setdefault(row['ppid'], []).append(row)
     target = None if root is None else norm_path(Path(root) / 'tools' / 'tripo_pipeline' / 'convert_job.py')
     roots = [r for r in rows if r['comm'].startswith('python') and Path(script_of(r)).name == 'convert_job.py'
+             and '--ignore-pause' not in (r.get('cmdline') or [])   # a user-started local pixal3d run that opted out of the pause (2026-11-27)
              and (target is None or script_path(r) == target)]
     found, seen, stack = [], set(), [r['pid'] for r in roots]
     while stack:

@@ -568,3 +568,105 @@ and vertex order, colours, UVs and every sidecar array stay valid. The original 
 Survey of 60 random modules (1576 GLBs): 19 GLBs affected, 9 faces wound against their neighbours, 10 inside-out slivers (~3 mm2), 10
 inward-facing closed cavities correctly left alone. Not handled: a garment layer poking through another layer (a double-walled skirt's inner
 wall showing through the outer wall is consistently wound and harmless with culling) and geometric fold-overs.
+
+## Post-select step (`post_select.py`, the approved LOD and the user's label edits; 2026-11-27)
+
+User decisions 2026-11-27: split / align / fit / winding are no longer pre-processed on every LOD, and **the defaults are never rewritten**.
+A conversion ends after `reduce_model.py` (`config.json` `post_reduce.defer`, default true; `convert_job.py` records split / align as
+`deferred` and runs `fix_winding` on the three labelled `lod_error_<lv>.glb` only, so the file the user paints and the 3D approval pins is final).
+In the app's 3D tab the user picks the LOD per race and may repaint wrongly labelled faces (`<module>/reduced/label_edits/lod_<lv>.json`, written
+by `tools/preview/v2/paint_labels.py`; face index = triangle position in `lod_error_<lv>.glb`, primitives in file order, NOT the `_colors.npz` row).
+Approve queues one layer task per unit; it runs `post_select.py module <module> --lod <lv> --out <module>/layers --expect-source-sha256 <pin>`,
+which checks the pinned DEFAULT GLB, runs the step and then `tools/layers/build.py` on the build source (unchanged layer code and fingerprints):
+
+    python tools/tripo_pipeline/post_select.py <module_dir> --lod 0p4 [--force] [--expect-source-sha256 HEX]      # the step alone
+
+* **No edits** (no file, or an empty `faces`): build source = the module folder. Only the level's MISSING outputs are created there (a deferred
+  conversion: segment-first / per-face split, `align_body.py --levels <lv>`, `body_fit.py --source aligned --levels <lv>`, winding of the new files);
+  existing outputs are never re-run, moved or rewritten; a level that has them all (modules converted before 2026-11-27) is `existing`.
+* **Edits** (`label_edits.edits_active`: a non-empty `faces`): everything is made in the **shadow module**
+  `<imageto3d>/post_select/lod_<lv>/<set>/<job>/<race>/<module>/` (`label_edits.shadow_dir`; outside `models/`, so finish_sets, offload_models,
+  the app's catalog and rewear never see it; git-ignored by the repo's `/*` rule; the same last four path parts, so race / identity read from the
+  path stay right). It gets copies of the manifest, the LOD's `_colors.npz`, the default wearable and the high-poly preps (offloaded preps are
+  copied from the Toshiba drive), and `lod_error_<lv>.glb` rewritten with the edited roles (`label_edits.write_edited_glb`: one primitive per run
+  of same-role triangles in the original order, so the face index and every `*_glb_order` array stay valid). Then, in the shadow only:
+  `wearcut_blender.py -- reedit <shadow> --lod <lv> --edits <file>` re-cuts the level's wearable with the saved mirror plane and feature spec;
+  `label_edits.HighpolyTransfer` maps the edited LOD faces onto the high-poly faces (each high-poly face near an edited LOD face takes the LOD face
+  whose surface is closest to its centroid, ties within 0.002 decided by normal agreement) and `wearcut.run(params={'label_override': ...})`
+  applies them to the FINAL high-poly labels (base <-> garment allowed), so the shadow's `wearcut/labels.npz` is the edited copy; segment-first
+  (`segment_first.py --levels <lv> --label-edits <file>`, same override) or per-face split; align_body (evidence = the shadow's prep + edited
+  labels) + body_fit; winding of the derived GLBs. Build source = the shadow. **Undo** = clear the edits: the build source is the module folder
+  again (nothing re-runs). Changed edits rebuild the shadow; the previous one moves to `<imageto3d>/post_select/_superseded/<time>/`.
+* Consumers pick the source with the same rule: the layer build (via the dispatcher), `tools/preview/v2/builds.build_source` (fingerprints,
+  pointer identity, Aligned approval re-check) and Outfit Studio (`pipeline_source.edited_entry`: the importer / game export reads the shadow's
+  wearable, aligned / fitted copies and pieces; edits not processed yet raise `EditsNotProcessed`).
+
+Record `<module>/post_select/lod_<lv>.json` (key = version + default GLB sha256 + edits sha256; steps, timings, warnings, `build_source`,
+`shadow`), log `post_select/lod_<lv>.log`, and `.tripo-job.json` `module_conversion.<race>/<module>.post_select.<lv>`. A run with the same key whose
+outputs exist is `current`. Wearable / split / winding failures are warnings; a failed alignment fails the task (the layer build needs `fit/align.json`).
+
+Measured (Hyper3D `leather_14_caravan_outrider_leather` human_female body_armor, 0p4, scratch copies): without edits the outputs are byte-identical
+to the old `post_reduce_steps` at that LOD (60 s vs 108 s for all three LODs); 19 edited LOD faces (a chest patch primary -> secondary, a front
+patch garment -> base, a forearm band base -> primary) -> 26k high-poly faces relabelled (mapped area 98-110 % of the painted area), step 79 s +
+build 28 s, every default file byte-identical afterwards (137 files hashed), shadow 87 MB; the shadow's wearable / segment-first pieces carry the
+new role on 99 % / 92 % of the recoloured patch, keep 5-7 % garment on the removed patch (was 94 %) and cover 83-89 % of the painted bracer
+(its edges are smoothed by the cut field). An outfit (0p2, 21 faces) ran in 45 s. Tests: `python -m unittest tools/tripo_pipeline/test_label_edits.py`,
+`tools/preview/v2/test_post_select_v2.py`, `tools/outfit_studio/tests/test_core.py` (EditedEntryTest).
+
+## Colour-guided LODs (`colour_lod.py`, levels `0p8c` / `0p4c` / `0p2c` / `0p1c`; 2026-11-29; made by every new conversion)
+
+The standard levels reduce the whole mesh colour-blind and label the faces afterwards, so thin coloured bands (yellow trim on green) come out as
+staircases or vanish. A module also gets extra levels with the SAME error as `0p4` / `0p2` / `0p1` (plus `0p8c`, 0.8 %, with no standard twin)
+whose geometry follows the colour borders (ids, menu labels and records in `lod_levels.py`). Nothing existing changes:
+
+    python -X utf8 tools/tripo_pipeline/colour_lod.py <module_dir> [--levels 0p8c,0p4c,0p2c,0p1c] [--force]
+
+* **When they are made (user decision 2026-11-29: "always for new models, always both the normal ones and the colour ones"; before that they
+  were opt-in):** every new conversion, right after the reduction, in the place the reduction ran. `convert_job.colour_lod_step` runs the
+  command above (the numpy + scipy python of the split step, `$BLENDER`, `$MODULE_LOCK_OWNER` = its pid so the module lock it holds is not
+  "busy"; log `<module>/colour_lod_step.log`; 15 min limit): on this PC after the post-reduce steps (`reduce_location` = `local`), or on the
+  Colab CPU runtime, called by `reduce_runner.py` after `reduce_model.py` (`reduce_location` = `colab_cpu`; the colour files and
+  `colour_lods.json` are part of `reduced/` and come back with the download, the step record is `colab_reduce_steps.json` `colour_lod`).
+  **Safety net:** when convert_job finishes a module (local or downloaded) and a wanted colour level is missing (a Colab result of an older
+  code snapshot, a remote colour failure), it runs the step locally once before the module is recorded. **Never a failure or a hold:** the
+  result is only recorded, `.tripo-job.json` `module_conversion.<race>/<module>.colour_lod` = {`status` done | failed | skipped, `levels`
+  {<lv>: {triangles, wearable_triangles}}, `seconds`, `warnings`, `error`?, `where` colab | local, `remote`? (what the runtime reported
+  when the local run replaced it)}; a module with the `faces` wearable fallback is `failed` with that reason. Not deferred by
+  `post_reduce.defer`. Switches: `config.json` `colour_lod` {`enabled` (default true), `levels` (default all four)}, `convert_job.py
+  --no-colour-lod`. **No backfill:** modules converted before 2026-11-29 get them from the app's 3D-tab **Colour LODs** button (lane
+  `colour_lod`, always `--force`), which also rebuilds them. A level made on Colab has another freshness key than a local one (the
+  download rewrites the runtime's paths in `manifest.json`, whose hash is part of the key), so a later run WITHOUT `--force` makes it
+  again; nothing in the pipeline does that by itself (the step only runs for a module that is being converted, the button always forces).
+  Tests: `test_convert_job_colour_lod.py`, `tools/pixal3d_colab_pipeline/test_colab_reduce.py` (RunnerTest).
+
+* Inputs: `wearcut/prep/prep.npz` (read from the offload drive when the set is completed, never moved) + `wearcut/labels.npz`. A module without
+  them (the `faces` wearable fallback) fails with a plain reason.
+* **Bare-zone release (`release_prior`, 2026-12-01):** `wearcut/labels.npz` forces base in the module's bare zones (body_armor: forearm, lower leg) whatever the texture shows, so a sleeve flare past the elbow or a knee cop's lower rim came out red in the colour levels while the standard levels (soft prior) had them right. Before the clean-up, a face whose label source is `prior` takes its texture's garment role back when the texture vote is at least `release_min_share` (0.5), it is seen, it lies within `release_max_dist` (0.08, 4 % of the height) of the garment and it connects to the garment through such faces. Recorded in `colour_lods.json` `clean.release_prior`. The cut wearable of the standard levels (`wearcut.py`) is not changed by this.
+* **Crisp roles (default `tertiary` since 2026-12-01, user choice after the trial: variant A; `--crisp-roles all` = every role, the 2026-11-29 levels; `--merge-base`):** only the named roles (and the base unless `--merge-base`) keep their own region; the other garment roles are reduced colour-blind as one region and each face takes the role with the most high-poly area under it. `--out-dir` writes trial levels outside the module. Trial: `experiments/colour_lod_yellow_20261201/`.
+* Clean-up on the high-poly labels (`clean_highpoly`): `segment_first.absorb_small` (default size), `flip_teeth` (a face with two neighbours of one
+  other label takes it; a strip two faces wide is untouched) and `smooth_label_borders` (the border polylines relaxed, at most one high-poly edge
+  length per vertex, junctions fixed, flips undone). No band is absorbed and no minimum cut runs: `mincut_sections` removes a band narrower than
+  about 2.4 x its reach (0.9 % of the height at a 0.4 % band), which is what these levels are for.
+* Per level `segment_first.reduce_sections` with piece = colour role (base = one more region) at the standard level's absolute error: borders
+  simplified as polylines (Douglas-Peucker, half the error), locked and shared, then `smooth_border_vertices`. A sliver folded onto its neighbour
+  (the same triangle in two regions, wound opposite ways) is cancelled in both, which keeps the level closed. Role = region; body part / label
+  source / mean colour = majority of the high-poly faces under the face inside its region; `face_role_vote_share` = high-poly area per role under it.
+* Wearable (`wearable_from_level`) = the level's garment faces (the opening is the base|garment border) + the module's pairing on those faces:
+  `right_gauntlet_boot` right of `wearcut/plane.json` + exact reflection; `outfit` per manifest `wearable.footwear` (`component` via
+  `wearcut.split_pair`, `ankle_cut` via `wearcut.ankle_foot_piece`, `none`); a failed pairing keeps the unpaired wearable with a warning.
+* Output in `reduced/`: `lod_error_<lv>.glb`, `lod_error_<lv>_colors.npz` (the standard keys; rows are already in GLB face order, `wearable_method`
+  = `colour`), `lod_error_<lv>__wearable.glb`, and the record `colour_lods.json` (inputs hashes, params, clean-up, per level triangles, regions,
+  border and mesh checks, warnings). Exported through Blender like the standard levels (`colour_lod_blender.py`), winding checked with
+  `fix_winding` on the new files, written to a temporary folder and moved in together. **Never written: `manifest.json`, the standard level files,
+  `wearcut/`, `segment_first/`, `fit/`.** Replacing a level moves its paint edits to `reduced/label_edits/stale/` and removes its derived files in
+  `reduced/` (`lod_error_<lv>__wearable_aligned*.glb`, body overlays), which post-select makes again. Lock `reduced/.colour_lod.lock`; a module a
+  conversion worker holds is refused. Last stdout line = the result JSON (`status` ok / failed); an interpreter without scipy re-runs the script
+  with the pipeline's python.
+* Downstream: `post_select.py`, `tools/layers/build.py`, `align_body.py`, `body_fit.py`, `split_pieces.py` accept the colour ids; a segment-first
+  split at a colour level uses the standard level's error. With label edits on a colour level post-select runs
+  `colour_lod.py <module> --edited-wearable <shadow> --lod <lv>` instead of `wearcut_blender reedit`: the shadow's wearable is rebuilt from the
+  EDITED level and the shadow's `wearcut/labels.npz` gets the edits (alignment evidence). Colour ids are in no default level loop
+  (`finish_sets`, the conversion's winding loop, `rewear`, `apply_feature_labels`): a module is complete without them.
+* Measured (human_female, 0p4 / 0p2 / 0p1, standard -> colour triangles): `srd_bard_39` body_armor 1088 / 2342 / 5188 -> 1684 / 3434 / 7674,
+  `srd_bard_34` body_armor 1410 / 2666 / 5712 -> 2078 / 4178 / 8680; 15-20 s per module for all three levels (load 1 s, clean-up 2.5 s, 4-5 s per
+  level, export 3 s). Tests: `python -m unittest tools/tripo_pipeline/test_colour_lod.py`.

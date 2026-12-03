@@ -7,6 +7,7 @@ const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 const isPixal = e => e?.tripo_mode === 'pixal3d' || e?.tripo_mode === 'auto_pixal3d';   // the modules Tripo does not take go to Pixal3D (free, local)
 const usesTripo = e => e?.tripo_mode === 'auto' || e?.tripo_mode === 'auto_pixal3d';
+const isColab = e => e?.tripo_mode === 'pixal3d_colab';   // every module is generated on Google Colab: compute units, no Tripo / Hyper3D credits
 
 /** "about 45 min" / "about 3.5 h" of local GPU time. */
 function durationText(seconds) {
@@ -17,9 +18,18 @@ function durationText(seconds) {
 /** "3 on Pixal3D (free, about 14 min)" for a part (or the total) that has Pixal3D modules; '' otherwise. */
 const pixalText = part => (part?.pixal3d_modules ? `${part.pixal3d_modules} on Pixal3D (free${part.pixal3d_seconds ? `, ${durationText(part.pixal3d_seconds)}` : ''})` : '');
 
+/** "3 on Colab (about 0.39 compute units, about 2 min on 2 instances; download time not included)" for a part (or the total) that has Colab modules. */
+const colabText = (part, e) => {
+  if (!part?.colab_modules) return '';
+  const units = part.colab_compute_units != null ? `about ${num(part.colab_compute_units)} compute units` : 'compute units unknown';
+  const when = part.colab_seconds ? `, ${durationText(part.colab_seconds)} on ${plural(e?.costs?.colab_instances || 1, 'instance')}` : '';
+  return `${part.colab_modules} on Colab (${units}${when}; download time not included)`;
+};
+
 /** "about 70 Hyper3D credits", "about 25 Tripo + 3 Hyper3D credits", "3 on Pixal3D (free, about 14 min)"; null while the split is unknown (see `range`). */
-function creditsText(part) {
+function creditsText(part, e) {
   if (!part || part.credits == null) return null;
+  if (isColab(e)) return colabText(part, e) || 'no modules';
   const tripo = part.tripo_credits || 0;
   const hyper = part.hyper3d_credits || 0;
   const pixal = pixalText(part);
@@ -36,6 +46,7 @@ const rangeText = (total, e) => (total && total.min != null && total.max != null
 function balanceText(e) {
   const hyper = e.balances?.hyper3d;
   const tripo = e.balances?.tripo;
+  if (isColab(e)) return 'no Tripo or Hyper3D credits needed (Colab uses compute units)';
   const parts = e.tripo_mode === 'pixal3d' ? ['Pixal3D needs no credits'] : [hyper?.credits != null ? `${num(hyper.credits)} Hyper3D` : 'Hyper3D balance unknown'];
   if (usesTripo(e)) parts.push(tripo?.known ? `${num(tripo.credits)} Tripo` : 'Tripo balance not read yet');
   return parts.join(' + ');
@@ -47,7 +58,7 @@ export function estimateLine(e) {
   const head = 'Run everything now: ';
   if (e.pending) return `${head}estimating...`;
   if (!e.ready && !e.coming && !e.monsters) return `${head}estimate unavailable${e.error ? ` (${e.error})` : ''}`;
-  const price = key => creditsText(e[key]) || partRange(e, key) || 'price unknown';
+  const price = key => creditsText(e[key], e) || partRange(e, key) || 'price unknown';
   const ready = e.ready?.modules ? `${plural(e.ready.modules, 'module')} in ${plural(e.ready.jobs, 'job')} ready, ${price('ready')}` : 'no modules ready';
   const coming = e.coming?.modules ? ` (+ ${e.coming.modules} still getting views, ${price('coming')})` : '';
   const body = ready + coming;
@@ -59,7 +70,7 @@ export function estimateLine(e) {
   const t = e.total;
   const more = (e.coming?.modules || 0) + (e.monsters?.queued || 0) > 0;
   if (more && t) {
-    const whole = t.credits != null ? (isPixal(e) ? [`about ${num(t.credits)} credits`, pixalText(t)].filter(Boolean).join(', ') : `about ${num(t.credits)} credits`) : rangeText(t, e);
+    const whole = isColab(e) ? colabText(t, e) : t.credits != null ? (isPixal(e) ? [`about ${num(t.credits)} credits`, pixalText(t)].filter(Boolean).join(', ') : `about ${num(t.credits)} credits`) : rangeText(t, e);
     if (whole) pieces.push(`total ${whole}`);
   }
   pieces.push(`balance ${balanceText(e)}`);
@@ -79,7 +90,9 @@ export function estimateConfirmLines(e) {
   if (!e || e.pending || (!e.ready && !e.coming && !e.monsters)) return [];
   const lines = [];
   const t = e.total;
-  if (t?.credits != null) {
+  if (isColab(e) && t) {
+    lines.push(`Estimated cost: ${colabText(t, e) || 'no modules'} for ${plural(t.modules, 'module')}; no Tripo or Hyper3D credits are used.`);
+  } else if (t?.credits != null) {
     const split = [t.tripo_credits ? `${num(t.tripo_credits)} Tripo` : '', pixalText(t), !isPixal(e) || t.hyper3d_credits ? `${num(t.hyper3d_credits || 0)} Hyper3D` : ''].filter(Boolean).join(' + ');
     lines.push(`Estimated cost: about ${num(t.credits)} credits (${split}) `
       + `for ${plural(t.modules, 'module')}${e.monsters?.queued ? ` and ${plural(e.monsters.queued, 'monster task')}` : ''}; ${e.coming?.modules ? `${e.coming.modules} of the modules are still getting views, so they follow later. ` : ''}`
@@ -96,5 +109,6 @@ export function estimateTitle(e) {
   if (!e || e.pending) return '';
   return `Counted ${e.computed_at ? ago(e.computed_at) : 'a while ago'} from the convert worker's own rules (listed sets, no excludes, fewer than 3 failures). `
     + `Prices: Tripo ${e.costs?.tripo_per_module ?? '?'} and Hyper3D ${e.costs?.hyper3d_per_module ?? '?'} credits per module, monsters ${e.costs?.monster_per_task ?? '?'} per task`
+    + `${isColab(e) ? `; Colab modules cost about ${e.costs?.colab_cu_per_module ?? '?'} compute units and ${e.costs?.colab_seconds_per_module ?? '?'} s each (divided by the instance count); downloads are not included` : ''}`
     + `${isPixal(e) ? `; Pixal3D is free (${durationText(e.costs?.pixal3d_seconds_per_module || 270)} per module on the local GPU)` : ''}.`;
 }

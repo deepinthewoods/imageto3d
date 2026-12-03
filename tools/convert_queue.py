@@ -2,7 +2,7 @@
 """Convert staged jobs one after another: Tripo while its credits last, then Hyper3D.
 
     python3 tools/convert_queue.py --sets set_a,set_b,... | --sets-file f [--reserve 0] [--poll 300] [--worker N] [--no-tripo]
-        [--backend tripo|pixal3d] [--fallback hyper3d|pixal3d]
+        [--backend tripo|pixal3d|pixal3d_colab] [--fallback hyper3d|pixal3d]
 
 Only jobs whose set id is listed are touched (older jobs in multiview_ready/ or processing/ are left alone). Each
 loop takes the next listed job from processing/ (not yet `converted*`) or multiview_ready/, reads the Tripo credit
@@ -39,7 +39,7 @@ module (balance - reserve >= 25): the job continues on Tripo at the next loop. O
 the per-module cost, also when the first reading already was) or the explicit policy (--no-tripo) sends the rest to the fallback
 backend (--tripo-only: STOP instead).
 
-`job_eligible(root, job_name) -> (bool, reason)` is the read-only form of the worker's claim/join rules (fewer than MAX_TRIES fails,
+`job_eligible(root, job_name, backend='tripo') -> (bool, reason)` is the read-only form of the worker's claim/join rules (fewer than MAX_TRIES fails,
 at least one free module, the job lock free or joinable) for the preview app's convert list (phase-4 finding 20).
 
 Graceful stop (DESIGN_PHASE4 I.2): the preview app writes .codex_jobs/_batch/convert_worker<N>.stop = {pid, create_time,
@@ -53,6 +53,14 @@ left from before; deleted when honoured).
 --backend pixal3d (user, 2026-11-18): convert every job with the free local Pixal3D backend only (no Tripo balance check, no
 Hyper3D); one generation at a time per machine (the backend's GPU lock), so one pixal3d worker is enough. --fallback pixal3d: use
 it instead of Hyper3D once the Tripo credits run out (--tripo-only still stops instead).
+
+--backend pixal3d_colab (user, 2026-11-26; tools/pixal3d_colab_pipeline/DESIGN.md): the same generator on Google Colab runtimes, driven by
+the app's `colab` service (colab_manager.py). No Tripo balance, no paid flags: `convert_job.py --backend pixal3d_colab` submits modules
+that have no record yet and reduces the ones whose GLB the manager downloaded. A job is only taken while one of its free modules is ready
+for the worker (colab_ready: no submission record yet, a record of another backend, `colab_state.json` state `downloaded` or `failed`);
+modules still staged / queued / generating / generated / downloading do not make a job a candidate. convert_job exit 5 = WAITING (some
+module is not downloaded yet): reported as `WAITING <job>`, never counted in `<job>.fails`, the job lock is released and the job is
+skipped for WAIT_COOLDOWN seconds so a worker never spins on it. A collect that fails (exit 1) is an ordinary failure (MAX_TRIES).
 
 Drain (DESIGN_PHASE4 I.10; pre-cut-over review finding 1): while .codex_jobs/_batch/CONVERT_DRAIN exists no job is started
 (PAUSED, like CONVERT_HOLD). A convert_job.py that was blocked at its paid gate when the drain began leaves with exit 76
@@ -70,8 +78,19 @@ maps `sets` and `families` with the right types) no job is authorised at all. A 
 validator, used by the preview app's writer tools/preview/v2/convert_list.py too): an owner such as "cape " (trailing space) is
 not the set `cape`, so it would slip past a `!cape` exclude; it makes the namespace unreadable instead (last-check row 2).
 
-Events (stdout and .codex_jobs/_batch/convert_events.log): CONVERT, CONVERTED, PARTIAL, FAILED, DEFERRED, OWNER, BALANCE, IDLE, FINISH,
-PAUSED.
+Hyper3D multi-tab lane (user, 2026-11-27; tools/hyper3d_pipeline/LANE.md): the Queue setting `hyper3d_parallel` (1 to 10, default 1,
+read from .codex_jobs/_app/settings.json every loop) says how many Hyper3D modules may be in flight. With 1 nothing changes. Above 1 the
+Hyper3D call gets `--hyper3d-lane`: convert_job.py queues the module for the lane (one Firefox window, one tab per module) and exits 5
+(WAITING, never a failure); when the lane exported it the job is taken again and reduced. A module whose lane request exists is neither
+free nor busy (free_modules), so its job is not picked meanwhile. The worker starts the lane (lane_service: detached, its own log
+hyper3d_lane/lane.log) when requests are queued, no lane is alive and the conversion gate is open; it keeps at most 2 x N requests
+outstanding (a job whose modules would only be queued is skipped while the lane's queue is full), looks every LANE_POLL seconds while
+requests are outstanding, does not exit idle meanwhile, and on its own graceful stop asks the lane to drain (no new tab, the open
+tabs run to their end). The Tripo balance logic before the Hyper3D call is unchanged: the lane is reached only where the serial
+Hyper3D call was.
+
+Events (stdout and .codex_jobs/_batch/convert_events.log): CONVERT, CONVERTED, PARTIAL, FAILED, DEFERRED, WAITING, OWNER, BALANCE, IDLE,
+FINISH, PAUSED.
 """
 import argparse
 import fnmatch
@@ -95,14 +114,20 @@ PAUSE = ROOT / '.codex_jobs' / '_batch' / 'PAUSE'   # written by tools/pipeline_
 STOP_FILE = ROOT / '.codex_jobs' / '_batch' / 'convert_worker.stop'   # legacy graceful stop (worker 1 only; see the docstring)
 STOP_NAP = 5   # seconds: the longest a waiting worker sleeps before it looks at the stop file again
 BALANCE_RETRY = 300   # seconds a job held for an unreadable Tripo balance waits before the balance is read again
+WAIT_COOLDOWN = 120   # seconds a pixal3d_colab job that exited 5 (WAITING) is not picked again by this worker
+COLAB = 'pixal3d_colab'
 BALANCE_LOCK_WAIT = 600   # seconds the balance check waits for the Tripo browser lock (a v2 balance check, a running studio call)
 WORKER = 1   # this process's --worker number (set in main)
 sys.path.insert(0, str(ROOT / 'tools' / 'tripo_pipeline'))
-from convert_job import DRAIN_AWARE_ENV, DRAIN_EXIT, claim_module, lock_holder, module_converted, read_record  # noqa: E402
+from convert_job import DRAIN_AWARE_ENV, DRAIN_EXIT, WAITING_EXIT, claim_module, lock_holder, module_converted, read_record  # noqa: E402
+from convert_job import _lane_client, hyper3d_python, paid_gate  # noqa: E402
 import portable  # noqa: E402  (also puts PYTHONUTF8=1 into the environment of the convert_job children on Windows)
 from tripo_browser_lock import TripoBrowserBusy, tripo_browser_lock  # noqa: E402
 import finish_sets  # noqa: E402
 import offload_models  # noqa: E402
+lane = _lane_client()   # tools/hyper3d_pipeline/lane_client.py: the file protocol of the Hyper3D multi-tab lane (LANE.md)
+LANE_POLL = 15        # seconds between looks while modules are in the Hyper3D lane (instead of --poll)
+LANE_RESPAWN = 120    # seconds before the lane is started again after this worker started one
 PROFILES = Path.home() / 'snap/firefox/common'
 TAG = ''
 MIN_FREE = 10 * 2**30  # don't start a conversion with less free disk (a module writes ~0.35 GB; the disk filled on 2026-10-26)
@@ -223,6 +248,7 @@ def honour_stop(worker, path):
     else:
         path.unlink(missing_ok=True)
     emit('STOP requested; exiting')
+    lane_stop('the convert worker is stopping')
     finish()
     if path != STOP_FILE:
         path.unlink(missing_ok=True)
@@ -282,8 +308,27 @@ def release(name):
         lock.unlink(missing_ok=True)
 
 
-def free_modules(job, record, root=None):
-    """Modules of the job nobody has converted or is converting (module locks are written by convert_job)."""
+def colab_ready(out):
+    """Can a pixal3d_colab worker do something with the unconverted module folder `out` now? True when it has no submission record
+    yet (convert_job submits it, so the Colab queue stays fed even while the manager is off), the record is another backend's (convert_job
+    collects it with that backend), or its `colab_state.json` says `downloaded` (reduce it) or `failed` (convert_job's collect exits 1: the
+    ordinary failure accounting). Staged / queued / generating / generated / downloading, or a Colab record without a readable state, are
+    the manager's: waiting, not ready. Read-only."""
+    submission = read_json(out / 'studio_submission.json')
+    if submission is None:
+        return not (out / 'studio_submission.json').exists()   # absent = submit; an unreadable record is left alone
+    if submission.get('backend', 'tripo') != COLAB:
+        return True
+    state = (read_json(out / 'colab_state.json') or {}).get('state')
+    return state in ('downloaded', 'failed') or (state is None and submission.get('status') == 'exported')
+
+
+def free_modules(job, record, root=None, backend='tripo', lane_full=False):
+    """Modules of the job nobody has converted or is converting (module locks are written by convert_job). For backend pixal3d_colab a
+    free module must also be ready for the worker (colab_ready); modules waiting on the Colab queue are neither free nor busy. Nor is a
+    module that is in the Hyper3D multi-tab lane (lane.holds: its request exists and a lane serves it), nor, with `lane_full` (every
+    module goes to the lane and its queue is full), one that would only be queued there (lane_bound)."""
+    the_root = ROOT if root is None else root
     base = (ROOT if root is None else root) / 'models' / record['set'] / record['job_id']
     free, busy = 0, 0
     for entry in record['modules']:
@@ -292,9 +337,94 @@ def free_modules(job, record, root=None):
             continue
         if lock_holder(base / '.module_locks' / f'{race}__{module}.lock'):
             busy += 1
-        else:
+        elif reduce_waiting(base / race / module):
+            continue          # its processing stage runs on a Colab CPU runtime (reduce_location colab_cpu): neither free nor busy
+        elif lane.holds(the_root, base / race / module):
+            continue          # in the Hyper3D lane (queued or in a tab; LANE.md): neither free nor busy
+        elif lane_full and lane_bound(base / race / module):
+            continue          # it would only be queued for the lane, whose queue is full: later
+        elif backend != COLAB or colab_ready(base / race / module):
             free += 1
     return free, busy
+
+
+def lane_bound(out):
+    """With every Hyper3D module going to the lane: would convert_job.py only queue the unconverted module `out` there? True when it
+    has no submission record, or a Hyper3D record that is not exported yet. An exported record (reduce it), another backend's record
+    (that backend collects it) and an unreadable record (convert_job reports it) are work for the worker now. Read-only."""
+    path = out / 'studio_submission.json'
+    if not path.exists():
+        return True
+    submission = read_json(path)
+    if submission is None or submission.get('backend', 'tripo') != 'hyper3d':
+        return False
+    return not (submission.get('status') == 'exported' and 'GLB' in (submission.get('exports') or {}))
+
+
+def lane_modules(record, root=None):
+    """How many modules of the job are in the Hyper3D lane (lane.holds). Read-only."""
+    the_root = ROOT if root is None else root
+    base = the_root / 'models' / record['set'] / record['job_id']
+    return sum(1 for entry in record['modules'] if lane.holds(the_root, base / entry['race_gender'] / entry['module']))
+
+
+_LANE = {'spawned': 0.0, 'problem': None}
+
+
+def note(line):
+    """A line for this worker's own log only (stdout), not an event: the preview app reads the event log to tell whether a worker
+    sleeps, and the lane's own events are in hyper3d_lane/events.log."""
+    print(f'{datetime.now():%m-%d %H:%M:%S} {TAG}{line}', flush=True)
+
+
+def lane_service(slots):
+    """The Hyper3D multi-tab lane's side of the loop (LANE.md). Returns how many lane requests are outstanding (queued or in a tab).
+    With `slots` above 1 it starts the lane when requests are queued, no lane holds lane.lock and the conversion gate is open (a lane
+    leaves by itself when it has nothing it may do), at most once per LANE_RESPAWN seconds. Never raises."""
+    count = 0
+    try:
+        count = lane.pending_count(ROOT)
+        if (count and slots > 1 and time.time() - _LANE['spawned'] >= LANE_RESPAWN and not lane.lane_alive(ROOT)
+                and not paid_gate.file_reason(ROOT)):
+            lane.clear_stale_stop(ROOT)
+            _LANE['spawned'] = time.time()
+            pid = lane.spawn(hyper3d_python(), ROOT, env={**os.environ, **paid_gate.env_for(ROOT)})
+            note(f'LANE started (pid {pid}): {count} module(s) queued, up to {slots} tab(s); log {lane.lane_dir(ROOT) / "lane.log"}')
+        _LANE['problem'] = None
+    except Exception as error:  # noqa: BLE001  the lane must never stop a worker
+        if _LANE['problem'] != repr(error):
+            _LANE['problem'] = repr(error)
+            note(f'LANE could not be started: {error!r}')
+    return count
+
+
+def lane_stop(why):
+    """Ask a running lane to drain (no new tab; its open tabs run to their end, then it exits). Never raises."""
+    try:
+        pid = lane.request_stop(ROOT, why)
+        if pid:
+            note(f'LANE asked to drain (pid {pid}): {why}')
+    except Exception as error:  # noqa: BLE001
+        note(f'LANE stop request failed: {error!r}')
+
+
+REDUCE_WAITING = ('staged', 'uploading', 'queued', 'processing', 'processed', 'downloading')   # = reduce_backend.WAITING
+
+
+def reduce_waiting(out):
+    """True while the module's processing stage is handed to Colab CPU runtimes (`colab_reduce.json`, tools/pixal3d_colab_pipeline/
+    REDUCE.md) and its results are not downloaded yet. Read-only."""
+    return (read_json(out / 'colab_reduce.json') or {}).get('state') in REDUCE_WAITING
+
+
+def reduce_pending(root=None):
+    """True when some module's processing stage is in flight on Colab CPU runtimes (registrations in .codex_jobs/_batch/colab_reduce_jobs/):
+    the worker stays up instead of exiting idle, those modules come back for it to finish."""
+    folder = (ROOT if root is None else root) / '.codex_jobs' / '_batch' / 'colab_reduce_jobs'
+    try:
+        return any(folder.glob('*.json'))
+    except OSError:
+        return False
 
 
 PROBE_WAIT = 0.5   # seconds job_eligible waits for a record a writer holds before it answers 'record busy'
@@ -308,7 +438,7 @@ def probe_record(path, root, wait=None):
         return json.loads(Path(path).read_text(encoding='utf-8-sig'))
 
 
-def candidate(job, root=None, probe=False):
+def candidate(job, root=None, probe=False, backend='tripo', lane_full=False):
     """(free, busy) modules of a staged job folder when the worker would consider it at all, else (None, reason): its record is
     readable, it is not `converted*` in processing/, and at least one module is neither converted nor held (free).
     `probe` (job_eligible): the record is read through probe_record (root-scoped, bounded, creates nothing); a record a writer
@@ -323,9 +453,14 @@ def candidate(job, root=None, probe=False):
         return None, 'job record unreadable (not an object)'
     if stage_of(job) == 'processing' and str(record.get('state', '')).startswith('converted'):
         return None, f'already {record.get("state")}'
-    free, busy = free_modules(job, record, root)
+    free, busy = free_modules(job, record, root, backend, lane_full)
     if not free:
-        return None, ('every unconverted module is being converted by another worker' if busy else 'no module left to convert')
+        if lane_modules(record, root):   # (a module in a tab also counts as busy: the lane holds its module lock)
+            return None, 'its modules are in the Hyper3D lane (queued or in a tab); the job is taken again when they are exported'
+        if busy:
+            return None, 'every unconverted module is being converted by another worker'
+        return None, ('no module ready for the Colab backend (the rest is waiting for generation / download)' if backend == COLAB
+                      else 'no module left to convert')
     return (free, busy), None
 
 
@@ -424,16 +559,17 @@ def owner_ok(job, sets):
     return ok
 
 
-def next_job(sets):
+def next_job(sets, backend='tripo', skip=(), lane_full=False):
     """Returns (job, owner): an unheld job first (taking its lock), else a free module of a job another worker holds. A job is
-    considered only when its set id is listed AND its recorded owner agrees (owner_ok)."""
+    considered only when its set id is listed AND its recorded owner agrees (owner_ok). `backend` pixal3d_colab: only jobs with a module
+    ready for the worker (colab_ready); `skip`: job names this worker leaves alone for now (WAIT_COOLDOWN after a WAITING exit)."""
     candidates = []
     for stage in ('processing', 'multiview_ready'):
         for job in sorted((ROOT / stage).glob('*--*')):
             set_id = job.name.split('--')[0]
-            if not listed(set_id, sets):
+            if not listed(set_id, sets) or job.name in skip:
                 continue
-            counts, _ = candidate(job)
+            counts, _ = candidate(job, backend=backend, lane_full=lane_full)
             if counts and owner_ok(job, sets):
                 candidates.append((job, *counts))
     for max_fails in (0, MAX_TRIES - 1):
@@ -448,7 +584,17 @@ def next_job(sets):
     return None, False
 
 
-def job_eligible(root, job_name):
+def colab_pending(sets):
+    """True when a listed, owner-approved job still has an unconverted module (pixal3d_colab: the worker idles instead of exiting while
+    Colab generates or downloads it)."""
+    for stage in ('processing', 'multiview_ready'):
+        for job in sorted((ROOT / stage).glob('*--*')):
+            if listed(job.name.split('--')[0], sets) and candidate(job)[0] and owner_ok(job, sets):
+                return True
+    return False
+
+
+def job_eligible(root, job_name, backend='tripo'):
     """(eligible, reason): whether a worker would start or join `job_name` now, by exactly next_job's rules but read-only (no lock
     is taken, nothing is written): the job folder is in processing/ or multiview_ready/, its record is readable and not
     `converted*`, at least one module is free, it has failed fewer than MAX_TRIES times, and its job lock is free (or held by a
@@ -460,7 +606,7 @@ def job_eligible(root, job_name):
     job = next((root / stage / job_name for stage in ('processing', 'multiview_ready') if (root / stage / job_name).is_dir()), None)
     if job is None:
         return False, 'not staged (no folder in processing/ or multiview_ready/)'
-    counts, why = candidate(job, root, probe=True)
+    counts, why = candidate(job, root, probe=True, backend=backend)
     if not counts:
         return False, why
     free, busy = counts
@@ -537,8 +683,9 @@ def main(argv=None):
     parser.add_argument('--no-tripo', action='store_true')
     parser.add_argument('--tripo-only', action='store_true', help='never fall back to Hyper3D: when the Tripo credits '
                         'run out the worker reports STOP and exits (user, 2026-11-14)')
-    parser.add_argument('--backend', choices=('tripo', 'pixal3d'), default='tripo',
-                        help='pixal3d: convert with the free local Pixal3D backend only (tools/pixal3d_pipeline)')
+    parser.add_argument('--backend', choices=('tripo', 'pixal3d', COLAB), default='tripo',
+                        help='pixal3d: convert with the free local Pixal3D backend only (tools/pixal3d_pipeline); pixal3d_colab: the same '
+                             'generator on Colab runtimes (tools/pixal3d_colab_pipeline), only jobs with a downloaded or unsubmitted module')
     parser.add_argument('--fallback', choices=('hyper3d', 'pixal3d'), default='hyper3d',
                         help='backend for the modules left when the Tripo credits run out (default hyper3d)')
     args = parser.parse_args(argv)
@@ -551,6 +698,7 @@ def main(argv=None):
             raise SystemExit(f'missing profile clone {profile}')
         os.environ['HYPER3D_PROFILE'] = str(profile)
     sets, tripo_done, idle, low, paused = set(args.sets.split(',')), args.no_tripo, False, False, None
+    cooling = {}   # pixal3d_colab: job name -> time before which this worker does not pick it again (it exited WAITING)
     last_balance, balance_hold = None, None   # last good Tripo reading (credits, time); the unreadable-balance reason last reported
     clear_stale_stop(args.worker)
     while True:
@@ -577,13 +725,28 @@ def main(argv=None):
         if args.sets_file:
             sets = set(filter(None, args.sets.split(','))) | {l.strip() for l in args.sets_file.read_text(encoding='utf-8').splitlines()
                                                               if l.strip() and not l.startswith('#')}
-        job, owner = next_job(sets)
+        # Hyper3D multi-tab lane (LANE.md): the Queue setting is read every loop; 1 = the serial path, nothing below changes
+        lane_slots = lane.parallel(ROOT)
+        lane_out = lane_service(lane_slots)
+        lane_full = (lane_slots > 1 and args.backend == 'tripo' and tripo_done and args.fallback == 'hyper3d'
+                     and lane_out >= lane.backlog_cap(lane_slots))
+        if args.backend == COLAB:
+            cooling = {name: until for name, until in cooling.items() if until > time.time()}
+            job, owner = next_job(sets, backend=COLAB, skip=set(cooling))
+        else:
+            job, owner = next_job(sets, lane_full=True) if lane_full else next_job(sets)
         if job is None:
             if not idle:
                 emit('IDLE: no staged job; waiting')
                 idle = True
             runner_gone = not portable.process_running('view_batch.py run')            # pgrep -f on Linux, psutil scan on Windows
             busy = portable.process_running('tripo_pipeline/convert_job.py')
+            if args.backend == COLAB and colab_pending(sets):
+                busy = True   # modules still generate / download on Colab: stay up, they become ready for this worker
+            if reduce_pending():
+                busy = True   # processing stages run on Colab CPU runtimes (REDUCE.md): their modules come back to be finished here
+            if lane_out:
+                busy = True   # modules are in the Hyper3D lane: they come back to be reduced here
             if runner_gone and not busy:
                 emit('IDLE: view batch runner gone, nothing staged and no conversion in flight; exiting')
                 finish()
@@ -591,13 +754,15 @@ def main(argv=None):
             if runner_gone and busy and not idle:
                 emit('IDLE: nothing staged, but conversions are in flight; waiting (runner gone)')
                 idle = True
-            nap(args.poll)
+            nap(min(args.poll, LANE_POLL) if lane_out else args.poll)
             continue
         idle = False
         emit(f'CONVERT {job.name}' + ('' if owner else ' (joining: free modules)'))
         code = 3
         if args.backend == 'pixal3d':
             code = convert(job, ['--backend', 'pixal3d'])
+        elif args.backend == COLAB:
+            code = convert(job, ['--backend', COLAB])
         elif not tripo_done:
             balance, problem = read_tripo_balance()
             if balance is None:
@@ -656,12 +821,19 @@ def main(argv=None):
                 emit(f'PARTIAL {name}: Tripo credits exhausted; continuing on {args.fallback}')
             tripo_done = True
             code = convert(job, ['--backend', 'pixal3d'] if args.fallback == 'pixal3d'
-                           else ['--backend', 'hyper3d', '--allow-paid', '--accept-preview'])
+                           else ['--backend', 'hyper3d', '--allow-paid', '--accept-preview']
+                           + (['--hyper3d-lane'] if lane_slots > 1 else []))
         if code == DRAIN_EXIT:
             emit(f'DEFERRED {name}: convert_job left its paid gate for a conversion drain (CONVERT_DRAIN); not a failure')
             release(name)
             continue
-        if code == 0:
+        if code == WAITING_EXIT:
+            # convert_job exit 5: a module is generated / downloaded / processed elsewhere (Colab, or the Hyper3D lane); nothing failed,
+            # the job lock is released below
+            emit(f'WAITING {name}: modules not ready yet (Colab, or the Hyper3D lane); not a failure, looking at it again '
+                 + (f'in {WAIT_COOLDOWN} s' if args.backend == COLAB else 'when they are'))
+            cooling[name] = time.time() + WAIT_COOLDOWN
+        elif code == 0:
             emit(f'CONVERTED {name}')
             (LOCKS / f'{name}.fails').unlink(missing_ok=True)
             finish(name)

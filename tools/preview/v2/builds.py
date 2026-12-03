@@ -6,7 +6,9 @@ orchestrator writes (through `write_stale`).
 could be shadowed by an unrelated installed package, and `tools/layers` would otherwise have to be put on sys.path of the server.
 
 A pointer counts as PUBLISHED only when (phase 3 review F4): it is ok, names this exact module (repo-relative path equality, race, kind, LOD), its
-required list and slot map are EXACTLY `build.required_slots(kind, race)`, it is byte-for-byte the immutable `<build_id>/build.json` it names, the
+required list is EXACTLY `build.required_slots(kind, race, contract)` and its slot map exactly required + its listed optional slots (an outfit's
+shoes; `build.contract_problems`, the builder's own rule: a build from before the shoe joins of 2026-11-28 has no `contract` key, is checked
+against the contract-1 lists and stays published), it is byte-for-byte the immutable `<build_id>/build.json` it names, the
 build folder is a real folder directly in the output root, every slot path is `<build_id>/<slot>.glb`, resolves inside that folder and exists, AND
 the builder's own full validator passes (`build.validate_build`: every GLB parsed whole, faces, slot JSONs, and the per-slot `size` / `sha256` the
 builder recorded at publication; phase 3 re-check R3). The validation is cached by the (mtime, size, inode) of build.json and every slot file;
@@ -165,12 +167,11 @@ def pointer_problem(out_root: Path, ptr: dict | None, expect: dict, fresh: bool 
     for key, value in expect.items():
         if ptr.get(key) != value:
             return f'other {key}'
-    try:
-        want = sorted(lb().required_slots(expect['kind'], expect['race']))
-    except ValueError as exc:
-        return f'bad contract ({exc})'
-    required, slots = ptr.get('required'), ptr.get('slots')
-    if not isinstance(required, list) or sorted(map(str, required)) != want or not isinstance(slots, dict) or sorted(slots) != want:
+    slots = ptr.get('slots')
+    if not isinstance(slots, dict) or lb().contract_problems(ptr):   # (the kind and race were compared with `expect` above)
+        return 'bad contract'
+    want = sorted(set(map(str, ptr['required'])) | set(map(str, ptr.get('optional') or [])))
+    if sorted(slots) != want:
         return 'bad contract'
     folder = Path(out_root) / build_id
     try:
@@ -219,10 +220,53 @@ def snapshot(out_root: Path, pointer_name: str, expect: dict, fresh: bool = Fals
     return (None if problem else ptr), problem
 
 
-def module_expect(module: Path, lod: str) -> dict:
-    """What a pointer of the module dir `module` at `lod` must say: the builder's own identity of it (repo-relative path, else absolute posix)."""
+def edits_active(module: Path, lod: str) -> bool:
+    """The user painted label edits for this LOD (3D tab): `<module>/reduced/label_edits/lod_<lod>.json` with a non-empty `faces` object. The same
+    rule as tools/tripo_pipeline/label_edits.edits_active (stdlib only here)."""
+    try:
+        data = json.loads((Path(module) / 'reduced' / 'label_edits' / f'lod_{lod}.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and isinstance(data.get('faces'), dict) and bool(data['faces'])
+
+
+def build_source(module: Path, lod: str) -> Path:
+    """The folder the layer build reads for (module, lod) (tools/tripo_pipeline/post_select.py, 2026-11-27): while label edits are active the
+    edited SHADOW module `<project>/post_select/lod_<lod>/<set>/<job>/<race>/<module>` (label_edits.shadow_dir; the defaults are never
+    rewritten), else the module folder itself. The layers are published in `<module>/layers` either way."""
     module = Path(module)
-    return {'kind': module.name, 'race': module.parent.name, 'module': lb()._rel(module), 'lod': lod}
+    if not edits_active(module, lod):
+        return module
+    resolved = module.resolve()
+    return resolved.parents[4] / 'post_select' / f'lod_{lod}' / Path(*resolved.parts[-4:])
+
+
+def mirror_choice(module: Path) -> dict | None:
+    """The saved Mirror choice of an outfit unit's module folder ({'side', 'snap'}; None = unmirrored): `<module>/mirror_choice.json`, written by
+    the 3D tab (user 2026-11-29; tools/layers/outfit_mirror.py). Always read from the MODULE folder, never from its edited shadow."""
+    return lb().mirror_choice(Path(module))
+
+
+def mirror_spec(module: Path) -> str | None:
+    """`mirror_choice` as the builder's spec ('left:1.0'), the form the fingerprint and build.json `mirror` carry."""
+    build = lb()
+    return build.mirror_spec(build.mirror_choice(Path(module)))
+
+
+def source_fingerprint(module: Path, lod: str) -> str:
+    """The builder's fingerprint of (module, lod) as it would build it NOW, uncached: the build source (module or shadow) with the unit's Mirror
+    choice. A changed choice is another fingerprint, so layers built with the old one are stale."""
+    spec = mirror_spec(module)
+    return lb().fingerprint_module(build_source(module, lod), lod, spec) if spec else lb().fingerprint_module(build_source(module, lod), lod)
+
+
+def module_expect(module: Path, lod: str) -> dict:
+    """What a pointer of the module dir `module` at `lod` must say: the builder's own identity of its build source (repo-relative path, else
+    absolute posix): the module, or its edited shadow (build_source); and the unit's Mirror choice as build.json records it (`mirror`: the spec,
+    absent = None for an unmirrored build; user 2026-11-29). A build made with ANOTHER choice is not a build of this unit any more
+    (`other mirror`): it is never shown or approved, and the unit is built again, like a build of another source."""
+    module = Path(module)
+    return {'kind': module.name, 'race': module.parent.name, 'module': lb()._rel(build_source(module, lod)), 'lod': lod, 'mirror': mirror_spec(module)}
 
 
 def module_snapshot(module: Path, lod: str, fresh: bool = False) -> tuple[dict | None, str | None]:
@@ -300,14 +344,18 @@ def _stamp(path: Path) -> tuple | None:
 def _inputs_module(module: Path, lod: str) -> list[Path]:
     build = lb()
     race = module.resolve().parts[-2]
+    edits = module / 'reduced' / 'label_edits' / f'lod_{lod}.json'           # switches the build source (stamp only; not a build input)
+    mirror = module / 'mirror_choice.json'                                   # the unit's Mirror choice (its spec is part of the fingerprint)
+    module = build_source(module, lod)
     red = module / 'reduced'
-    return ([Path(build.ROOT) / rel for rel in build.CODE_DEPS] +
+    return ([edits, mirror] + [Path(build.ROOT) / rel for rel in build.CODE_DEPS] +
             [Path(build.BASE_CACHE) / f'{race}.npz', Path(build.BASE_CACHE) / f'{race}_rig.npz', module / 'fit' / 'align.json',
-             red / f'lod_error_{lod}.glb', red / f'lod_error_{lod}_colors.npz', red / 'manifest.json'])
+             red / f'lod_error_{lod}.glb', red / f'lod_error_{lod}_colors.npz', red / 'manifest.json', red / 'colour_lods.json'])   # (colour levels' record: stamp only)
 
 
 def fingerprint_module(module: Path, lod: str) -> str:
-    """`build.fingerprint_module`, cached by the mtimes / sizes of every file it hashes (the hashing reads several MB per call)."""
+    """`build.fingerprint_module` of the build source (build_source: the module, or its edited shadow), cached by the mtimes / sizes of every
+    file it hashes (the hashing reads several MB per call)."""
     module = Path(module).resolve()
     stamps = tuple(_stamp(p) for p in _inputs_module(module, lod))
     key = ('module', str(module), lod)
@@ -315,7 +363,7 @@ def fingerprint_module(module: Path, lod: str) -> str:
         hit = _FP.get(key)
         if hit and hit[0] == stamps:
             return hit[1]
-    fp = lb().fingerprint_module(module, lod)
+    fp = source_fingerprint(module, lod)
     with _FP_LOCK:
         _FP[key] = (stamps, fp)
     return fp
@@ -405,6 +453,7 @@ def bare_key(race: str, fingerprint: str | None = None) -> str:
 BUILT = ('published', 'stale')
 SOURCE_CHANGED = 'source_changed'
 NEEDS_REVIEW = 'needs_review'          # a 3D pin without glb_sha256 (approved before digests were recorded): Back to 3D (re-check R10)
+OTHER_MIRROR = 'other mirror'          # pointer_problem of a build made with another Mirror choice than the unit has now (module_expect)
 DAMAGED = 'damaged'                    # a pointer exists but does not name a valid publication (bytes changed, invalid GLB ...; re-check R3)
 CANCELLED = 'cancelled'                # the user cancelled this approval generation's task (re-check R8): not re-queued until Retry / Rebuild
 ACTIVE_STATES = ('starting', 'running', 'orphan')
@@ -504,6 +553,23 @@ def task_matches(task: dict, approved: dict, gen: str | None) -> bool:
             and args.get('glb_sha256') == approved.get('glb_sha256') and gen is not None and task.get('approval_gen') == gen)
 
 
+def post_select_brief(module: Path, lod: str | None) -> dict | None:
+    """What the post-select step (tools/tripo_pipeline/post_select.py: label edits -> wearable / split / align / fit / winding at the approved LOD,
+    run by the layer task before it builds) recorded for this unit: `<module>/post_select/lod_<lod>.json` without its bulky parts; None when it never
+    ran."""
+    if not lod:
+        return None
+    data = read_json(Path(module) / 'post_select' / f'lod_{lod}.json')
+    if not data:
+        return None
+    edits = data.get('edits') if isinstance(data.get('edits'), dict) else None
+    out = {k: data.get(k) for k in ('status', 'step', 'started', 'finished', 'seconds', 'error', 'note') if data.get(k) is not None}
+    out['warnings'] = [str(w) for w in data.get('warnings') or []]
+    out['edits'] = {'faces': edits.get('faces'), 'roles': edits.get('roles')} if edits else None
+    out['steps'] = {k: (data.get(k) or {}).get('status') for k in ('wearable', 'split', 'align', 'winding') if isinstance(data.get(k), dict)}
+    return out
+
+
 def unit_build(root: Path, set_name: str, key: str, unit: dict, approved: dict, tasks: list[dict], stale: dict, now: float,
                stall: int = STALL_DEFAULT, gen: str | None = None) -> dict:
     """The `item.builds[key]` record of one approved unit. `tasks` = the set's layer tasks of this unit (any state), newest first; only those of
@@ -518,7 +584,8 @@ def unit_build(root: Path, set_name: str, key: str, unit: dict, approved: dict, 
     active = next((t for t in mine if t['state'] in ACTIVE_STATES + ('queued',)), None)
     newest = mine[0] if mine else None
     out_root = mod / 'layers'
-    record = {'status': 'none', 'build_id': None, 'lod': lod, 'slots': {}, 'warnings': [], 'metrics': {}, 'error': None, 'task': None}
+    record = {'status': 'none', 'build_id': None, 'lod': lod, 'slots': {}, 'warnings': [], 'metrics': {}, 'error': None, 'task': None,
+              'post_select': post_select_brief(mod, lod)}
     if lod and not pinned:
         # an older pin without the source digest: nothing can be built or certified for it (re-check R10)
         record |= {'status': NEEDS_REVIEW, 'error': 'approved before source digests were recorded; send the set back to 3D and approve it again'}
@@ -536,7 +603,9 @@ def unit_build(root: Path, set_name: str, key: str, unit: dict, approved: dict, 
                    'warnings': [str(w) for w in ptr.get('warnings') or []], 'metrics': ptr.get('metrics') if isinstance(ptr.get('metrics'), dict) else {}}
     elif active:
         record['status'] = 'queued' if active['state'] == 'queued' else 'building'
-    elif problem and problem != NO_POINTER:
+    elif problem == OTHER_MIRROR and not (newest and newest['state'] in ('failed', 'cancelled')):
+        pass                                                   # built with another Mirror choice: not built for this one yet (queued by reconcile)
+    elif problem and problem not in (NO_POINTER, OTHER_MIRROR):
         record |= {'status': DAMAGED, 'error': f'the published build is not valid: {problem}'[:600]}
     elif newest and newest['state'] == 'failed':
         record['status'] = 'failed'

@@ -45,6 +45,7 @@ TRIPO_TEXTS = {   # the Queue setting `tripo` (settings.TRIPO_MODES) as the Cred
     'auto': 'on (Tripo first, then Hyper3D)',
     'pixal3d': 'Pixal3D only (local, free; Tripo is not used)',
     'auto_pixal3d': 'on (Tripo first, then Pixal3D)',
+    'pixal3d_colab': 'Pixal3D on Colab (L4, uses compute units)',
 }
 SUBMISSION = 'studio_submission.json'
 SCAN_DEPTH = 4                 # models/<set>/<job>/<race>/<module>/ and pipeline/<Monster>/models/<n>/hyper3d/ are both 4 directories deep

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import urlparse
 import uuid
 import zipfile
@@ -43,13 +44,22 @@ def model_id(url):
 def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix('.tmp')
+    # per-process temp name; on Windows os.replace fails with PermissionError while another process (the app, the lane, a
+    # virus scanner) briefly has the destination open, so retry for ~3 s before giving up (2026-11-27: a collect stopped on it)
+    temp = path.with_name(f'{path.stem}.{os.getpid()}.tmp')
     with temp.open('w') as stream:
         json.dump(value, stream, indent=2)
         stream.write('\n')
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(temp, path)
+    for attempt in range(30):
+        try:
+            os.replace(temp, path)
+            break
+        except PermissionError:
+            if attempt == 29:
+                raise
+            time.sleep(0.1)
     fsync_dir(path.parent)
 
 

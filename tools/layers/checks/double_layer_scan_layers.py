@@ -1,6 +1,6 @@
 """double_layer_scan_layers.py <build dir> [<build dir> ...]: the double_layer_scan.py measure (inner wall: garment facing the body with garment just outside
 it; stacked: outward garment with garment just outside) on the scene arrays of tools/layers/build.py builds (<build dir>/scenes/<slot>__a0.npz; the race comes
-from <build dir>/build.json). Garment = faces whose ROLE is not 'skin' (the gRole array of the scene; scenes of older builders must be rebuilt: skin faces of
+from <build dir>/build.json). Garment = faces whose ROLE is not 'skin' and whose provenance is not 'backing' (the gRole / gProv arrays of the scene; scenes of older builders must be rebuilt: skin faces of
 the generator, the game body and caps are not garment). Writes <system temp>/double_layers_layers.json."""
 import json
 import os
@@ -33,6 +33,8 @@ for bdir in (Path(a) for a in sys.argv[1:]):
             raise SystemExit(f'{p}: no gRole array (scene written by an older builder): rebuild the layer')
         V, F = z['gV'].astype(float), z['gF'].astype(np.int64)
         garm = z['gRole'] != gd.SKIN
+        if 'gProv' in z.files:                                       # backing faces (backfaces.py) are not a double layer
+            garm &= z['gProv'] != 'backing'
         if garm.sum() < 10:
             continue
         T = V[F]

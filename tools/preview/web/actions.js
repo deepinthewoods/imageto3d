@@ -1,6 +1,7 @@
 // Run a verb on a card: optimistic removal from its tab, POST /api/v2/action, then an 8 s toast with Undo built from
 // the response's `undo` ({verb, id, args?}). A refused or failed action puts the card back.
 import { api } from './api.js';
+import { confirmDialog } from './confirm.js';
 import { optimistic, refresh } from './state.js';
 import { toast } from './toast.js';
 import { pretty } from './util.js';
@@ -13,6 +14,7 @@ const PAST = {
   archive: 'Archived',
   unarchive: 'Unarchived',
   restore: 'Restored',
+  trash: 'Moved to the trash:',
   drop_race: 'Dropped race of',
   undrop_race: 'Restored race of',
   complete: 'Completed',
@@ -23,7 +25,7 @@ const inflight = new Set();
 export const verbLabel = verb => ({ provisional: 'Provisional', rollback: 'Roll back', complete: 'Complete' }[verb]
   || pretty(verb).replace(/^./, c => c.toUpperCase()));
 export const verbClass = verb => (verb === 'approve' || verb === 'provisional' || verb === 'restore' ? 'primary'
-  : verb === 'reject' ? 'danger' : '');
+  : verb === 'reject' || verb === 'trash' ? 'danger' : '');
 
 export async function undoAction(undo) {
   try {
@@ -89,4 +91,29 @@ export async function runAction(card, verb, { tab, rev, args, removes = true, su
     undo: result?.undo ? () => undoAction(result.undo) : null,
   });
   return result || {};
+}
+
+/**
+ * Move a claimed set (an Approved / 3D / Aligned / Completed card) to the trash, after a confirmation (set verb `trash`, no rev).
+ * Its files stay in place; the server stops its processing and refuses (409 `active`) while a conversion, a view job or a layer
+ * build of the set is running: that message is shown as it is, for longer than a normal toast. The toast's Undo is the restore.
+ * Resolves the response, or null when the user cancelled or the server refused.
+ */
+export async function trashSet(card, tab) {
+  const name = card.title || pretty(card.name);
+  const ok = await confirmDialog({
+    title: `Move ${name} to the trash?`,
+    lines: [
+      'Its processing stops: no more views, conversions or layer builds, and it leaves this tab.',
+      'Nothing is deleted or moved: its files stay where they are. Restore in the Trash tab brings it back to this stage.',
+    ],
+    confirm: 'Move to trash',
+    danger: true,
+  });
+  if (!ok) return null;
+  return runAction(card, 'trash', {
+    tab,
+    quiet: true,
+    onError: error => { if (error.conflict) { toast(error.message, { ms: 20000 }); refresh().catch(() => {}); } },
+  });
 }
