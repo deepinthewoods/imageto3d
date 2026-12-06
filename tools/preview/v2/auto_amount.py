@@ -41,8 +41,15 @@ def _curve(metric: object, depth: int = None) -> list[float] | None:
     return [float(x) for x in curve]
 
 
-def slot_auto(metric: object, depth: int = None, share: float = None) -> int | None:
-    """The auto Amount (0..100) of one slot from its inside metric, or None without a curve."""
+def _units(weight_pct: float, gain: float) -> int:
+    """A morph weight (in percent of weight 1) as slider units for a slider with morph gain `gain` (slider 100 = weight `gain`), rounded UP to ROUND_TO."""
+    return min(100, int(math.ceil(round(weight_pct / gain, 6) / ROUND_TO) * ROUND_TO))
+
+
+def slot_auto(metric: object, depth: int = None, share: float = None, gain: float = 1) -> int | None:
+    """The auto Amount (0..100) of one slot from its inside metric, or None without a curve. `gain` = the slider's morph gain (catalog.MORPH_GAIN;
+    Boot tops 2, user 2026-12-06): the curve is sampled along morph WEIGHT 0..1, so the weight the rule picks is divided by the gain to give the slider
+    value (at most 100 / gain: a curve never shows more than weight 1)."""
     curve = _curve(metric, depth)
     if curve is None:
         return None
@@ -51,8 +58,8 @@ def slot_auto(metric: object, depth: int = None, share: float = None) -> int | N
     steps = len(curve) - 1
     for i, value in enumerate(curve):
         if value - floor <= share + 1e-9:
-            return min(100, int(math.ceil(round(i * 100 / steps, 6) / ROUND_TO) * ROUND_TO))
-    return 100
+            return _units(i * 100 / steps, gain)
+    return _units(100, gain)
 
 
 def _area(metric: dict) -> float:
@@ -60,7 +67,7 @@ def _area(metric: dict) -> float:
     return float(area) if isinstance(area, (int, float)) and not isinstance(area, bool) and area > 0 else 1.0
 
 
-def group_auto(metrics: dict, slots: list[str], depth: int = None, share: float = None) -> dict | None:
+def group_auto(metrics: dict, slots: list[str], depth: int = None, share: float = None, gain: float = 1) -> dict | None:
     """`{value, share_at_0, p90_at_0, from_slot}` of the slots one race shows in one Amount group (`metrics` = {slot: inside metric} of the
     builds those slots come from), or None when a slot has no curve (an old build: the app falls back to its DEFAULT_AMOUNT). `value` = the
     largest slot auto Amount (`from_slot` = that slot), `share_at_0` = the area-weighted inside share of the group at Amount 0, `p90_at_0` =
@@ -70,7 +77,7 @@ def group_auto(metrics: dict, slots: list[str], depth: int = None, share: float 
     best, weighted, total, p90 = None, 0.0, 0.0, 0.0
     for slot in slots:
         metric = metrics.get(slot)
-        value = slot_auto(metric, depth, share)
+        value = slot_auto(metric, depth, share, gain)
         if value is None:
             return None
         if best is None or value > best[0]:

@@ -1378,7 +1378,10 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                      'races': {race: {'amount': given[race], 'units': ready_units[race]} | ({'shoes': ready_shoes[race]} if race in ready_shoes else {})
                                | ({'hand_fit': ready_fit[race]} if race in ready_fit else {})
                                | ({'foot_fit': ready_foot[race]} if race in ready_foot else {})
-                               | ({'hands': ready_hands[race]} if race in ready_hands else {}) for race in races}, 'bare': bare_dirs}
+                               | ({'hands': ready_hands[race]} if race in ready_hands else {})
+                               # the amount values are SLIDER values; a radial morph slider's morph weight is value / 100 * gain (user 2026-12-06: Boot tops 2)
+                               | ({'amount_gain': {g: catalog.MORPH_GAIN[g] for g in catalog.MORPH_GROUPS if g in given[race]}} if any(g in given[race] for g in catalog.MORPH_GROUPS) else {})
+                               for race in races}, 'bare': bare_dirs}
             raw = decisions.ready_bytes(ready)
             chosen = {race: choice for race, (choice, _donor) in shoes.items()}
             aligned = {'time': stamp, 'approval_id': approval_id, 'units': units, 'amount': given, 'bare': {r: now_bare[r] for r in races},

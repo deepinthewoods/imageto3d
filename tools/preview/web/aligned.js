@@ -74,7 +74,7 @@ import { refresh } from './state.js';
 import { toast } from './toast.js';
 import { badge, button, h, pretty, storage } from './util.js';
 import { filters } from './filters.js';
-import { DEFAULT_AMOUNT, LIMB_MORPH_GROUP, MORPH_GROUPS, NO_AUTO, TITLES, approvedBefore, approvedOf, groupRows, limbGroup, savedOf } from './amount_groups.js';
+import { DEFAULT_AMOUNT, LIMB_MORPH_GROUP, MORPH_GROUPS, NO_AUTO, TITLES, approvedBefore, approvedOf, groupRows, limbGroup, morphWeight, savedOf } from './amount_groups.js';
 
 export { DEFAULT_AMOUNT, groupOfSlot } from './amount_groups.js';
 
@@ -366,7 +366,7 @@ async function showComposite(modal, host, { readOnly }) {
    */
   const limbMorphs = (r, group, own = null) => {
     const value = hasGroup(r, group) ? amountOf(r, group) : own;
-    return typeof value === 'number' ? { morphGroup: group, morphs: { [MORPH_GROUPS[group]]: value / 100 } } : {};
+    return typeof value === 'number' ? { morphGroup: group, morphs: { [MORPH_GROUPS[group]]: morphWeight(group, value) } } : {};
   };
   const amountOf = (r, group) => (readOnly ? (approvedAmount(r, group) ?? savedAmount(r, group)) : (amounts[r]?.[group] ?? savedAmount(r, group)));
   const setAmount = (r, group, value) => { (amounts[r] ??= {})[group] = value; };
@@ -503,7 +503,7 @@ async function showComposite(modal, host, { readOnly }) {
           } else if (found) {
             // another set's shoe: moved by THIS set's shoes Amount (user 2026-11-28), not the donor's; its boot tops keep the donor's own value
             out.push({ key: slot, url: found.url, set: found.set, title: found.title, group: 'shoes', morph: amountOf(race, 'shoes') / 100, donor: true,
-              ...(found.amount_boot_tops != null ? { morphs: { [MORPH_GROUPS.boot_tops]: found.amount_boot_tops / 100 } } : {}) });
+              ...(found.amount_boot_tops != null ? { morphs: { [MORPH_GROUPS.boot_tops]: morphWeight('boot_tops', found.amount_boot_tops) } } : {}) });
           } else if (bare[slot]) {
             bareLayer(slot, choice.source !== 'bare');
             if (choice.source !== 'bare') notes.push(`The chosen shoes are not published for ${pretty(race)} at the ${label.toLowerCase()}: barefoot as a fallback.`);
@@ -886,7 +886,7 @@ async function showComposite(modal, host, { readOnly }) {
   function applyAmounts() {
     for (const entry of composed) {
       // (a layer with a radial morph: this race's slider when it has one, else the weight the layer was composed with - a donor's own)
-      const extra = entry.morphGroup && hasGroup(race, entry.morphGroup) ? { [MORPH_GROUPS[entry.morphGroup]]: amountOf(race, entry.morphGroup) / 100 } : undefined;
+      const extra = entry.morphGroup && hasGroup(race, entry.morphGroup) ? { [MORPH_GROUPS[entry.morphGroup]]: morphWeight(entry.morphGroup, amountOf(race, entry.morphGroup)) } : undefined;
       if (entry.group) viewer.setLayerMorph(entry.key, amountOf(race, entry.group) / 100, entry.shoulders ? amountOf(race, 'shoulders') / 100 : null, extra);
       else if (extra) viewer.setLayerMorph(entry.key, entry.morph, null, extra);
     }

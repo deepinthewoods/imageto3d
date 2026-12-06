@@ -2306,11 +2306,134 @@ def rig_heads(race, gd):
     return {str(n): np.asarray(h, np.float64) for n, h in zip(z['bone_names'], z['bone_head'])}
 
 
-def prep(mod, body, race, gd, lod):
-    """The aligned generated module at reduction level `lod` (white-anchor alignment as before) with its skin labels cleaned; no rim snapping onto the game body."""
+YAW_FIX = True                # body armour and outfits (user 2026-12-06; README "Yaw fix"): a generated module the alignment turned about the vertical
+YAW_FIX_MODULES = ('body_armor', 'outfit')   # axis (stage 1's similarity ICP, driven by a few bare patches) is turned back until it is as left-right
+YAW_FIX_MIN_DEG = 2.0         # symmetric about the game body's sagittal plane as it can be; only a turn of at least this many degrees ...
+YAW_FIX_MIN_GAIN = 0.15       # ... that lowers the mean mirror distance by at least this share of it ...
+YAW_FIX_MAX_DEG = 15.0        # ... and at most this far (the search range) is applied
+YAW_FIX_MIN_GARMENT = 0.05    # the estimate reads the GARMENT faces (role other than skin): the bare base parts of the module are aligned on the game body and
+                              # already symmetric, so on the whole mesh they hide the garment's yaw (padded_06 gnome torso: whole mesh -3 degrees / 7 % gain,
+                              # garment -8 / 34 %). With less garment than this share of the area the whole mesh is read
+YAW_FIX_SAMPLES = 4000        # area-weighted surface samples of the module (fixed seed: the estimate is a pure function of the mesh)
+YAW_FIX_UPPER = 0.30          # only the samples above this share of the module's height (the upper 70 %: the legs and feet are not the torso's yaw)
+YAW_FIX_COARSE_DEG = 1.0      # the search: this step over +-YAW_FIX_MAX_DEG, then 0.1 degree over +-1 step; the plane's x offset (estimate only, never
+YAW_FIX_REFINE_DEG = 0.1      # applied) over +-YAW_FIX_DX_MAX_M in YAW_FIX_DX_STEP_M steps
+YAW_FIX_DX_MAX_M = 0.012
+YAW_FIX_DX_STEP_M = 0.004
+
+
+def _yaw_samples(m, skin):
+    """(points, area centroid, upper mask, 'garment' | 'all') of the module's surface: YAW_FIX_SAMPLES area-weighted points on the triangles of the
+    garment (role other than `skin`; every triangle when the garment is under YAW_FIX_MIN_GARMENT of the area), seed 0."""
+    A = m.tri_area()
+    if len(A) == 0 or not float(A.sum()) > 0:
+        return None
+    what = 'all'
+    garment = A * (m.role != skin)
+    if float(garment.sum()) >= YAW_FIX_MIN_GARMENT * float(A.sum()):
+        A, what = garment, 'garment'
+    rng = np.random.default_rng(0)
+    fi = rng.choice(len(A), YAW_FIX_SAMPLES, p=A / A.sum())
+    u, v = rng.random(YAW_FIX_SAMPLES), rng.random(YAW_FIX_SAMPLES)
+    flip = u + v > 1
+    u, v = np.where(flip, 1 - u, u), np.where(flip, 1 - v, v)
+    a, b, c = (m.V[m.F[fi, k]] for k in range(3))
+    P = a + u[:, None] * (b - a) + v[:, None] * (c - a)
+    z = P[:, 2]
+    upper = z > z.min() + YAW_FIX_UPPER * (z.max() - z.min())
+    return P, P.mean(0), upper, what
+
+
+def _yaw_rot(deg):
+    cs, sn = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    return np.array([[cs, -sn, 0.], [sn, cs, 0.], [0., 0., 1.]])
+
+
+def yaw_estimate(m, x0, skin):
+    """The turn about the vertical axis (degrees, applied as V @ Rz.T about the vertical line through (x0, the module's mean y)) that makes the
+    module's garment most left-right symmetric about the plane x = x0 (+ a free small offset, used for the estimate only): the mean distance from
+    the reflected upper-70 % samples to the samples (`skin` = the role of bare base faces, not read). Returns {theta_deg, score_before_mm (no turn),
+    score_after_mm (at theta_deg), dx_mm, samples, read, _pivot} or None for a mesh with no area."""
+    from scipy.spatial import cKDTree
+    got = _yaw_samples(m, skin)
+    if got is None:
+        return None
+    P, cen, upper, what = got
+    pivot = np.array([x0, cen[1], 0.])                                # (the mean y of the samples read)
+    Q = P - pivot
+    cache = {}
+
+    def score(theta, dx):
+        key = (round(theta, 4), round(dx, 6))
+        if key not in cache:
+            X = (Q @ _yaw_rot(theta).T)[upper]
+            R = X * np.array([-1., 1., 1.])
+            R[:, 0] += 2 * dx
+            cache[key] = float(cKDTree(X).query(R)[0].mean())
+        return cache[key]
+
+    def better(best, cand):                                           # lower score; a tie goes to the smaller turn
+        return cand if (cand[0], abs(cand[1])) < (best[0], abs(best[1])) else best
+
+    n = int(round(YAW_FIX_DX_MAX_M / YAW_FIX_DX_STEP_M))
+    dxs = [k * YAW_FIX_DX_STEP_M for k in range(-n, n + 1)]
+    dx0 = min(dxs, key=lambda d: (score(0., d), abs(d)))              # the plane's offset without a turn (also the "before" score)
+    s_before = score(0., dx0)
+    cn = int(round(YAW_FIX_MAX_DEG / YAW_FIX_COARSE_DEG))
+    best = (s_before, 0., dx0)
+    for k in range(-cn, cn + 1):                                      # the turn, with the plane's offset refitted among its neighbours
+        t = k * YAW_FIX_COARSE_DEG
+        for d in (dx0 - YAW_FIX_DX_STEP_M, dx0, dx0 + YAW_FIX_DX_STEP_M):
+            best = better(best, (score(t, d), t, d))
+    _, t0, d0 = best
+    rn = int(round(YAW_FIX_COARSE_DEG / YAW_FIX_REFINE_DEG))
+    sub = YAW_FIX_DX_STEP_M / 4
+    for k in range(-rn, rn + 1):
+        t = t0 + k * YAW_FIX_REFINE_DEG
+        if abs(t) > YAW_FIX_MAX_DEG + 1e-9:
+            continue
+        for d in (d0 - 2 * sub, d0 - sub, d0, d0 + sub, d0 + 2 * sub):
+            best = better(best, (score(t, d), t, d))
+    s_after, theta, dx = best
+    return {'theta_deg': round(float(theta), 2), 'score_before_mm': round(s_before * 1000, 2), 'score_after_mm': round(s_after * 1000, 2),
+            'dx_mm': round(float(dx) * 1000, 2), 'samples': int(upper.sum()), 'read': what, '_pivot': pivot}
+
+
+def yaw_fix(m, body, race, gd, module):
+    """Undo the yaw the alignment left on a body armour / outfit module (README "Yaw fix"); `m.V` (the whole module) is rotated in place about the
+    vertical line through the game body's sagittal plane and the garment's mean y, only when the estimate (`yaw_estimate`) is at least YAW_FIX_MIN_DEG and lowers the
+    symmetry score by YAW_FIX_MIN_GAIN. Returns the record {applied, theta_deg, score_before_mm, score_after_mm, reason, ...}; with `applied` false
+    the mesh is untouched."""
+    if not YAW_FIX or module not in YAW_FIX_MODULES:
+        return {'applied': False, 'theta_deg': 0.0, 'score_before_mm': None, 'score_after_mm': None,
+                'reason': 'off' if not YAW_FIX else f'not for {module} modules'}
+    x0 = float(gd.fl.mirror_plane(race, body)[0])
+    est = yaw_estimate(m, x0, gd.SKIN)
+    if est is None:
+        return {'applied': False, 'theta_deg': 0.0, 'score_before_mm': None, 'score_after_mm': None, 'reason': 'no surface'}
+    pivot = est.pop('_pivot')
+    theta, s0, s1 = est['theta_deg'], est['score_before_mm'], est['score_after_mm']
+    gain = (s0 - s1) / s0 if s0 > 0 else 0.
+    rec = {'applied': False, **est, 'gain': round(gain, 3), 'plane_x': round(x0, 5)}
+    if abs(theta) < YAW_FIX_MIN_DEG:
+        rec['reason'] = f'turn {theta} degrees is under {YAW_FIX_MIN_DEG}'
+    elif gain < YAW_FIX_MIN_GAIN:
+        rec['reason'] = f'symmetry gain {gain:.0%} is under {YAW_FIX_MIN_GAIN:.0%}'
+    else:
+        m.V = (m.V - pivot) @ _yaw_rot(theta).T + pivot
+        rec.update(applied=True, reason=f'turned {theta} degrees about the vertical axis; symmetry {s0} -> {s1} mm')
+    return rec
+
+
+def prep(mod, body, race, gd, lod, module=None):
+    """The aligned generated module at reduction level `lod` (white-anchor alignment as before) with its skin labels cleaned; no rim snapping onto the game body.
+    With `module` 'body_armor' / 'outfit' (and YAW_FIX) the module is first turned back about the vertical axis if the alignment left it yawed
+    (`yaw_fix`, record in info['yaw_fix']): before the position-based part and skin relabels below, so everything downstream sees the corrected mesh."""
     rig = gd.ab.Rig.from_npz(gd.bf.BASE_CACHE / f'{race}_rig.npz')
     m, info = gd.load_shell(mod, gd.bf.get_body(race), rig, lv=lod)
     slots(body, gd)                                                   # makes sure the body's own part fixes are done
+    if module in YAW_FIX_MODULES:
+        info['yaw_fix'] = yaw_fix(m, body, race, gd, module)
     for joint, n, ui, li in getattr(body, '_replanes', []):          # the module carries the base's part labels: same joint-plane fix
         sel = np.isin(m.part, [ui, li])
         m.part[sel] = np.where((m.V[m.F[sel]].mean(1) - joint) @ n > 0, li, ui)
@@ -2861,7 +2984,7 @@ def module_layers(mod, lod, out_dir, mirror=None):
     import outfit_mirror
     body = get_body(race, gd)
     S = slots(body, gd)
-    m, info = prep(mod, body, race, gd, lod)
+    m, info = prep(mod, body, race, gd, lod, module)
     try:
         rel = mod.relative_to(gd.ROOT).as_posix()
     except ValueError:
@@ -2872,6 +2995,8 @@ def module_layers(mod, lod, out_dir, mirror=None):
            'optional': [k for k in _optional_slots(module) if k in S or k in HANDFIT or (k in FOOTFIT and 'lower_leg.r' in S and 'lower_leg.l' in S)
                         or (k in ARM_END_SLOTS and arms)],
            'load': info}
+    if info.get('yaw_fix'):                                            # body armour / outfit (user 2026-12-06): the yaw fix's record, build.json metrics.yaw_fix
+        res['yaw_fix'] = info['yaw_fix']
 
     def one(slot_key, mm, extra, garment=None, hands=None, geom=None, parts=None, skin_only=False, knee=None):
         """Build the layer `slot_key` of `mm` on the game parts of slot `geom` (default: the same key; the hand-fitted gloves use lower_arm's, the

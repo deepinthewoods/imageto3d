@@ -16,6 +16,13 @@ export const LEGACY_LIMBS = 'limbs';
 export const LIMB_GROUPS = { lower_arm: 'gloves', lower_leg: 'boots' };
 /** radial morph group -> the morph target of the layer GLB it drives. */
 export const MORPH_GROUPS = { glove_size: 'glove_size', boot_tops: 'boot_top', knee_size: 'knee_cop' };
+/**
+ * Slider value (0..100) -> morph weight multiplier of a radial morph group (user 2026-12-06: Boot tops has twice the range, app-side, no layer
+ * rebuild: 100 = weight 2 = twice the built flare, 50 = the old 100). Mirrored by catalog.MORPH_GAIN; ready.json records it as `amount_gain`.
+ */
+export const MORPH_GAIN = { glove_size: 1, boot_tops: 2, knee_size: 1 };
+/** The morph weight a radial morph group's slider value drives (`value` 0..100; a group without a gain counts 1). */
+export const morphWeight = (group, value) => (value / 100) * (MORPH_GAIN[group] ?? 1);
 /** limb slot stem -> its radial morph group. */
 export const LIMB_MORPH_GROUP = { lower_arm: 'glove_size', lower_leg: 'boot_tops' };
 /** Groups that never have an automatic value (no "auto" mark; the reset goes back to 0). */
@@ -26,7 +33,7 @@ export const LABELS = {
 };
 export const TITLES = {
   glove_size: 'Slims the gloves towards the arm and hand, never shorter: 0 = as built, 100 = as tight as the body allows',
-  boot_tops: 'Flares the boot shaft above the knee out of the thigh: 0 = as built, 100 = clear of the thigh everywhere above the knee',
+  boot_tops: 'Flares the boot shaft above the knee out of the thigh: 0 = as built, 50 = clear of the thigh everywhere above the knee, 100 = twice that',
   knee_size: 'Scales the knee cops about the knees so they overlap the boot tops: 0 = as built, 100 = 1.4 times the size',
 };
 

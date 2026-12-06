@@ -1,6 +1,6 @@
 // node tools/preview/v2/test_amount_groups.mjs : the Amount groups of the Aligned modal (tools/preview/web/amount_groups.js).
 import assert from 'node:assert/strict';
-import { approvedBefore, approvedOf, groupOfSlot, groupRows, legacyServer, limbGroup, savedOf, LIMB_MORPH_GROUP, MORPH_GROUPS, NO_AUTO } from '../web/amount_groups.js';
+import { approvedBefore, approvedOf, groupOfSlot, groupRows, legacyServer, limbGroup, savedOf, LIMB_MORPH_GROUP, MORPH_GAIN, MORPH_GROUPS, NO_AUTO, TITLES, morphWeight } from '../web/amount_groups.js';
 
 const ids = rows => rows.map(([g]) => g);
 let n = 0;
@@ -76,5 +76,16 @@ test('an approval older than a group', () => {
   assert.equal(approvedBefore({ body: 60, gloves: 30, boots: 30 }, 'boot_tops'), true);
   assert.equal(approvedBefore({ body: 60, gloves: 30, boots: 30, boot_tops: 0 }, 'boot_tops'), false);
   assert.equal(approvedBefore(undefined, 'gloves'), false);
+});
+test('morph weights: Boot tops has twice the range (user 2026-12-06), the other radial sliders keep gain 1', () => {
+  assert.deepEqual(MORPH_GAIN, { glove_size: 1, boot_tops: 2, knee_size: 1 });
+  assert.deepEqual(Object.keys(MORPH_GAIN).sort(), Object.keys(MORPH_GROUPS).sort());
+  assert.equal(morphWeight('boot_tops', 0), 0);
+  assert.equal(morphWeight('boot_tops', 50), 1);          // the old 100
+  assert.equal(morphWeight('boot_tops', 100), 2);
+  assert.equal(morphWeight('glove_size', 100), 1);
+  assert.equal(morphWeight('knee_size', 60), 0.6);
+  assert.equal(morphWeight('something_else', 40), 0.4);
+  assert.match(TITLES.boot_tops, /50 = clear of the thigh.*100 = twice that/);
 });
 console.log(`${n} tests passed`);

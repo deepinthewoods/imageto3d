@@ -158,7 +158,7 @@ def compare_glb(ref, new, tol=TOL):
     return problems
 
 
-def compare_build(pub_dir, new_dir, tol=TOL):
+def compare_build(pub_dir, new_dir, tol=TOL, new_metrics=()):
     """{'ok', 'slots': {slot: 'bytes' | 'arrays' | [problems]}, 'metrics': [differences], 'problems'} of a rebuilt build against the published one."""
     pub, new = build._read_json(Path(pub_dir) / 'build.json'), build._read_json(Path(new_dir) / 'build.json')
     out = {'ok': False, 'slots': {}, 'metrics': [], 'problems': []}
@@ -183,7 +183,9 @@ def compare_build(pub_dir, new_dir, tol=TOL):
     # the back-face check's rendered pixel counts (`metrics.backfaces.*.*_px*`) are a raster diagnostic that varies by a few pixels between the
     # GPU and CPU rasteriser on the SAME geometry (2026-12-05: gnome body armour 42 vs 44 px, arrays identical): reported, never a failure
     out['raster_metrics'] = [d for d in out['metrics'] if d.startswith('/backfaces/') and '_px' in d]
-    out['problems'] += [f'metrics{d}' for d in out['metrics'] if d not in out['raster_metrics']][:8]
+    # a metric the code change ADDS (`--new-metric NAME`, e.g. yaw_fix 2026-12-06) is only in the new build: reported, never a failure
+    out['new_metrics'] = [d for d in out['metrics'] if any(d.startswith(f'/{k}') and 'only in new' in d for k in new_metrics)]
+    out['problems'] += [f'metrics{d}' for d in out['metrics'] if d not in out['raster_metrics'] and d not in out['new_metrics']][:8]
     out['ok'] = not out['problems']
     return out
 
@@ -220,7 +222,7 @@ def rebuild(entry, scratch):
     return res, (scratch / res['build_id'] if res.get('status') == 'ok' else None)
 
 
-def verify(kind, entries, n, scratch_root, log=print, tol=TOL):
+def verify(kind, entries, n, scratch_root, log=print, tol=TOL, new_metrics=()):
     """Rebuild a sample of `entries` (the `old` builds of one kind) and compare: {'ok', 'samples': [{module, race, lod, build_id, seconds, ok,
     slots, problems}]}. No `old` build: ok with no samples (nothing to re-stamp either)."""
     out = {'ok': True, 'samples': []}
@@ -236,7 +238,7 @@ def verify(kind, entries, n, scratch_root, log=print, tol=TOL):
         elif res.get('fingerprint') != e['new_fp']:
             row.update({'ok': False, 'problems': ['the rebuild has another fingerprint than the one that would be stamped (inputs or code changed meanwhile)']})
         else:
-            cmp_ = compare_build(Path(e['out_root']) / rec['build_id'], new_dir, tol)
+            cmp_ = compare_build(Path(e['out_root']) / rec['build_id'], new_dir, tol, new_metrics)
             row.update({'ok': cmp_['ok'], 'slots': cmp_['slots'], 'problems': cmp_['problems']})
         out['samples'].append(row)
         out['ok'] = out['ok'] and row['ok']
@@ -281,7 +283,7 @@ def restamp(entry, baseline_name, note, evidence):
     return 'restamped'
 
 
-def run(baseline_path, kinds, sample=3, scratch=None, apply=False, root=ROOT, bare_root=None, log=print, tol=TOL, only=None):
+def run(baseline_path, kinds, sample=3, scratch=None, apply=False, root=ROOT, bare_root=None, log=print, tol=TOL, only=None, new_metrics=()):
     """The `run` command; returns the report dict (see the module doc)."""
     baseline = load_baseline(baseline_path)
     code = baseline['code_parts']
@@ -313,7 +315,7 @@ def run(baseline_path, kinds, sample=3, scratch=None, apply=False, root=ROOT, ba
                 row['not_listed'] = len(old) - len(listed)
                 log(f"{kind}: --only {Path(only).name}: {len(listed)} of the {len(old)} current builds are listed, {row['not_listed']} are only counted")
                 old = listed
-            row['verification'] = verify(kind, old, sample, scratch_root, log, tol) if old else {'ok': True, 'samples': []}
+            row['verification'] = verify(kind, old, sample, scratch_root, log, tol, new_metrics) if old else {'ok': True, 'samples': []}
             if not row['verification']['ok']:
                 ok = False
                 row['restamped'] = 0
@@ -351,6 +353,7 @@ def main(argv=None):
     b.add_argument('--scratch')
     b.add_argument('--report')
     b.add_argument('--apply', action='store_true')
+    b.add_argument('--new-metric', action='append', default=[], help='a metrics key the code change adds (only in the new build): not a difference')
     b.add_argument('--tol', type=float, default=TOL, help='limit in metres of the position / morph / colour / metric comparison (default 1e-6)')
     b.add_argument('--only', help='text file of module dirs or pointer paths: sample and re-stamp only the builds of those modules')
     args = ap.parse_args(argv)
@@ -363,7 +366,7 @@ def main(argv=None):
     if bad or not kinds or args.sample < 1 or not args.tol > 0 or (args.only and not Path(args.only).is_file()):
         print(f"unknown kind(s) {bad}: one or more of {', '.join(KINDS)}; --sample at least 1; --tol above 0; --only an existing file", file=sys.stderr)
         return 2
-    report = run(args.baseline, kinds, args.sample, args.scratch, args.apply, tol=args.tol, only=args.only)
+    report = run(args.baseline, kinds, args.sample, args.scratch, args.apply, tol=args.tol, only=args.only, new_metrics=tuple(args.new_metric))
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=1, default=str), encoding='utf-8')
     return 0 if report['ok'] else 1

@@ -499,6 +499,9 @@ With the reach below the ring (share more than 2 mm inside at weight 1, before -
 6 % -> 0.2 % (76 vertices move, 40 of them under the ring), padded_06 dwarf_male 2.8 % -> 2.5 %, european_goth_outfit_32 elf_male (outfit) 6 % -> 0 %.
 **App:** the per-race **Boot tops** slider (amount group `boot_tops`) for an armour race with legs and for an outfit race whose own knee-join shoes
 are shown; DESIGN_PHASE3.md S.
+**Twice the range (user 2026-12-06, "it needs more range ... twice as much of an effect at a hundred percent"):** the morph itself is unchanged (no
+rebuild); the app drives it with gain 2: slider value v = morph weight `v / 100 * 2` (100 = weight 2, 50 = the old 100; `MORPH_GAIN`). The
+curves above are still along weight 0..1, so the automatic value is the rule's weight divided by 2 (at most 50).
 
 ## Knee size (user 2026-12-05; `limb_morphs.py`, `KNEE_MORPH`, `knee_cop_faces`, `knee_cop_scale`)
 
@@ -537,6 +540,50 @@ whole, never cut at a ring), with an open lower rim that the layer end-caps. `la
 67 + 66, at most 70 mm; plate_basic_05 dwarf_male 116 + 117, at most 107 mm (1 and 3 faces held back by the fold rule). On the halfling the
 boot top that stands out behind the cop at 0 is inside it at 100.
 **App:** the per-race **Knee size** slider under Body (amount group `knee_size`); DESIGN_PHASE3.md T.
+
+## Yaw fix (user 2026-12-06; `layers.YAW_FIX`, `yaw_fix`, `yaw_estimate`)
+
+User, padded_06 gnome_female body armour: the left shoulder is misaligned, the right fine. The garment was YAWED about 7 degrees about the vertical
+axis against the game body while the generated views are symmetric (torso layer, z 0.7-0.85: the right side about 90 mm further back than the left
+at one level, the game body 13 mm on both). Cause: the alignment's stage 1 (similarity ICP, `fit/align.json` `stage1.rotvec_deg`) is driven by the
+few bare patches of the module (a round gnome head, the hands) and over-rotates (z +3.4 degrees there). Survey of the 484 published body armour /
+outfit builds (mirror distance of the layer's vertices over the upper 70 % of its height, rotated by theta about z; mean nearest-neighbour distance
+between the mesh and its reflection x -> -x): correlation -0.66 between stage 1's yaw and the residual yaw; with a stage 1 yaw of about 3 degrees or
+more the garment ends up yawed 3-12 degrees (breastplate_07 77590726e534 gnome -12, padded_06 gnome -7, studded_leather_09 967779b017aa gnome -7,
+ragged_outfit_42 ade29213e53c gnome outfit -6); the padded_06 torso scored 37.4 mm at 0 and 23.8 mm at -7 degrees.
+
+`prep(mod, body, race, gd, lod, module)` therefore calls `yaw_fix` for `body_armor` and `outfit` modules (never `right_gauntlet_boot`; `module` is not
+passed by other callers, which see the mesh as before), right after the loader and the body's own part fixes and before the position-based part and
+skin relabels, so everything downstream (the outfit arm fit, the Mirror, the cutting, the shoes and hand evidence) sees the corrected mesh:
+
+- the estimate (`yaw_estimate`): `YAW_FIX_SAMPLES` (4000) area-weighted surface samples (seed 0) of the module's GARMENT faces (role other than skin;
+  the whole mesh when the garment is under `YAW_FIX_MIN_GARMENT` = 5 % of the area), the upper 70 % of the module's height (`YAW_FIX_UPPER`).
+  For a turn theta about the vertical line through (the game body's sagittal plane `fit_lab.mirror_plane`, the samples' mean y) the score is the mean
+  distance from the samples' reflection about x = plane + dx to the samples; theta is searched 1 degree over +-`YAW_FIX_MAX_DEG` (15), then 0.1 degree
+  over +-1 degree, with a small plane offset dx (+-12 mm, estimate only, never applied). Deterministic, about 1 s;
+- applied (all of `m.V`, the whole module, as `(V - pivot) @ Rz(theta).T + pivot`; nothing else of the mesh changes, `m.pre` is the model's own space and
+  is not touched) only when `abs(theta) >= YAW_FIX_MIN_DEG` (2.0) AND the score drops by at least `YAW_FIX_MIN_GAIN` (15 %). Otherwise the mesh is
+  untouched (byte-identical layers to a build without the fix);
+- record: `build.json` `metrics.yaw_fix` (and `load.yaw_fix`) = `{applied, theta_deg, score_before_mm, score_after_mm, gain, dx_mm, samples, read
+  ('garment' | 'all'), plane_x, reason}`; `theta_deg` is the turn applied, negative = clockwise seen from above. `YAW_FIX = False` is the old behaviour.
+
+Why the GARMENT and not the whole mesh (the first idea): the module's bare base parts are aligned onto the game body already and are symmetric, so on
+the whole mesh they hide the garment's yaw (padded_06: whole mesh -3 degrees at a 7 % gain, garment -8 degrees at 34 %; the whole mesh under-reads
+the survey's yaw in nearly every case, e.g. breastplate_07 gnome -4 against -12).
+
+Scratch builds (CPU, 2026-12-06): padded_06 gnome_female body_armor 0p4: -7.8 degrees, mirror score of the torso layer 37.4 -> 22.4 mm (best residual
+yaw -7 -> 0; the garment is now round about the neck in the top view and both shoulders sit symmetrically), wall crossings 41 -> 29, back faces 14 -> 7,
+no warnings; breastplate_07 gnome -12.5 (34.97 -> 19.35 mm), studded_leather_09 gnome -6.6, ragged_outfit_42 gnome outfit -7.2 (the arm ends'
+inside share, forearm_gen.r 0.40 -> 0.26, moved the most); controls with no yaw (chain_mail_05 human_male torso, african_ceremonial_outfit_05
+elf_female outfit) are not applied (0.0 / -0.3 degrees) and their slots are byte-identical to a build with `YAW_FIX = False` (the first is byte-identical to its
+published build too).
+
+Survey of the published body armour / outfit units with the build's own code (`prep`, no builds): 32 of 484 would be turned (21 body armour, 11
+outfits; gnome_female 8, dwarf_male 4, orc_male 4, human_female 4, elf_female 4, dwarf_female 3, orc_female 2, elf_male 2, halfling_female 1), median
+3.7 degrees, 6 of 5 degrees or more (breastplate_07 gnome -12.5, padded_06 gnome -7.8, ragged_outfit_42 gnome -7.2, studded_leather_09 gnome -6.6,
+wizard_robes_03 gnome outfit -5.7, plate_basic_05 gnome -5.2); 47 more turn 2 degrees or more but gain under 15 % and are left. The
+rest are not changed, so the builds of every other unit and every gauntlet / bare build only need a re-stamp (`restamp_baselines/2026-12-06_yaw_fix.json`;
+the kinds `right_gauntlet_boot,bare`, and body armour / outfit units not on the survey's list).
 
 ## Hems next to a seam (2026-12-05; `layers.HEM_SPLIT`, `select_layer`)
 
@@ -930,6 +977,9 @@ scratch output; eight modules + two bare races): every compared slot has the sam
   Amount, a short boot has none, the weight curve), which layers get which target, and the GLB with the extra target; the Knee size morph
   (`KneeCopTest`: the cop is the band's colour piece, a welded cop fades in from the thigh plate and nothing else moves, a separate cop is scaled
   whole, the end cap goes with it and pinned vertices stay, matching by face centres, Amount 100, the hooks never raise, the GLB target).
+  `test_build.py::RealCodeTest.test_yaw_fix_on_synthetic_meshes` (`layers.yaw_fix`: a symmetric garment mesh turned 6 degrees is turned back to within 0.3
+  degrees and then reads symmetric; a symmetric mesh, a 1 degree turn, a turn under `YAW_FIX_MIN_GAIN`, a one-sided mesh and another module kind are untouched; the
+  bare skin faces are not read).
   `test_build.py::RealCodeTest.test_a_hem_next_to_a_seam_is_split_at_the_ring`: `HEM_SPLIT` on a synthetic thigh (off: the gap; on: joined all round).
   `python tools/layers/test_restamp.py` (under a second, the stub layer code): the baseline gives the old fingerprint, a dry run writes nothing,
   `--apply` re-stamps with the audit entry and the builder then answers `current`, a differing sample blocks the kind, stale-before builds stay.

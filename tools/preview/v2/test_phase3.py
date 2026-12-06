@@ -3044,6 +3044,26 @@ class AutoAmountTests(Phase3Case):
         with mock.patch.object(aa, 'FROM_FLOOR', False):
             self.assertEqual(aa.race_score([floor]), 0.3)
 
+    def test_the_slot_rule_with_a_morph_gain(self):
+        """Boot tops (user 2026-12-06): the curve is along morph weight 0..1 and the slider has gain 2 (weight = value / 100 * 2), so the automatic value
+        is the rule's weight divided by the gain, rounded up to ROUND_TO; a curve that never gets there ends at weight 1 = slider 50."""
+        aa = catalog.auto_amount
+        self.assertEqual(catalog.MORPH_GAIN, {'glove_size': 1, 'boot_tops': 2, 'knee_size': 1})
+        self.assertEqual(aa.slot_auto(inside_metric(0.30), gain=1), aa.slot_auto(inside_metric(0.30)))           # gain 1 = unchanged
+        self.assertEqual(aa.slot_auto(inside_metric(0.30), gain=2), 45)               # weight 0.85 -> 42.5 -> 45
+        self.assertEqual(aa.slot_auto(inside_metric(0.50), gain=2), 45)               # weight 0.90 -> 45
+        self.assertEqual(aa.slot_auto(inside_metric(0.04), gain=2), 0)
+        stuck = inside_metric(0.30)
+        stuck['curves'] = {k: [0.3] * 21 for k in stuck['curves']}
+        floor = inside_metric(0.30)
+        floor['curves'] = {k: [round(0.3 - 0.2 * i / 20, 4) for i in range(21)] for k in floor['curves']}
+        with mock.patch.object(aa, 'FROM_FLOOR', False):
+            self.assertEqual(aa.slot_auto(stuck, gain=2), 50)                         # never satisfied along weight 0..1: the end of the curve
+        self.assertEqual(aa.slot_auto(floor, gain=2), 40)                             # weight 0.75 -> 37.5 -> 40
+        self.assertEqual(aa.group_auto({'a': inside_metric(0.1, area=100), 'b': inside_metric(0.3, area=300)}, ['a', 'b'], gain=2),
+                         {'value': 45, 'share_at_0': 0.25, 'p90_at_0': 12.0, 'from_slot': 'b'})
+        self.assertIsNone(aa.slot_auto({}, gain=2))
+
     def test_the_auto_amount_is_exposed_and_used_while_nothing_is_saved(self):
         item = self.armour()
         auto = item['auto_amount']
@@ -3376,13 +3396,13 @@ class LimbAmountTests(Phase3Case):
         self.assertEqual(item['amount_groups'], {'human_male': ['body', 'gloves', 'boots', 'glove_size', 'boot_tops'], 'dwarf_male': ['body', 'gloves', 'boots']})
         auto = item['auto_amount']['human_male']
         self.assertIsNone(auto['glove_size'])                                              # no automatic value: 0 = as built
-        self.assertEqual((auto['boot_tops']['value'], auto['boot_tops']['share_at_0'], auto['boot_tops']['from_slot']), (90, 0.5, 'lower_leg.r'))
+        self.assertEqual((auto['boot_tops']['value'], auto['boot_tops']['share_at_0'], auto['boot_tops']['from_slot']), (45, 0.5, 'lower_leg.r'))   # weight 0.9 / gain 2
         self.assertNotIn('glove_size', item['auto_amount']['dwarf_male'])
         # neither is part of the fit score or the race's largest automatic Amount
         self.assertEqual(item['fit_scores']['human_male'], {'score': round((300 * 0.3 + 200 * 0.1 + 200 * 0.2) / 700, 4),
                                                             'raw': round((300 * 0.3 + 200 * 0.1 + 200 * 0.2) / 700, 4), 'auto': 85})
         rows = self.rows()
-        self.assertEqual((rows['lower_arm.r']['amount_glove_size'], rows['lower_leg.r']['amount_boot_tops']), (0, 90))
+        self.assertEqual((rows['lower_arm.r']['amount_glove_size'], rows['lower_leg.r']['amount_boot_tops']), (0, 45))
         self.assertNotIn('amount_glove_size', rows['lower_leg.r'])
         self.assertNotIn('amount_boot_tops', rows['lower_arm.r'])
         self.assertNotIn('amount_glove_size', rows['torso'])
@@ -3394,7 +3414,7 @@ class LimbAmountTests(Phase3Case):
         rows = self.rows()
         self.assertEqual((rows['lower_arm.l']['amount_glove_size'], rows['lower_leg.l']['amount_boot_tops']), (70, 30))
         status, body = self.post_amount('boot_tops', None)
-        self.assertEqual((status, body['amount'], body['auto']['boot_tops']['value']), (200, {'human_male': {'glove_size': 70}}, 90))
+        self.assertEqual((status, body['amount'], body['auto']['boot_tops']['value']), (200, {'human_male': {'glove_size': 70}}, 45))
         self.assertEqual(self.post_amount('glove_size', 10, race='dwarf_male')[0], 400)     # a race whose gloves have no target
         self.assertEqual(self.post_amount('glove_size', 101)[0], 400)
 
@@ -3419,8 +3439,8 @@ class LimbAmountTests(Phase3Case):
         self.assertEqual(self.post_amount('knee_size', 10, race='dwarf_male')[0], 400)      # a race whose torso has no knee cops
         # Approve freezes it into ready.json with the other Amounts
         base = {r: {g: (self.item()['auto_amount'][r][g] or {}).get('value', 0) for g in ('body', 'gloves', 'boots')} for r in RACES}
-        shown = base['human_male'] | {'glove_size': 0, 'boot_tops': 90, 'knee_size': 60}
-        self.assertEqual(self.approve_aligned('a', amount={'human_male': base['human_male'] | {'glove_size': 0, 'boot_tops': 90}, 'dwarf_male': base['dwarf_male']})[0], 400)
+        shown = base['human_male'] | {'glove_size': 0, 'boot_tops': 45, 'knee_size': 60}
+        self.assertEqual(self.approve_aligned('a', amount={'human_male': base['human_male'] | {'glove_size': 0, 'boot_tops': 45}, 'dwarf_male': base['dwarf_male']})[0], 400)
         status, body = self.approve_aligned('a', amount={'human_male': shown, 'dwarf_male': base['dwarf_male']})
         self.assertEqual(status, 200, body)
         ready = json.loads((self.root / 'models/a/ready.json').read_text())
@@ -3444,13 +3464,16 @@ class LimbAmountTests(Phase3Case):
         # a map without the human's morph groups (an old client) is refused; the dwarf may not send them
         base = {'human_male': {'body': 85, 'gloves': 50, 'boots': 75}, 'dwarf_male': {'body': 0, 'gloves': 0, 'boots': 0}}
         self.assertEqual(self.approve_aligned('a', amount=base)[0], 400)
-        shown = {'human_male': base['human_male'] | {'glove_size': 0, 'boot_tops': 90}, 'dwarf_male': base['dwarf_male']}
+        shown = {'human_male': base['human_male'] | {'glove_size': 0, 'boot_tops': 45}, 'dwarf_male': base['dwarf_male']}
         self.assertEqual(self.approve_aligned('a', amount={'human_male': shown['human_male'], 'dwarf_male': base['dwarf_male'] | {'glove_size': 5}})[0], 400)
         status, body = self.approve_aligned('a', amount={'human_male': shown['human_male'] | {'glove_size': 40}, 'dwarf_male': base['dwarf_male']})
         self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
         ready = json.loads((self.root / 'models/a/ready.json').read_text())
-        self.assertEqual(ready['races']['human_male']['amount'], {'body': 85, 'gloves': 50, 'boots': 75, 'glove_size': 40, 'boot_tops': 90})
+        self.assertEqual(ready['races']['human_male']['amount'], {'body': 85, 'gloves': 50, 'boots': 75, 'glove_size': 40, 'boot_tops': 45})
+        # the values are slider values; ready.json records each radial morph slider's gain (weight = value / 100 * gain, user 2026-12-06)
+        self.assertEqual(ready['races']['human_male']['amount_gain'], {'glove_size': 1, 'boot_tops': 2})
         self.assertEqual(ready['races']['dwarf_male']['amount'], {'body': 0, 'gloves': 0, 'boots': 0})
+        self.assertNotIn('amount_gain', ready['races']['dwarf_male'])
         data = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())
         self.assertEqual(data['amount'], {'human_male': {'glove_size': 40}})                # the moved slider is saved; the automatic ones stay auto
         card = lambda: next(c for c in self.get('/api/v2/state')[1]['tabs']['completed'] if c['name'] == 'a')    # noqa: E731
@@ -3464,7 +3487,7 @@ class LimbAmountTests(Phase3Case):
         self.write_decisions(older)
         dec = self.item()['decisions']
         groups = {'human_male': ('body', 'gloves', 'glove_size', 'boot_tops')}
-        auto = {'human_male': {'body': {'value': 85}, 'gloves': {'value': 50}, 'glove_size': None, 'boot_tops': {'value': 90}}}
+        auto = {'human_male': {'body': {'value': 85}, 'gloves': {'value': 50}, 'glove_size': None, 'boot_tops': {'value': 45}}}
         self.assertFalse(catalog._amount_changed(dec, 'armour', ['human_male'], auto, groups))
         dec['amount'] = {'human_male': {'boot_tops': 20}}
         self.assertTrue(catalog._amount_changed(dec, 'armour', ['human_male'], auto, groups))
@@ -3481,9 +3504,9 @@ class LimbAmountTests(Phase3Case):
             self.assertEqual(post(join='knee', source='own')[0], 200)
         item = super().item('o')
         self.assertEqual(item['amount_groups'], {'human_male': ['outfit', 'shoes', 'boot_tops'], 'dwarf_male': ['outfit', 'shoes']})
-        self.assertEqual(item['auto_amount']['human_male']['boot_tops']['value'], 90)
+        self.assertEqual(item['auto_amount']['human_male']['boot_tops']['value'], 45)
         rows = {r['slot']: r for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == 'o'}
-        self.assertEqual(rows['lower_leg.r']['amount_boot_tops'], 90)
+        self.assertEqual(rows['lower_leg.r']['amount_boot_tops'], 45)
         self.assertNotIn('amount_boot_tops', rows['foot.r'])
         # the ankle join and barefoot have no boot top: no slider
         self.assertEqual(post(join='ankle', source='own')[0], 200)

@@ -2961,6 +2961,120 @@ print(json.dumps(out))
         src = (HERE / 'layers.py').read_text(encoding='utf-8') + (HERE / 'shell_slots.py').read_text(encoding='utf-8')
         self.assertNotIn('allow_pickle=True', src)
 
+    def test_yaw_fix_on_synthetic_meshes(self):
+        """layers.yaw_fix (user 2026-12-06): a left-right symmetric garment mesh turned 6 degrees about the vertical axis is turned back to within 0.3
+        degrees (and then reads as symmetric: a second estimate is under the minimum), the same mesh untouched is left exactly as it is, a turn under
+        YAW_FIX_MIN_DEG is left, a turn whose gain is under YAW_FIX_MIN_GAIN is left, a one-sided mesh (no symmetry to find) is left, another module
+        kind is left, and the bare skin faces are not read (a skin-heavy module whose garment is yawed is still found)."""
+        code = r"""
+import json, sys, types
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+from shell_slots import Mesh
+gd = types.SimpleNamespace(fl=types.SimpleNamespace(mirror_plane=lambda race, body: (0.0, 1.0)), SKIN='skin')
+
+def box(c, s, n=10):
+    # a subdivided box (centre c, size s): n x n quads per side, outward winding
+    c, s = np.asarray(c, float), np.asarray(s, float)
+    V, F = [], []
+    for axis in range(3):
+        for sign in (-1, 1):
+            u, v = [a for a in range(3) if a != axis]
+            g = (np.arange(n + 1) / n - 0.5)
+            base = len(V)
+            for a in g:
+                for b in g:
+                    p = np.zeros(3)
+                    p[axis], p[u], p[v] = sign * 0.5, a, b
+                    V.append(c + p * s)
+            for i in range(n):
+                for j in range(n):
+                    q = [base + i * (n + 1) + j, base + (i + 1) * (n + 1) + j, base + (i + 1) * (n + 1) + j + 1, base + i * (n + 1) + j + 1]
+                    F += [(q[0], q[1], q[2]), (q[0], q[2], q[3])] if sign * ((axis + 1) % 3 == u) * 2 - 1 > -2 else []
+    return np.array(V), np.array(F)
+
+def cat(parts):
+    Vs, Fs, off = [], [], 0
+    for V, F in parts:
+        Vs.append(V); Fs.append(F + off); off += len(V)
+    return np.concatenate(Vs), np.concatenate(Fs)
+
+def mesh(parts, roles):
+    V, F = cat(parts)
+    role = np.concatenate([[r] * len(f) for (v, f), r in zip(parts, roles)])
+    return Mesh(V, F, role, 0, 'tripo')
+
+def turned(m, deg, about=(0.0, 0.0)):
+    c = np.array([about[0], about[1], 0.0])
+    t = np.radians(deg)
+    R = np.array([[np.cos(t), -np.sin(t), 0], [np.sin(t), np.cos(t), 0], [0, 0, 1]])
+    out = m.copy()
+    out.V = (m.V - c) @ R.T + c
+    return out
+
+# a symmetric torso: a wide flat chest, two shoulder blocks, a front plate and a back hump off the centre line (so a turn is visible)
+sym = lambda roles=('primary',) * 4: mesh([box((0, 0, 0.7), (0.5, 0.22, 0.6)), box((0.33, 0, 0.9), (0.2, 0.2, 0.2)), box((-0.33, 0, 0.9), (0.2, 0.2, 0.2)),
+                                             box((0, 0.14, 0.7), (0.3, 0.06, 0.3))], roles)
+out = {}
+base = sym()
+r0 = L.yaw_fix(base.copy(), None, 'x', gd, 'body_armor')
+out['sym'] = {k: r0[k] for k in ('applied', 'theta_deg')}
+m6 = turned(base, 6.0, (0.0, 0.05))
+V6 = m6.V.copy()
+r6 = L.yaw_fix(m6, None, 'x', gd, 'body_armor')
+out['rot6'] = {k: r6[k] for k in ('applied', 'theta_deg', 'score_before_mm', 'score_after_mm')}
+out['rot6_again'] = L.yaw_fix(m6, None, 'x', gd, 'body_armor')['applied']
+out['rot6_moved'] = bool(np.abs(m6.V - V6).max() > 1e-3)
+out['rot6_back_mm'] = float(np.abs(m6.V - base.V).max() * 1000)
+m1 = turned(base, 1.0)
+V1 = m1.V.copy()
+r1 = L.yaw_fix(m1, None, 'x', gd, 'body_armor')
+out['rot1'] = [r1['applied'], bool((m1.V == V1).all())]
+mg = turned(base, 6.0)
+Vg = mg.V.copy()
+L.YAW_FIX_MIN_GAIN = 0.95
+rg = L.yaw_fix(mg, None, 'x', gd, 'body_armor')
+L.YAW_FIX_MIN_GAIN = 0.15
+out['no_gain'] = [rg['applied'], bool((mg.V == Vg).all()), rg['reason']]
+one = mesh([box((0.3, 0.0, 0.7), (0.4, 0.2, 0.6)), box((0.45, 0.1, 1.0), (0.2, 0.3, 0.1))], ['primary', 'primary'])
+Vo = one.V.copy()
+ro = L.yaw_fix(one, None, 'x', gd, 'body_armor')
+out['one_sided'] = [ro['applied'], bool((one.V == Vo).all())]
+mk = turned(base, 6.0)
+Vk = mk.V.copy()
+rk = L.yaw_fix(mk, None, 'x', gd, 'right_gauntlet_boot')
+out['other_kind'] = [rk['applied'], bool((mk.V == Vk).all()), rk['reason']]
+# garment yawed 8 degrees, a big symmetric bare-skin block (the base parts) that is not: the garment's turn is still found
+skinny = mesh([box((0, 0, 0.7), (0.5, 0.22, 0.6)), box((0.33, 0, 0.9), (0.2, 0.2, 0.2)), box((-0.33, 0, 0.9), (0.2, 0.2, 0.2)), box((0, 0.14, 0.7), (0.3, 0.06, 0.3)),
+               box((0, 0, 0.5), (0.9, 0.9, 0.9), 14)], ['primary'] * 4 + ['skin'])
+G = np.concatenate([[True] * len(f) for f in [np.zeros(0)]]) if False else (skinny.role != 'skin')
+gm = skinny.copy()
+t = np.radians(8.0)
+R = np.array([[np.cos(t), -np.sin(t), 0], [np.sin(t), np.cos(t), 0], [0, 0, 1]])
+usedg = np.unique(gm.F[G])
+gm.V = skinny.V.copy()
+gm.V[usedg] = gm.V[usedg] @ R.T
+rs = L.yaw_fix(gm, None, 'x', gd, 'outfit')
+out['skin_ignored'] = [rs['applied'], rs['theta_deg'], rs['read']]
+print(json.dumps(out))
+"""
+        out = self.run_py(code)
+        self.assertFalse(out['sym']['applied'], out['sym'])
+        self.assertTrue(out['rot6']['applied'], out['rot6'])
+        self.assertAlmostEqual(out['rot6']['theta_deg'], -6.0, delta=0.3)
+        self.assertLess(out['rot6']['score_after_mm'], 0.5 * out['rot6']['score_before_mm'])
+        self.assertLess(out['rot6_back_mm'], 8.0, out)                 # back to where it was (the pivot is the mesh's own mean y, the turn about it)
+        self.assertFalse(out['rot6_again'], out)
+        self.assertEqual(out['rot1'], [False, True])
+        self.assertEqual(out['no_gain'][:2], [False, True], out['no_gain'])
+        self.assertIn('gain', out['no_gain'][2])
+        self.assertEqual(out['one_sided'], [False, True], out['one_sided'])
+        self.assertEqual(out['other_kind'][:2], [False, True])
+        self.assertTrue(out['skin_ignored'][0], out['skin_ignored'])
+        self.assertAlmostEqual(out['skin_ignored'][1], -8.0, delta=0.5)
+        self.assertEqual(out['skin_ignored'][2], 'garment')
+
 
 if __name__ == '__main__':
     if len(sys.argv) > 2 and sys.argv[1] == '--worker':

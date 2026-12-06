@@ -1005,6 +1005,23 @@ the knee slice point and then even some below that a little bit, maybe proportio
   builds were re-stamped (`restamp_baselines/2026-12-05_boot_lean.json`). A saved Boot tops value keeps its number and now moves more of the boot.
 - Tests: `tools/layers/test_limb_morphs.py` (fade below the ring, seam taper), `test_build.py::RealCodeTest::test_centre_limb_pieces_shin_lean`.
 
+### S as changed on 2026-12-06 (Boot tops: twice the range)
+
+User: the Boot tops slider "works fine, but it needs more range ... twice as much of an effect at a hundred percent". App-side only, no layer rebuild
+(`tools/layers/` untouched, so no build goes stale):
+
+- **Gain.** Slider value `v` (0..100) drives the morph weight `v / 100 * gain`; `catalog.MORPH_GAIN` = `web/amount_groups.js` `MORPH_GAIN` =
+  `{glove_size: 1, boot_tops: 2, knee_size: 1}` (`morphWeight(group, value)` is the one client conversion: `limbMorphs`, a donor shoe's
+  `amount_boot_tops` and `applyAmounts` in `aligned.js`). Boot tops 100 = weight 2, 50 = the old 100. Tooltip: "0 = as built, 50 = clear of the thigh
+  everywhere above the knee, 100 = twice that". Saved values are slider values and keep their number (they now do twice as much).
+- **Automatic value.** The inside curve is sampled along weight 0..1: `auto_amount.slot_auto(..., gain)` / `group_auto(..., gain)` divide the weight the
+  rule picks by the gain (rounded up to `ROUND_TO`; a curve that never gets there ends at 100 / gain = 50); `catalog.auto_amounts` passes
+  `MORPH_GAIN` for the group. `amount_boot_tops` in `GET /api/v2/layers` is a slider value too. The fit score still ignores the morph groups.
+- **ready.json.** `races.<race>.amount` keeps the SLIDER values; a race with radial morph groups also gets `races.<race>.amount_gain`
+  (`{glove_size: 1, boot_tops: 2}`, the groups of its `amount`): an exporter takes the morph weight as `value / 100 * gain` (no key = gain 1, old files).
+- Tests: `test_amount_groups.mjs` (the weight mapping), `test_phase3.py::AutoAmountTests::test_the_slot_rule_with_a_morph_gain`, `LimbAmountTests`
+  (auto 90 -> 45, `amount_gain` in ready.json).
+
 ## T. Knee size (user 2026-12-05)
 
 User: "for the separated armor, like the plate mail, for those ones, can we have a separate scale control for the knee bits? Because sometimes they

@@ -179,7 +179,7 @@ export function createViewer(container, { background = '#323944' } = {}) {
   const layers = new Map();         // compose(): key -> {url, root, tint, faces}
   const layerMorph = new Map();     // compose(): key -> weight 0..1
   const layerShoulders = new Map(); // compose(): key -> the `fill_shoulders` weight 0..1 (the Shoulders slider; absent = the `fill` weight)
-  const layerExtra = new Map();     // compose(): key -> {target name: weight 0..1} of a layer's other morph targets (`glove_size`, `boot_top`, `knee_cop`:
+  const layerExtra = new Map();     // compose(): key -> {target name: weight 0..1 (up to 2 for `boot_top`: amount_groups.js MORPH_GAIN)} of a layer's other morph targets (`glove_size`, `boot_top`, `knee_cop`:
                                     // tools/layers/limb_morphs.py; a target with no weight here stays at 0, the shape as built)
   let running = true;
   let observer = null;

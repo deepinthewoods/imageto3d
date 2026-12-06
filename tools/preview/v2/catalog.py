@@ -359,6 +359,9 @@ LEGACY_LIMBS = 'limbs'
 # (the body armour's torso layer, target `knee_cop`); 0 = as built, no automatic value; only while the shown torso has the target.
 GLOVE_SIZE_GROUP, BOOT_TOPS_GROUP, KNEE_SIZE_GROUP = 'glove_size', 'boot_tops', 'knee_size'
 MORPH_GROUPS = {GLOVE_SIZE_GROUP: 'glove_size', BOOT_TOPS_GROUP: 'boot_top', KNEE_SIZE_GROUP: 'knee_cop'}
+# Slider value 0..100 -> morph weight = value / 100 * gain (user 2026-12-06: Boot tops has twice the range, app-side, no layer rebuild: 100 = weight 2,
+# 50 = the old 100). Mirrors MORPH_GAIN in web/amount_groups.js; ready.json records it as `amount_gain` (values stay the SLIDER values).
+MORPH_GAIN = {GLOVE_SIZE_GROUP: 1, BOOT_TOPS_GROUP: 2, KNEE_SIZE_GROUP: 1}
 SLOT_GROUP = {'torso': 'body', 'lower_arm.l': 'gloves', 'lower_arm.r': 'gloves', 'lower_leg.l': 'boots', 'lower_leg.r': 'boots', 'outfit': 'outfit',
               # the glove pair bent onto the game hand (user 2026-12-01, `Fit glove hands`): the same Amount as the plain gloves
               'lower_arm_handfit.l': 'gloves', 'lower_arm_handfit.r': 'gloves',
@@ -787,7 +790,8 @@ def auto_amounts(info: dict, sets: dict | None = None) -> tuple[dict, dict]:
                 groups[group] = dict(BAREFOOT)
                 continue
             depth = auto_amount.BOOT_TOPS_DEPTH_MM if group == BOOT_TOPS_GROUP else None
-            entry = auto_amount.group_auto(shown[0], shown[1], depth=depth) if shown else None
+            # Boot tops: the curve is along morph weight 0..1, the slider has gain 2: the auto value is in slider units (MORPH_GAIN)
+            entry = auto_amount.group_auto(shown[0], shown[1], depth=depth, gain=MORPH_GAIN.get(group, 1)) if shown else None
             groups[group] = entry
             if group in MORPH_GROUPS:                # Glove size / Knee size have no automatic value, Boot tops its own curve: none is part of the fit score
                 continue

@@ -854,6 +854,8 @@ def _record(res, build_id, job, seconds, gpu_used, folder):
         metrics['hands'] = res['hands']
     if res.get('arm_fit'):                                           # an outfit's arm fit (geodiv.fit_outfit_arms): per side angles, stretches, hand offsets
         metrics['arm_fit'] = res['arm_fit']
+    if res.get('yaw_fix'):                                           # a body armour / outfit module's yaw fix (layers.yaw_fix, user 2026-12-06): applied, turn, symmetry before / after
+        metrics['yaw_fix'] = res['yaw_fix']
     extra = {}
     if res.get('mirror'):                                            # the unit's Mirror choice (user 2026-11-29) and what the cut did
         metrics['mirror'] = res['mirror']
