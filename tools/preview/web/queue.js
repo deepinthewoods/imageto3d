@@ -194,6 +194,9 @@ export function mountQueue(container) {
       h('strong', { text: 'Queue' }),
       ...Object.entries(totals).filter(([, n]) => n).map(([state, n]) => badge(`${state} ${n}`, TONE[state] || '')),
       workers ? h('span', { class: 'q-workers', text: `workers ${workers.running ?? 0}/${workers.limit ?? '?'} · ${workers.present ? 'you are at the PC' : 'away'}` }) : null,
+      // layer builds on Colab (tools/layers/COLAB.md): shown while the setting layer_location is colab / auto
+      workers?.colab && workers.colab.location && workers.colab.location !== 'local'
+        ? h('span', { class: 'q-workers', title: workers.colab.why || '', text: `Colab ${workers.colab.running ?? 0}/${workers.colab.limit ?? '?'} (${workers.colab.location}${workers.colab.ready ? '' : `: waiting, ${workers.colab.why || 'not ready'}`})` }) : null,
       cut ? h('span', { class: 'q-page', text: cut }) : null].filter(Boolean));     // (a null child would be drawn as the text "null")
     table.replaceChildren(...(tasks.length ? tasks.map(row) : [h('div', { class: 'queue-empty', text: 'No tasks in the last 24 hours.' })]));
   }

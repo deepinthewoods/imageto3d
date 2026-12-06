@@ -15,6 +15,8 @@
     owner_refusal(root, job, record, patterns)                             the worker's dispatch check of a job's recorded owner (I.10)
 
     add_excludes(root, ids) / remove_excludes(root, lines)                 the exact `!<id>` lines of a trashed set (DESIGN.md section 7)
+    mark_views_only / clear_views_only / read_views_only / views_only_of   "Approve (views only)": a set whose views are made but that is not
+                                                                           converted yet (user 2026-12-05; section "views-only sets" below)
 
 Nothing here ever reorders an existing line, and the only lines ever removed are the exact `!<id>` excludes a set's trash added itself
 (`remove_excludes`, on its Restore); `add_sets` only appends (atomic replace of the whole file). It never writes a wildcard
@@ -381,6 +383,26 @@ def _register(root, set_ids: list[str], families: dict[str, str], data: dict) ->
         guard.write_atomic(namespace_path(root), (json.dumps({'sets': sets, 'families': fams}, indent=1, sort_keys=True) + '\n').encode('utf-8'))
 
 
+def _family_lines(set_id: str, family: list[str], namespace: dict, independent: set, claims: dict) -> tuple[list[str], list[dict], dict]:
+    """The lines add_sets writes for one set: ([set id + the family ids it may own], [{id, reason}] of the family ids it must not, {family id:
+    set id} of the ones it owns). A family id that is an independent set of its own, another set's recorded family id or an id existing work
+    already uses without being provably this set's (claim_problem) is skipped. Shared by add_sets and the views-only marker (mark_views_only),
+    so both always name exactly the same ids."""
+    lines, skipped, owned = [set_id], [], {}
+    for fid in family[1:]:
+        owner = namespace['families'].get(fid)
+        if fid in independent or (owner and owner != set_id):
+            reason = f'{fid} is ' + (f'a family id of {owner}' if owner and owner != set_id else 'a set of its own')
+        else:
+            reason = claim_problem(set_id, fid, namespace['families'], claims[fid])
+        if reason:
+            skipped.append({'id': fid, 'reason': reason})
+            continue
+        lines.append(fid)
+        owned[fid] = set_id
+    return lines, skipped, owned
+
+
 def add_sets(root, set_ids, extra=()) -> dict:
     """Append the exact family ids (`family_ids`) of every set, plus the exact ids in `extra` (e.g. the prefix of a staged job of the set),
     never a wildcard. Under the file lock; an exact line already present (stripped) is not added again. A set an existing `!` exclude matches
@@ -405,18 +427,10 @@ def add_sets(root, set_ids, extra=()) -> dict:
         claims = id_claims(root, {fid for family in families.values() for fid in family} | set(extra))
         wanted, skipped, owned = {}, {}, {}
         for set_id in ids:
-            lines = [set_id]
-            for fid in families[set_id][1:]:
-                owner = namespace['families'].get(fid)
-                if fid in independent or (owner and owner != set_id):
-                    reason = f'{fid} is ' + (f'a family id of {owner}' if owner and owner != set_id else 'a set of its own')
-                else:
-                    reason = claim_problem(set_id, fid, namespace['families'], claims[fid])
-                if reason:
-                    skipped.setdefault(set_id, []).append({'id': fid, 'reason': reason})
-                    continue
-                lines.append(fid)
-                owned[fid] = set_id
+            lines, skips, mine = _family_lines(set_id, families[set_id], namespace, independent, claims)
+            if skips:
+                skipped.setdefault(set_id, []).extend(skips)
+            owned.update(mine)
             wanted[set_id] = lines
         kept_extra = []
         for line in extra:                                  # the exact prefix of a staged job of the set (release): the same ownership rule
@@ -536,6 +550,128 @@ def remove_excludes(root, lines) -> list[str]:
         if removed:
             guard.write_atomic(path, b''.join(kept))
     return removed
+
+
+# -------------------------------------------------------------------------------------------- views-only sets (user request 2026-12-05)
+# "I want to generate a bunch of multi-views but not convert them to 3D yet." An Approve (views only) lands the set in approved/ exactly like an
+# Approve (claim, other races' fronts, all four views: nothing in the supervisor or the view runner reads the convert list) but never adds it to
+# the convert list. What keeps the convert worker off its jobs is the list itself, not a flag the worker would have to learn about: the exact
+# `!<id>` exclude lines of the set's family ids (the ones add_sets would have written; an exclude wins over any allow pattern, so a wildcard
+# such as `noble_outfit_*` cannot start the conversion either, and every reader of the list (worker, Colab manager, run estimate) already
+# honours it). The record of the choice is `.codex_jobs/_app/views_only.json` = {"version": 1, "sets": {S: {"time", "excludes": [the exclude
+# lines THIS marker added]}}}: it makes the Approved tab say "views only - Release to convert", and it owns exactly those lines, so Release
+# (clear_views_only) takes them out again and never touches an exclude the user wrote. Unreadable record: writers refuse (fail closed),
+# readers show nothing; the exclude lines keep protecting the set either way.
+
+VIEWS_ONLY_REASON = 'views only - Release to convert'
+
+
+class ViewsOnlyUnreadable(ValueError):
+    """views_only.json exists but is not {"sets": {set: {"excludes": [exclude lines]}}}: nothing is marked or cleared until it is repaired."""
+
+
+def views_only_path(root) -> Path:
+    return Path(root) / guard.APP / 'views_only.json'
+
+
+def _views_only_sets(raw) -> dict | None:
+    """The validated `sets` map of a views_only.json document, or None when it does not have the shape."""
+    sets = raw.get('sets') if isinstance(raw, dict) else None
+    if not isinstance(sets, dict):
+        return None
+    out = {}
+    for name, rec in sets.items():
+        if not isinstance(name, str) or not NAME.fullmatch(name) or not isinstance(rec, dict):
+            return None
+        lines = rec.get('excludes', [])
+        if not isinstance(lines, list) or not all(_exclude_line(line) for line in lines):
+            return None
+        out[name] = {'time': str(rec.get('time') or ''), 'excludes': list(lines)}
+    return out
+
+
+def read_views_only(root) -> dict[str, dict]:
+    """{set: {time, excludes}} of the views-only sets (empty when absent or unreadable: display only; writers use read_views_only_strict)."""
+    try:
+        return _views_only_sets(json.loads(views_only_path(root).read_text(encoding='utf-8-sig'))) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def read_views_only_strict(root) -> dict[str, dict]:
+    """For a WRITER: {} when the file does not exist; ViewsOnlyUnreadable when it exists but cannot be read or has the wrong shape."""
+    path = views_only_path(root)
+    try:
+        text = path.read_text(encoding='utf-8-sig')
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ViewsOnlyUnreadable(f'{path.name} cannot be read ({type(exc).__name__}: {exc}); nothing is marked until it is repaired') from None
+    try:
+        sets = _views_only_sets(json.loads(text))
+    except ValueError:
+        sets = None
+    if sets is None:
+        raise ViewsOnlyUnreadable(f'{path.name} does not hold {{"sets": {{set: {{"excludes": [...]}}}}}}; nothing is marked until it is repaired')
+    return sets
+
+
+def _write_views_only(root, sets: dict[str, dict]) -> None:
+    guard.write_atomic(views_only_path(root), (json.dumps({'version': 1, 'sets': sets}, indent=1, sort_keys=True) + '\n').encode('utf-8'))
+
+
+def is_views_only(root, set_id: str) -> bool:
+    return set_id in read_views_only(root)
+
+
+def views_only_of(prefix: str, marked, suffixes: list[str]) -> str | None:
+    """The views-only set a job set id (`S`, `S_<race>`, `S_gnome`) belongs to, else None. `marked` = the set ids of read_views_only."""
+    if prefix in marked:
+        return prefix
+    for name in marked:
+        if prefix.startswith(name + '_') and prefix[len(name) + 1:] in suffixes:
+            return name
+    return None
+
+
+def mark_views_only(root, set_id: str) -> dict:
+    """Approve (views only) of `set_id`: write the exact `!<id>` excludes of its family ids (the ids add_sets would have written; the ones that
+    are not already in the file) and record them in views_only.json. Idempotent (a second call adds nothing). The set is registered in
+    set_namespace.json like an approval does. Call it BEFORE the set lands in approved/ (a failure then refuses the approval; clear_views_only
+    undoes it when the move fails). Raises NamespaceUnreadable / ViewsOnlyUnreadable (nothing written) or ValueError for a bad id.
+    Returns {"set", "excludes": [lines owned by the marker], "added": [lines this call added], "present": [lines that were there already]}."""
+    if not isinstance(set_id, str) or not NAME.fullmatch(set_id):
+        raise ValueError(f'invalid set id: {set_id!r}')
+    races = base_races(root)
+    with guard.os_lock(lock_path(root)):
+        namespace = read_namespace_strict(root)            # raises before anything is written
+        marked = read_views_only_strict(root)
+        independent = _folders(root, CONCEPT_STAGES) | set(namespace['sets'])
+        family = family_ids(root, set_id, races)
+        lines, _skipped, owned = _family_lines(set_id, family, namespace, independent, id_claims(root, family))
+        wanted = exclude_lines(lines)
+        have = lines_present(root, wanted)
+        prior = marked.get(set_id) or {'time': '', 'excludes': []}
+        mine = list(prior['excludes']) + [line for line in wanted if line not in have and line not in prior['excludes']]
+        marked[set_id] = {'time': prior['time'] or guard.now(), 'excludes': mine}
+        _write_views_only(root, marked)                   # the record first: the lines are only ever written for a recorded owner
+        _register(root, [set_id], owned, namespace)
+        added = add_excludes(root, [line[1:] for line in wanted])['added']
+    return {'set': set_id, 'excludes': mine, 'added': added, 'present': [line for line in wanted if line in have]}
+
+
+def clear_views_only(root, set_id: str) -> dict:
+    """End the views-only state of `set_id` (Release, Unapprove, a normal Approve): remove exactly the exclude lines the marker added, then the
+    record. {"was": bool, "removed": [lines]}; nothing to do (was False) when the set is not marked. Raises ViewsOnlyUnreadable."""
+    with guard.os_lock(lock_path(root)):
+        marked = read_views_only_strict(root)
+        record = marked.get(set_id)
+        if record is None:
+            return {'was': False, 'removed': []}
+        removed = remove_excludes(root, record['excludes']) if record['excludes'] else []     # (the lines first: a crash leaves a record only)
+        marked.pop(set_id)
+        _write_views_only(root, marked)
+    return {'was': True, 'removed': removed}
 
 
 # ---------------------------------------------------------------------------------------------------------------------- staged jobs
@@ -743,15 +879,21 @@ def eligible_jobs(root, max_tries: int = MAX_TRIES) -> list[dict]:
 def held_jobs(root) -> list[dict]:
     """Staged jobs the worker ignores: set not in the convert list ("held: not in the convert list"), excluded by a `!` pattern, or listed
     but refused by the worker's owner check (reason "owner", `detail` = why; I.10).
-    [{job, stage, set, state, modules_left, reason: "unlisted"|"excluded"|"owner", exclude: [...], detail?}]; Release = `add_sets(root,
+    [{job, stage, set, state, modules_left, reason: "unlisted"|"excluded"|"owner"|"views_only", exclude: [...], detail?, views_only?}]; Release = `add_sets(root,
     [set])` (for `excluded` that does not help: the exclude line has to go; for `owner` the job record or the namespace has to be fixed)."""
     pats = patterns(root)
     jobs = staged_jobs(root)
     refused = _owner_refusals(root, jobs, pats)
+    marked = read_views_only(root)
+    suffixes = family_suffixes(base_races(root)) if marked else []
     out = []
     for job in jobs:
         info = status(job['set'], pats)
         if info['state'] != 'listed':
+            held_set = views_only_of(job['set'], marked, suffixes) if marked else None
+            if held_set:      # "Approve (views only)": held on purpose, Release converts it
+                out.append({**job, 'reason': 'views_only', 'exclude': info['exclude'], 'views_only': held_set})
+                continue
             out.append({**job, 'reason': info['state'], 'exclude': info['exclude']})
         elif job['job'] in refused:
             out.append({**job, 'reason': 'owner', 'exclude': [], 'detail': refused[job['job']]})

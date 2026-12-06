@@ -156,6 +156,7 @@ def load_shell(mod, body, rig, lv=None):
     role = np.array(role, '<U10')
     nF = len(surf.Tw)
     part = np.full(nF, -1, np.int64)
+    cop = np.zeros(nF, np.int8)                                       # 1 / 2: the face's raw body part is knee_cop.r / knee_cop.l (limb_morphs.knee_cop_faces)
     cz_path = mod / 'reduced' / f'lod_error_{lv}_colors.npz'
     info = {'labelled_faces': int(nF), 'source_lod': lv}
     if cz_path.is_file():
@@ -165,6 +166,9 @@ def load_shell(mod, body, rig, lv=None):
             lut = np.array([body.part_names.index(n) if n in body.part_names else -1 for n in pn] + [-1])
             bp = np.asarray(cz['body_part_glb_order'], np.int64)
             part = lut[np.where((bp >= 0) & (bp < len(pn)), bp, len(pn))]
+            for k, side in enumerate('rl', 1):                       # a plate set with knee cops (AGENTS.md; the base's knee band is the part
+                if f'knee_cop.{side}' in pn:                         # knee_cop.<side>, which the game body does not have): kept for the Knee size morph
+                    cop[bp == pn.index(f'knee_cop.{side}')] = k
     rec = json.loads((mod / 'fit' / 'align.json').read_text(encoding='utf-8-sig'))
     field = ab.Field.from_record(rec, body, rig, wearable=True)
     V = field(surf.U)
@@ -177,6 +181,7 @@ def load_shell(mod, body, rig, lv=None):
     px, src = outfit_mirror.plane_review(man)
     m.pre = np.asarray(surf.U, np.float64)
     m.part_raw = part[ok].copy()
+    m.knee_cop = cop[ok]
     m.pre_plane = float(bf.tf.world_from_base(bf.tf.base_from_review(np.array([[px, 0., 0.]]), surf.fit), body.H, body.o)[0, 0])
     m.pre_height = float(body.H) / float(surf.fit['scale'])
     info['mirror_plane'] = {'x_review': round(px, 6), 'source': src, 'left_sign_review': outfit_mirror.left_sign_review(man)}

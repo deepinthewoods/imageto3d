@@ -1159,6 +1159,12 @@ def edited_wearable(module_dir, work, lv):
             lz = {k: z[k] for k in z.files}
         with np.load(prep, allow_pickle=False) as z:
             hv, hf = z['v'].astype(np.float64), z['f'].astype(np.int64)
+            hp_parent = z['remove_parent'].astype(np.int64) if 'remove_parent' in z.files else None
+        if hp_parent is not None:           # `remove` paint (label_edits.remove_from_prep): the shadow's high-poly mesh lost faces and got
+            n_before = len(lz['label'])     # fill faces; the module's per-face label arrays follow by the parent face
+            lz = {k: (a[hp_parent] if a.ndim >= 1 and len(a) == n_before and k not in ('part_names', 'source_names') else a) for k, a in lz.items()}
+            if len(lz['label']) != len(hf):
+                raise ValueError(f'wearcut/labels.npz has {len(lz["label"])} faces, the shadow prep {len(hf)}')
         override = label_edits.make_override(edits_file, log=lambda *a, **k: say(' '.join(str(x) for x in a)))
         res = override({'v': hv, 'f': hf, 'lab': lz['label'].astype(np.int64), 'pal': pal, 'out_dir': work / 'wearcut'})
         lz['label'] = np.asarray(res['lab']).astype(np.int8)

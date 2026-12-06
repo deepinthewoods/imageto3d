@@ -326,6 +326,10 @@
     "modules": ["body_armor", "right_gauntlet_boot"],
     "note": "Opt-in label passes over the high-poly garment labels (feature_hooks.py, 2026-10-25), chosen per set id: 'studs' keeps round studs/rivets in the tertiary colour (feature_labels.py), 'rings:secondary' paints chain-mail ring tubes primary and their centres secondary from the geometric relief (ring_labels.py), 'rings:void:auto' removes the centres above the waist so the wearable gets real gaps. convert_job.py / relabel_module.py read the set's entry (a job record's own feature_labels and --feature-labels override it) and pass --feature-labels to reduce_model.py (cut wearable + labelled levels) and segment_first.py (rigid pieces); rewear.py / apply_feature_labels.py apply it to modules that were already converted. Only the listed modules take it. Remove a set's line to switch the pass off for new conversions."
   },
+  "hem_rules": {
+    "enabled": true,
+    "note": "user decision 2026-12-04 (hem_rules.py, run by reduce_model.py right after the off-body and hem-riser rules of face_labels.py, on every labelled LOD of a NEW reduction): a face the off_body or riser rule made garment whose own texture clearly reads skin (garment vote share < skin_share, confidence > skin_conf) goes back to base when it is off_body or meets the skin at a fold flatter than spike_fold degrees (a spike), rule-made garment more than orphan_hops faces from garment the rules did not make is dropped, and an outfit's anatomical-left foot (foot.l, a bare anchor) is base in the labelled LOD (the wearable still mirrors the right shoe there). Validated on 35 user-painted units: 238 faces fixed / 29 wrong. Recorded in manifest hem_rules and levels.<lv>.material.hem_rules. enabled false (or reduce_model.py --no-hem-rules) = labels exactly as before. Optional keys (defaults in hem_rules.DEFAULTS): anchor_foot, veto, skin_share 0.05, skin_conf 0.8, spike_fold 45, rounds 3, orphan_hops 5. Existing reductions are never relabelled; the 3D dialog's Clean hems proposes the same changes for them as label edits."
+  },
   "colour_lod": {
     "enabled": true,
     "levels": ["0p8c", "0p4c", "0p2c", "0p1c"],

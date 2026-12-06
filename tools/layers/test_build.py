@@ -85,9 +85,11 @@ class StubLayers:
         self.shoes = None                  # layers.pick_shoes of an outfit
         self.hand_fit = None               # a gauntlet module's geodiv.fit_glove_hand notes
         self.foot_fit = None               # ... and its geodiv.fit_boot_foot notes
+        self.hands = None                  # an outfit's hand joins (layers.pick_hands + pieces, user 2026-12-03)
+        self.arm_fit = None                # ... and its arm fit (geodiv.fit_outfit_arms)
         self.inside = None                 # every slot's layers.inside_curve metric (user 2026-12-02), None = a layer code without it
         self.shoulders = None              # the shoulder split of the FIRST expected slot (user 2026-12-03): {'region': stats, 'inside': metric}
-        self.bare = ('head', 'torso', 'lower_arm.l', 'lower_arm.r')
+        self.bare = ('head', 'torso', 'lower_arm.l', 'lower_arm.r', 'hand.l', 'hand.r')    # (contract 3: the game hands)
         self.skipped = {}
         self.hook = None
         self.delay = 0.0
@@ -124,6 +126,10 @@ class StubLayers:
             res['hand_fit'] = self.hand_fit
         if self.foot_fit is not None:
             res['foot_fit'] = self.foot_fit
+        if self.hands is not None:
+            res['hands'] = self.hands
+        if self.arm_fit is not None:
+            res['arm_fit'] = self.arm_fit
         if isinstance(mirror, dict):
             res['mirror'] = {'side': mirror['side'], 'snap': mirror['snap'], 'notes': {'open_edges': 0},
                              'hand_join': (mirror.get('hand_join') or 'wrist') if mirror['side'] == 'left' else None}   # (what layers.module_layers records)
@@ -437,7 +443,7 @@ class PublishTest(Base):
         r = build.build_bare('human_male', self.out / 'bare', gpu=False)
         self.assertEqual(r['status'], 'ok', r.get('error'))
         self.assertTrue(r['build_id'].startswith('bare-'))
-        self.assertEqual(sorted(r['slots']), ['head', 'lower_arm.l', 'lower_arm.r', 'torso'])  # bare layers have no 'fill' morph and need none
+        self.assertEqual(sorted(r['slots']), ['hand.l', 'hand.r', 'head', 'lower_arm.l', 'lower_arm.r', 'torso'])  # bare layers have no 'fill' morph and need none
         self.assertTrue((self.out / 'bare' / 'current_bare.json').is_file())
         self.assertEqual(build.build_bare('human_male', self.out / 'bare', gpu=False)['status'], 'current')
         write_body(self.bases / 'human_male.npz', salt='new body')
@@ -547,10 +553,11 @@ class RequiredSlotsTest(Base):
     def test_required_slots_come_from_the_game_body(self):
         self.assertEqual(build.required_slots('right_gauntlet_boot', 'human_male'), ['lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r'])
         self.assertEqual(build.required_slots('right_gauntlet_boot', 'gnome_female'), ['lower_arm.l', 'lower_arm.r'])
-        self.assertEqual(build.required_slots('bare', 'gnome_female'), ['head', 'torso', 'lower_arm.l', 'lower_arm.r'])
+        self.assertEqual(build.required_slots('bare', 'gnome_female'), ['head', 'torso', 'lower_arm.l', 'lower_arm.r', 'hand.l', 'hand.r'])
+        self.assertEqual(build.required_slots('bare', 'gnome_female', contract=2), ['head', 'torso', 'lower_arm.l', 'lower_arm.r'])   # before the hand joins
         self.assertEqual((build.required_slots('outfit', 'gnome_female'), build.required_slots('body_armor', 'x')), (['outfit'], ['torso']))
         write_body(self.bases / 'gnome_female.npz', legs=True, compressed=True)                 # the stdlib reader also reads a compressed npz
-        self.assertEqual(build.required_slots('bare', 'gnome_female')[-4:], ['lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r'])
+        self.assertEqual(build.required_slots('bare', 'gnome_female')[-6:], ['lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r', 'hand.l', 'hand.r'])
         self.assertEqual(build.required_slots('bare', 'gnome_female', contract=1)[-2:], ['lower_leg.l', 'lower_leg.r'])   # builds before the feet
         for bad in (('nope', 'human_male'), ('bare', 'Bad Race'), ('bare', 'elf_female')):
             with self.assertRaises(ValueError):
@@ -649,7 +656,7 @@ class GloveHandFitTest(Base):
     def test_build_with_the_pair_validates_and_records_the_fit(self):
         r = self.build()
         self.assertEqual(r['status'], 'ok', r.get('error'))
-        self.assertEqual((r['contract'], r['required'], r['optional']), (2, self.stub.expected, sorted(HANDFIT)))
+        self.assertEqual((r['contract'], r['required'], r['optional']), (build.CONTRACT, self.stub.expected, sorted(HANDFIT)))
         self.assertEqual(sorted(r['slots']), sorted(self.stub.expected + HANDFIT))
         self.assertEqual(r['metrics']['hand_fit'], HAND_FIT_OK)
         self.assertEqual(r['metrics']['mirrored_from_right'], ['lower_arm.l', 'lower_arm_handfit.l', 'lower_leg.l'])
@@ -738,7 +745,7 @@ class BootFootFitTest(Base):
     def test_build_with_the_pair_validates_and_records_the_fit(self):
         r = self.build()
         self.assertEqual(r['status'], 'ok', r.get('error'))
-        self.assertEqual((r['contract'], r['required'], r['optional']), (2, self.stub.expected, sorted(FOOTFIT)))
+        self.assertEqual((r['contract'], r['required'], r['optional']), (build.CONTRACT, self.stub.expected, sorted(FOOTFIT)))
         self.assertEqual(sorted(r['slots']), sorted(self.stub.expected + FOOTFIT))
         self.assertEqual(r['metrics']['foot_fit'], FOOT_FIT_OK)
         self.assertNotIn('hand_fit', r['metrics'])
@@ -818,16 +825,17 @@ class OutfitShoesTest(Base):
         self.assertEqual(build.optional_slots('right_gauntlet_boot', 'gnome_female'), HANDFIT)
         self.assertEqual(build.optional_slots('right_gauntlet_boot', 'human_male', contract=1), [])
         self.assertEqual(build.optional_slots('body_armor', 'human_male'), [])
-        self.assertEqual(build.required_slots('bare', 'human_male'), ['head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r'])
+        self.assertEqual(build.required_slots('bare', 'human_male'), ['head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r', 'hand.l', 'hand.r'])
+        self.assertEqual(build.required_slots('bare', 'human_male', contract=2), ['head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r'])
         self.assertEqual(build.body_foot_sides('human_male'), ('l', 'r'))
         self.assertEqual(build.body_foot_sides('gnome_female'), ())
         with self.assertRaises(ValueError):
-            build.required_slots('outfit', 'human_male', contract=3)
+            build.required_slots('outfit', 'human_male', contract=4)
 
     def test_both_joins_and_the_mirrored_shoes_are_published(self):
         r = self.build()
         self.assertEqual(r['status'], 'ok', r.get('error'))
-        self.assertEqual((r['contract'], r['required'], r['optional']), (2, ['outfit'] + ABOVE, sorted(SHOE_SLOTS)))
+        self.assertEqual((r['contract'], r['required'], r['optional']), (build.CONTRACT, ['outfit'] + ABOVE, sorted(SHOE_SLOTS)))
         self.assertEqual(sorted(r['slots']), sorted(['outfit'] + ABOVE + SHOE_SLOTS))
         self.assertEqual(r['metrics']['mirrored_from_right'], ['foot.l', 'lower_leg.l'])      # the left shoes are the mirrored right ones
         self.assertEqual(r['metrics']['shoes'], PICK)                                        # the default choice + its evidence, for the UI
@@ -898,13 +906,80 @@ class OutfitShoesTest(Base):
         self.assertTrue(build.validate_build(d, expect={'kind': 'body_armor'}))
 
     def test_bare_layers_with_feet(self):
-        self.stub.bare = ('head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r')
+        self.stub.bare = ('head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'hand.l', 'hand.r', 'foot.l', 'foot.r')
         r = build.build_bare('human_male', self.out / 'bare', gpu=False)
-        self.assertEqual((r['status'], r['contract'], sorted(r['slots'])), ('ok', 2, sorted(self.stub.bare)), r.get('error'))
-        self.stub.bare = self.stub.bare[:6]                                                    # the feet are part of the contract now
+        self.assertEqual((r['status'], r['contract'], sorted(r['slots'])), ('ok', build.CONTRACT, sorted(self.stub.bare)), r.get('error'))
+        self.stub.bare = self.stub.bare[:8]                                                    # the feet are part of the contract now
         r2 = build.build_bare('human_male', self.out / 'bare2', gpu=False)
         self.assertEqual(r2['status'], 'failed')
         self.assertIn('foot', r2['error'])
+
+
+ARM_END = ['forearm_gen.r', 'forearm_gen.l', 'hand_gen.r', 'hand_gen.l']
+HANDS = {'active': True, 'join': 'wrist', 'reason': 'garment on the forearms (stub)', 'pieces': {k: 'built' for k in ARM_END}}
+
+
+def write_arm_body(path, legs=True):
+    """A game body cache WITH upper arms (arm_stretch.l/.r): the outfit hand joins need the whole arm."""
+    names = BODY_PARTS + ('arm_stretch.l', 'arm_stretch.r')
+    part = np.array([0, 1, 2, 3, 4, 5] + ([6, 7, 8, 9] if legs else []) + [10, 11], dtype=np.int64)
+    with open(path, 'wb') as f:
+        np.savez(f, part=part, part_names=np.array(names))
+
+
+class HandJoinsTest(Base):
+    """The outfit hand joins (user 2026-12-03, contract 3): the generated arm ends forearm_gen.r/.l and hand_gen.r/.l are OPTIONAL slots of an
+    outfit on a body with whole arms, each on its own (no pair rule: a long sleeve leaves one forearm with nothing of its own); the bare layers
+    gain hand.l/.r; contract 2 builds stay valid."""
+
+    def setUp(self):
+        super().setUp()
+        write_arm_body(self.bases / 'human_male.npz')
+        self.mod = make_module(self.tmp / 'o', kind='outfit')
+        self.stub.module, self.stub.expected, self.stub.optional, self.stub.shoes = 'outfit', ['outfit'] + ABOVE, list(SHOE_SLOTS) + ARM_END, dict(PICK)
+        self.stub.hands = dict(HANDS)
+        self.stub.arm_fit = {'status': 'ok', 'sides': {'r': {'status': 'ok', 'hand_offset_mm': {'before': 40.0, 'after': 0.1}}}}
+
+    def test_contract_lists(self):
+        self.assertEqual(sorted(build.optional_slots('outfit', 'human_male')), sorted(SHOE_SLOTS + ARM_END))
+        self.assertEqual(sorted(build.optional_slots('outfit', 'human_male', contract=2)), sorted(SHOE_SLOTS))
+        self.assertEqual(build.optional_slots('outfit', 'gnome_female'), [])                  # (the stub gnome body has no upper arms)
+        self.assertEqual(build.body_arm_sides('human_male'), ('l', 'r'))
+        self.assertEqual(build.body_arm_sides('gnome_female'), ())
+        self.assertEqual(build.required_slots('bare', 'human_male')[-2:], ['hand.l', 'hand.r'])
+
+    def test_the_arm_ends_are_published_with_the_metrics(self):
+        r = self.build()
+        self.assertEqual(r['status'], 'ok', r.get('error'))
+        self.assertEqual((r['contract'], r['optional']), (3, sorted(SHOE_SLOTS + ARM_END)))
+        self.assertEqual(r['metrics']['mirrored_from_right'], ['foot.l', 'lower_leg.l'])      # the arm ends are each side's own: never mirrored
+        self.assertEqual((r['metrics']['hands'], r['metrics']['arm_fit']), (HANDS, self.stub.arm_fit))
+        self.assertEqual(build.validate_build(self.out / r['build_id']), [])
+
+    def test_one_forearm_without_its_twin_publishes(self):
+        self.stub.skipped = {'forearm_gen.r': 'no garment in this slot'}
+        r = self.build()
+        self.assertEqual(r['status'], 'ok', r.get('error'))
+        self.assertEqual(r['optional'], sorted(SHOE_SLOTS + ['forearm_gen.l', 'hand_gen.l', 'hand_gen.r']))
+        d = self.out / r['build_id']
+        self.assertEqual(build.validate_build(d), [])
+        rec = json.loads((d / 'build.json').read_text(encoding='utf-8'))
+        self.assertTrue(build.contract_problems(dict(rec, contract=2)))                      # contract 2 has no arm ends
+        self.assertTrue(build.contract_problems(dict(rec, optional=rec['optional'] + ['hand.r'])))   # the bare hands are no module slot
+
+    def test_bare_layers_with_hands(self):
+        self.stub.bare = ('head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r', 'hand.l', 'hand.r')
+        r = build.build_bare('human_male', self.out / 'bare', gpu=False)
+        self.assertEqual((r['status'], r['contract']), ('ok', 3), r.get('error'))
+        d = self.out / 'bare' / r['build_id']
+        rec = json.loads((d / 'build.json').read_text(encoding='utf-8'))
+        old = dict(rec, contract=2, required=[k for k in rec['required'] if not k.startswith('hand.')])
+        old['slots'] = {k: v for k, v in rec['slots'].items() if not k.startswith('hand.')}
+        self.assertEqual(build.contract_problems(old), [])                                     # a contract-2 bare build stays valid
+        self.stub.bare = self.stub.bare[:8]
+        r2 = build.build_bare('human_male', self.out / 'bare2', gpu=False)
+        self.assertEqual(r2['status'], 'failed')
+        self.assertIn('hand', r2['error'])
 
 
 class RecoveryTest(Base):
@@ -1476,6 +1551,169 @@ print(json.dumps({'res': res, 'none': none}))
         self.assertEqual(res['p90_mm'][-1], 0.0)                                                              # Amount 100: none inside
         self.assertAlmostEqual(res['garment_cm2'], 4 * np.pi * 25 ** 2 * 0.75, delta=4 * np.pi * 25 ** 2 * 0.1)   # (3/4 of the faces)
 
+    def test_arm_fit_on_a_synthetic_arm(self):
+        """geodiv.fit_outfit_arms on a synthetic T-posed body (a tube from hand to hand: torso, upper arms, forearms, hands): the generated right
+        arm is turned 15 degrees down about the shoulder and 10 % short. After the fit the generated hand's area centre is on the game hand's (and
+        the elbow on the game elbow), the torso away from the shoulder and the whole left arm (already in place) keep their exact coordinates, and
+        no face turns over."""
+        code = r'''
+import json, sys, types
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import geodiv as gd
+from shell_slots import Mesh
+names = ['spine_01.x', 'arm_stretch.r', 'forearm_stretch.r', 'hand.r', 'arm_stretch.l', 'forearm_stretch.l', 'hand.l']
+xs = np.linspace(-0.9, 0.9, 73)                       # 25 mm rings
+k = 12
+ang = np.linspace(0, 2 * np.pi, k, endpoint=False)
+V = np.concatenate([np.stack([np.full(k, x), 0.05 * np.cos(ang), 1.4 + 0.05 * np.sin(ang)], 1) for x in xs])
+F = []
+for i in range(len(xs) - 1):
+    for j in range(k):
+        a, b, c, d = i * k + j, i * k + (j + 1) % k, (i + 1) * k + j, (i + 1) * k + (j + 1) % k
+        F += [(a, c, b), (b, c, d)]
+F = np.array(F)
+def part_of(x):
+    s = 0 if x > 0 else 3
+    ax = abs(x)
+    return 0 if ax < 0.2 else s + 1 if ax < 0.5 else s + 2 if ax < 0.75 else s + 3
+part = np.array([part_of(x) for x in V[F].mean(1)[:, 0]])
+body = types.SimpleNamespace(V=V, F=F, part=part, part_names=names, H=1.0)
+rig = {'arm_stretch.r': np.array([0.2, 0., 1.4]), 'arm_stretch.l': np.array([-0.2, 0., 1.4])}
+W = V.copy()
+r = W[:, 0] > 0.2
+J0 = np.array([0.2, 0., 1.4])
+t = np.radians(-15)
+R = np.array([[np.cos(t), 0, -np.sin(t)], [0, 1, 0], [np.sin(t), 0, np.cos(t)]])
+W[r] = J0 + ((W[r] - J0) * [0.9, 1, 1]) @ R.T
+m = Mesh(W, F, ['skin'] * len(F), part, 'tripo')
+before = m.V.copy()
+notes = gd.fit_outfit_arms(m, body, rig)
+hand = part == 3
+c = lambda X, f: gd._area_centroid(X, F[f])
+ab = lambda X: gd._joint(types.SimpleNamespace(V=X, F=F, part=part), set(F[part == 1].ravel()), set(F[part == 2].ravel()))
+n0 = np.cross(before[F[:, 1]] - before[F[:, 0]], before[F[:, 2]] - before[F[:, 0]])
+n1 = np.cross(m.V[F[:, 1]] - m.V[F[:, 0]], m.V[F[:, 2]] - m.V[F[:, 0]])
+far = V[:, 0] < 0.12
+print(json.dumps({'status': notes['status'], 'r': notes['sides']['r']['status'], 'l': notes['sides']['l']['status'],
+                  'hand_before_mm': float(np.linalg.norm(c(before, hand) - c(V, hand)) * 1000), 'hand_after_mm': float(np.linalg.norm(c(m.V, hand) - c(V, hand)) * 1000),
+                  'elbow_after_mm': float(np.linalg.norm(ab(m.V) - ab(V)) * 1000), 'far_same': bool((m.V[far] == before[far]).all()),
+                  'turned': int(((n0 * n1).sum(1) < 0).sum()), 'upper': notes['sides']['r']['upper'], 'fore': notes['sides']['r']['fore'],
+                  'reported': notes['sides']['r']['hand_offset_mm']}))
+'''
+        out = self.run_py(code)
+        self.assertEqual((out['status'], out['r']), ('ok', 'ok'), out)
+        self.assertEqual(out['l'], 'skipped')                                                   # already in place: not touched
+        self.assertGreater(out['hand_before_mm'], 80)
+        self.assertLess(out['hand_after_mm'], 2.0, out)
+        self.assertLess(out['elbow_after_mm'], 6.0, out)
+        self.assertTrue(out['far_same'])
+        self.assertEqual(out['turned'], 0)
+        self.assertAlmostEqual(out['upper']['angle_deg'], 15.0, delta=1.0)
+        self.assertLess(out['reported']['after'], 2.0)
+
+    def test_a_hem_next_to_a_seam_is_split_at_the_ring(self):
+        """layers.select_layer, HEM_SPLIT (2026-12-05, the see-through gap at the knee): a garment tube on the thigh whose hem ends 15 mm above
+        the knee ring (inside SEAM_SNAP_MM), bare skin below it. The hem's vertices are the layer's own garment on the slot's side, so they are
+        not ON the seam: the skin faces hanging from the hem across the ring are split at the ring and give seam edges all round. Without the
+        rule those faces are dropped whole (no skin, no seam edge: the layer ends at the hem). Garment the layer does not keep changes nothing."""
+        code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+import geodiv as gd
+from shell_slots import Mesh
+def tube(zs, r, n=12, caps=False):
+    V = [[r * np.cos(2 * np.pi * j / n), r * np.sin(2 * np.pi * j / n), z] for z in zs for j in range(n)]
+    F = []
+    for i in range(len(zs) - 1):
+        for j in range(n):
+            a, b, c, d = i * n + j, i * n + (j + 1) % n, (i + 1) * n + j, (i + 1) * n + (j + 1) % n
+            F += [(a, b, c), (b, d, c)]
+    if caps:
+        t, b = len(V), len(V) + 1
+        V += [[0, 0, zs[0]], [0, 0, zs[-1]]]
+        F += [(t, (j + 1) % n, j) for j in range(n)] + [(b, (len(zs) - 1) * n + j, (len(zs) - 1) * n + (j + 1) % n) for j in range(n)]
+    return np.array(V, float), np.array(F)
+bz = np.round(np.linspace(0.5, -0.5, 21), 6)                       # the leg: thigh above z = 0, shin below; the knee ring at z = 0
+BV, BF = tube(bz, 0.06, caps=True)
+body = gd.bf.Body(BV, BF, (BV[BF].mean(1)[:, 2] < 0).astype(int), ['thigh_stretch.r', 'leg_stretch.r'])
+rings = L.rings_of(body, [0], gd)
+zs = [0.4, 0.3, 0.2, 0.1, 0.015, -0.1, -0.2, -0.3]                 # the module: garment down to the hem at 15 mm, skin below
+V, F = tube(zs, 0.065)
+role = np.where(V[F].mean(1)[:, 2] > 0.015, 'primary', 'skin')
+m = Mesh(V, F, role, (V[F].mean(1)[:, 2] < 0).astype(int), 'tripo')
+out = {'rings': len(rings), 'ring_vertices': int(len(rings[0]['P']))}
+for tag, on, kept in (('new', True, role != 'skin'), ('old', False, role != 'skin'), ('other_new', True, np.zeros(len(F), bool)), ('other_old', False, np.zeros(len(F), bool))):
+    L.HEM_SPLIT = on
+    lay, seam, notes = L.select_layer(m, [0], rings, body, gd, garment=kept)
+    skin = lay.role == 'skin'
+    out[tag] = {'faces_split': notes['faces_split'], 'seam_edges': notes['seam_edges'], 'skin_faces': int(skin.sum()), 'garment_faces': int((~skin).sum()),
+                'zmin_mm': float(lay.V[:, 2].min() * 1000) if len(lay.V) else None, 'faces': lay.F.tolist() if tag.startswith('other') else None}
+    if tag == 'new':
+        snapped, sn = L.snap_to_rings(lay, seam, rings, gd, body)
+        snapped = gd.compact(snapped)
+        out['joined'] = L._joined(snapped, rings[0])
+        out['folded'] = sn['faces_folded']
+print(json.dumps(out))
+'''
+        out = self.run_py(code)
+        self.assertEqual((out['rings'], out['ring_vertices']), (1, 12))
+        self.assertEqual((out['old']['skin_faces'], out['old']['seam_edges'], out['old']['faces_split']), (0, 0, 0), out['old'])     # the gap
+        self.assertAlmostEqual(out['old']['zmin_mm'], 15.0, places=3)
+        self.assertEqual((out['new']['faces_split'], out['new']['seam_edges'], out['new']['garment_faces']), (24, 24, out['old']['garment_faces']), out['new'])   # (every quad's diagonal crosses the ring too)
+        self.assertGreaterEqual(out['new']['skin_faces'], 24)
+        self.assertLess(abs(out['new']['zmin_mm']), 1.0)                                         # cut at the ring, nothing below it
+        self.assertEqual((out['joined'], out['folded']), ('12/12', 0))
+        self.assertEqual(out['other_new'], out['other_old'])                                     # garment another layer takes: as before
+
+    def test_arm_garment_and_the_hand_pick(self):
+        """layers.arm_garment on a synthetic arm: a cuff mostly on the right forearm goes with forearm_gen.r, a ring on the left hand with
+        hand_gen.l, a sleeve mostly on the upper arm stays with the outfit; layers.pick_hands: the elbow for two bare forearms, else the wrist."""
+        code = r'''
+import json, sys, types
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+import geodiv as gd
+from shell_slots import Mesh
+names = ['spine_01.x', 'arm_stretch.r', 'forearm_stretch.r', 'hand.r', 'arm_stretch.l', 'forearm_stretch.l', 'hand.l']
+xs = np.linspace(-0.9, 0.9, 73)
+k = 12
+ang = np.linspace(0, 2 * np.pi, k, endpoint=False)
+V = np.concatenate([np.stack([np.full(k, x), 0.05 * np.cos(ang), 1.4 + 0.05 * np.sin(ang)], 1) for x in xs])
+F = []
+for i in range(len(xs) - 1):
+    for j in range(k):
+        a, b, c, d = i * k + j, i * k + (j + 1) % k, (i + 1) * k + j, (i + 1) * k + (j + 1) % k
+        F += [(a, c, b), (b, c, d)]
+F = np.array(F)
+X = V[F].mean(1)[:, 0]
+part = np.array([0 if abs(x) < 0.2 else (0 if x > 0 else 3) + (1 if abs(x) < 0.5 else 2 if abs(x) < 0.75 else 3) for x in X])
+body = types.SimpleNamespace(V=V, F=F, part=part, part_names=names, H=1.0)
+role = np.array(['skin'] * len(F), dtype='<U10')
+role[(X > 0.3) & (X < 0.51)] = 'primary'          # a sleeve: 0.2 on the upper arm, 0.01 on the forearm (under SLEEVE_SPLIT_MIN: stays whole)
+role[(X > 0.62) & (X < 0.7)] = 'secondary'        # a cuff on the right forearm
+role[(X < -0.8) & (X > -0.85)] = 'accent'         # a ring on the left hand
+role[(X < -0.25) & (X > -0.7)] = 'tertiary'      # a full sleeve on the left: 0.25 on the upper arm, 0.2 on the forearm (44 %: under JOIN_WHOLE)
+m = Mesh(V, F, role, part, 'tripo')
+code, notes = L.arm_garment(m, body, gd)
+got = {r: sorted(set(code[role == r].tolist())) for r in ('primary', 'secondary', 'accent', 'skin')}
+sl = role == 'tertiary'
+split = {'upper': sorted(set(code[sl & (np.isin(part, [4]))].tolist())), 'fore': sorted(set(code[sl & (part == 5)].tolist()))}
+ev = lambda a, b: {s: {'forearm_skin': v} for s, v in (('r', a), ('l', b))}
+print(json.dumps({'codes': got, 'split': split, 'notes': notes, 'pick': [L.pick_hands(ev(0.95, 0.9))['join'], L.pick_hands(ev(0.95, 0.5))['join'],
+                                                          L.pick_hands(ev(None, 1.0))['join'], L.pick_hands(None)],
+                  'evidence': L.hand_evidence(m, body, gd)['r']['forearm_skin']}))
+'''
+        out = self.run_py(code)
+        self.assertEqual(out['codes'], {'primary': [0], 'secondary': [1], 'accent': [4], 'skin': [-1]}, out['notes'])
+        self.assertEqual(out['split'], {'upper': [0], 'fore': [2]}, out['notes'])           # a sleeve across the elbow is cut there, whatever its share
+        self.assertEqual(out['notes']['sleeves_split'], {'r': 0, 'l': 1})
+        self.assertEqual(out['pick'], ['elbow', 'wrist', 'wrist', None])
+        self.assertTrue(0.55 < out['evidence'] < 0.75, out['evidence'])          # (sleeve end + cuff on over a third of the forearm)
+
     def test_shoulder_split_on_synthetic_meshes(self):
         """The shoulder split (user 2026-12-03, layers.SHOULDER_SPLIT_RACES): on a sphere body with a head cap, two arm patches and a spine, a
         garment sphere inside it moved out radially: w is in [0, 1], 1 over the middle of the top (spine above the armpit, head), 0 low on the torso, and smooth
@@ -1804,6 +2042,86 @@ print(json.dumps(out))
         self.assertGreater(lg['clear'], 0.95, lg)
         self.assertEqual(out['morph']['bad_mode'], 'ValueError')
 
+    def test_patch_fold_guard_leaves_no_stuck_vertex(self):
+        """The strict fold guards' fallback (PATCH_FOLD_GUARD, 2026-12-04): a 15 x 15 sheet lifted 100 mm (ramped in from a pinned 'ring' column)
+        with one vertex kicked so its faces turn over. The old fallback (PATCH_FOLD_GUARD False, or FILL_MODE 'legacy'; rounds=1 = its last,
+        zeroing round) leaves that vertex at its Amount 0 place while its neighbours move 100 mm; the patch fallback leaves no such vertex in
+        fold_guard and slider_fold_guard, nothing turns, the ring stays pinned. With a forced `turning`: a face that untwists only when its
+        corner moves less is fixed by the smooth bump (scaled by 0.5, not zeroed); a face that never untwists is left turned and reported."""
+        code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+from shell_slots import Mesh
+n = 15
+xs = np.linspace(0, .28, n)
+X, Y = np.meshgrid(xs, xs)
+V = np.c_[X.ravel(), Y.ravel(), np.zeros(n * n)]
+F = np.array([f for i in range(n - 1) for j in range(n - 1) for a in [i * n + j] for f in ([a, a + 1, a + n + 1], [a, a + n + 1, a + n])])
+ring = np.flatnonzero(X.ravel() == 0)
+c = 7 * n + 7
+E = np.unique(np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1), axis=0)
+def D0():
+    D = np.zeros_like(V)
+    D[:, 2] = .1 * np.clip(X.ravel() / .06, 0, 1)
+    D[c] += (.1, .1, -.2)
+    return D
+def stats(U):
+    mv = np.linalg.norm(U - V, axis=1) * 1000
+    s, k = np.zeros(len(V)), np.zeros(len(V))
+    for a, b in ((0, 1), (1, 0)):
+        np.add.at(s, E[:, a], mv[E[:, b]])
+        np.add.at(k, E[:, a], 1)
+    free = np.ones(len(V), bool)
+    free[ring] = False
+    n0 = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    n1 = np.cross(U[F[:, 1]] - U[F[:, 0]], U[F[:, 2]] - U[F[:, 0]])
+    return {'stuck': int(((mv < 1) & (s / k > 15) & free).sum()), 'centre_mm': float(mv[c]), 'ring_mm': float(mv[ring].max()),
+            'turned': int(((n0 * n1).sum(1) <= 0).sum())}
+m = Mesh(V, F, np.ones(len(F), np.int64), np.zeros(len(F), np.int64), 'tripo')
+out = {}
+for tag, patch, mode in (('old', False, 'coherent'), ('legacy', True, 'legacy'), ('new', True, 'coherent')):
+    L.PATCH_FOLD_GUARD, L.FILL_MODE = patch, mode
+    r = {}
+    for fn, call in (('fold', lambda U: L._fold_guard_halve(m, U, rounds=1)), ('slider', lambda U: L.slider_fold_guard(m, U, rounds=1)),
+                     ('fold_guard', lambda U: L.fold_guard(m, U))):
+        U = V + D0()
+        notes = call(U)
+        r[fn] = dict(stats(U), patch='patch' in notes)
+    out[tag] = r
+L.PATCH_FOLD_GUARD, L.FILL_MODE = True, 'coherent'
+D = D0()
+D[c] = (0., 0., .1)                                               # a smooth 100 mm lift; one face counts as turned while its corner c
+f0 = int(np.flatnonzero((F == c).any(1))[0])                      # moves more than 60 mm (the harmonic fill cannot change that: its
+def forced(Dx):                                                   # neighbours move 100 mm too), and one face that never untwists
+    b = np.zeros(len(F), bool)
+    b[f0] = np.linalg.norm(Dx[c]) > .06
+    b[-1] = True
+    return b
+notes = L.patch_fold_guard(V, F, D, forced)
+U = V + D
+mv = np.linalg.norm(D, axis=1) * 1000
+out['forced'] = dict(stats(U), notes=notes, centre=float(mv[c]), last_corners=[float(x) for x in mv[F[-1]]])
+print(json.dumps(out))
+'''
+        out = self.run_py(code)
+        for tag in ('old', 'legacy'):                                  # the old fallback: the kicked vertex is zeroed
+            for fn in ('fold', 'slider'):
+                self.assertGreaterEqual(out[tag][fn]['stuck'], 1, (tag, fn, out[tag][fn]))
+                self.assertLess(out[tag][fn]['centre_mm'], 1.0, (tag, fn, out[tag][fn]))
+                self.assertFalse(out[tag][fn]['patch'])
+        for fn in ('fold', 'slider', 'fold_guard'):                     # the patch fallback: nothing stuck, nothing turned, the ring pinned
+            r = out['new'][fn]
+            self.assertEqual((r['stuck'], r['turned'], r['ring_mm']), (0, 0, 0.0), (fn, r))
+            self.assertGreater(r['centre_mm'], 80.0 if fn != 'fold_guard' else 30.0, (fn, r))   # (fold_guard averages first: a mean move)
+        self.assertTrue(out['new']['fold']['patch'] and out['new']['slider']['patch'])
+        fz = out['forced']
+        self.assertEqual((fz['notes']['faces'], fz['notes']['left'], fz['notes']['shrink']), (2, 1, 0.5), fz)   # the bump 0.5 untwists f0 ...
+        self.assertAlmostEqual(fz['centre'], 50.0, delta=0.5)                                # ... scaled, not zeroed
+        self.assertTrue(all(x >= 49.5 for x in fz['last_corners']), fz)                      # the face that never untwists: left, never zeroed
+        self.assertEqual((fz['stuck'], fz['ring_mm']), (0, 0.0), fz)
+
     def test_role_tie_break_is_hash_seed_independent(self):
         code = r'''
 import json, sys
@@ -2014,6 +2332,129 @@ print(json.dumps(out, default=float))
         self.assertTrue(out['aligned'][2])
         self.assertEqual(out['capped'], ['ok', True, -20.0])
         self.assertEqual(out['no_foot'], 'skipped')
+
+    def test_centre_limb_pieces_shin_lean(self):
+        """geodiv.centre_limb_pieces, mode 'shift' with CENTRE_SHIN_LEAN (user 2026-12-05): a game leg (square column along z: foot box | shin
+        0.06-0.24 | thigh) and a boot that is a fatter column reaching above the knee, its shaft turned 8 degrees about the ankle (the boot top
+        ends up ~40 mm off the leg) and the whole boot 12 mm off. Plain 'shift' leaves the shaft leaning; with the lean every row of the shaft from
+        the middle station up is coaxial with the game leg, the foot is EXACTLY where the plain shift puts it, and a separate piece stays. A lean
+        under CENTRE_LEAN_MIN_DEG, a shaft whose section centres are not on a line (zigzag), a boot the leg is not through anyway (nothing
+        gained, CENTRE_LEAN_MIN_GAIN_MM) and CENTRE_SHIN_LEAN off give exactly the plain shift; a 30 degree lean is capped at CENTRE_LEAN_MAX_DEG. The forearm of a glove is never leaned."""
+        code = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import geodiv as gd
+ZF, ZK = 0.06, 0.24
+CORN = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]], float)
+def column(levels, grow=0.0, top=True):
+    g = grow
+    foot_x, foot_y, shin = (-0.06 - g, 0.24 + g), 0.05 + g, 0.04 + g
+    V = []
+    outer0 = [len(V) + i for i in range(4)]
+    V += [[foot_x[0] if cx < 0 else foot_x[1], cy * foot_y, 0.0 - g] for cx, cy in CORN]
+    outer1 = [len(V) + i for i in range(4)]
+    V += [[foot_x[0] if cx < 0 else foot_x[1], cy * foot_y, ZF + g] for cx, cy in CORN]
+    rings = []
+    for z in levels:
+        rings.append([len(V) + i for i in range(4)])
+        V += [[cx * shin, cy * shin, z + (g if z == ZF else 0.0)] for cx, cy in CORN]
+    F, P = [], []
+    def quad(a, b, c, d, part):
+        F.extend([[a, b, c], [a, c, d]])
+        P.extend([part, part])
+    F.extend([[outer0[0], outer0[2], outer0[1]], [outer0[0], outer0[3], outer0[2]]])
+    P.extend([1, 1])
+    for i in range(4):
+        j = (i + 1) % 4
+        quad(outer0[i], outer0[j], outer1[j], outer1[i], 1)
+        quad(outer1[i], outer1[j], rings[0][j], rings[0][i], 1)
+    for k in range(len(levels) - 1):
+        part = 0 if levels[k] < ZK - 1e-9 else 2
+        for i in range(4):
+            j = (i + 1) % 4
+            quad(rings[k][i], rings[k][j], rings[k + 1][j], rings[k + 1][i], part)
+    if top:
+        t = rings[-1]
+        F.extend([[t[0], t[1], t[2]], [t[0], t[2], t[3]]])
+        P.extend([2, 2])
+    return np.array(V), np.array(F), np.array(P)
+class Body:
+    part_names = ['leg_stretch.r', 'foot.r', 'thigh_stretch.r']
+    def measure(self, P):                                                # parts by height; the signed distance to a round leg of radius 55 mm
+        return {'part': np.where(P[:, 2] < ZF, 1, np.where(P[:, 2] < ZK, 0, 2)), 'd': np.linalg.norm(P[:, :2], axis=1) - 0.055}
+body = Body()
+body.V, body.F, body.part = column([ZF, 0.12, 0.18, 0.24, 0.30, 0.36, 0.42])
+A = np.array([0.0, 0.0, ZF])
+LV = [round(ZF + 0.02 * i, 3) for i in range(13)]                       # the boot: rows every 20 mm up to 0.30 (60 mm above the knee)
+SH = np.array([0.012, 0.005, 0.0])
+def module(lean, zig=0.0, grow=0.004):
+    V, F, _ = column(LV, grow, top=False)
+    shaft = np.arange(len(V)) >= 8
+    c, s = np.cos(np.radians(lean)), np.sin(np.radians(lean))
+    V[shaft] = (V[shaft] - A) @ np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]]) + A        # the top goes towards -x (behind the leg)
+    for k in range(len(LV)):
+        V[8 + 4 * k:12 + 4 * k, 1] += zig * (-1) ** k
+    V = V + SH
+    far = np.array([[1.0, 1.0, 0.6], [1.02, 1.0, 0.6], [1.0, 1.02, 0.6]])                   # a separate piece of the module on the thigh
+    return gd.Mesh(np.vstack([V, far]), np.vstack([F, len(V) + np.array([[0, 1, 2]])]), ['primary'] * (len(F) + 1), np.zeros(len(F) + 1, int), 'tripo'), len(V)
+def run(lean, on=True, zig=0.0, grow=0.004):
+    gd.CENTRE_SHIN_LEAN = on
+    m, nv = module(lean, zig, grow)
+    V0 = m.V.copy()
+    notes = gd.centre_limb_pieces(m, body, 'r')
+    return m.V, V0, nv, notes
+def rows_off_axis(V, V0):
+    # per row of the shaft: [its lowest original z, the distance of its centre from the game leg's axis in mm]
+    return [[float(V0[8 + 4 * k:12 + 4 * k, 2].min()), float(np.linalg.norm(V[8 + 4 * k:12 + 4 * k, :2].mean(0)) * 1000)] for k in range(len(LV))]
+out = {'on': gd.CENTRE_SHIN_LEAN, 'min_max': [gd.CENTRE_LEAN_MIN_DEG, gd.CENTRE_LEAN_MAX_DEG]}
+Vs, V0, nv, ns = run(8.0, on=False)
+Vl, _, _, nl = run(8.0)
+out['shift'] = {'notes': ns['shin'], 'rows': rows_off_axis(Vs, V0)}
+out['lean'] = {'notes': nl['shin'], 'rows': rows_off_axis(Vl, V0),
+               'foot_same': bool(np.array_equal(Vl[:8], Vs[:8])), 'foot_moved_mm': float(np.linalg.norm(Vs[:8] - V0[:8], axis=1).max() * 1000),
+               'ankle_row_same': bool(np.array_equal(Vl[8:12], Vs[8:12])),
+               'far_unmoved': bool(np.array_equal(Vl[nv:], V0[nv:])), 'changed_mm': float(np.linalg.norm(Vl - Vs, axis=1).max() * 1000)}
+for name, kw in (('small', {'lean': 1.0}), ('zigzag', {'lean': 8.0, 'zig': 0.08}), ('wide', {'lean': 8.0, 'grow': 0.06})):
+    Va, _, _, _ = run(on=False, **kw)
+    Vb, _, _, nb = run(**kw)
+    out[name] = {'lean': nb['shin']['lean'], 'same': bool(np.array_equal(Va, Vb))}
+Vc, V0c, _, nc = run(30.0)
+out['capped'] = nc['shin']['lean']
+print(json.dumps(out, default=float))
+"""
+        out = self.run_py(code)
+        self.assertTrue(out['on'])                                                             # the default (user 2026-12-05)
+        self.assertNotIn('lean', out['shift']['notes'])
+        ln = out['lean']['notes']['lean']
+        self.assertEqual((ln['status'], ln.get('capped'), ln['stations']), ('ok', False, 7), ln)
+        self.assertAlmostEqual(ln['deg'], 8.0, delta=0.05)
+        self.assertAlmostEqual(ln['applied_deg'], 8.0, delta=0.05)
+        self.assertLess(max(ln['fit_rms_mm']), 0.01)
+        self.assertEqual(out['lean']['notes']['translation_mm'], out['shift']['notes']['translation_mm'])   # the shift itself is unchanged
+        top_shift = [d for z, d in out['shift']['rows'] if z > 0.25]
+        self.assertGreater(min(top_shift), 10.0)                                               # plain shift: the boot top stays 10+ mm off the leg
+        upper = [d for z, d in out['lean']['rows'] if z > 0.16]                                # from the middle station (z 0.15) up, the top included
+        self.assertGreater(len(upper), 6)
+        self.assertLess(max(upper), 1e-3)                                                      # ... on the game leg's axis
+        self.assertTrue(out['lean']['foot_same'])                                              # the foot: exactly the plain shift
+        self.assertTrue(out['lean']['ankle_row_same'])
+        self.assertGreater(out['lean']['foot_moved_mm'], 5.0)
+        self.assertTrue(out['lean']['far_unmoved'])
+        self.assertGreater(out['lean']['changed_mm'], 10.0)
+        self.assertGreater(ln['vertices']['full'], 0)
+        self.assertGreater(ln['vertices']['blend'], 0)
+        self.assertGreaterEqual(ln['vertices']['foot'], 8)
+        self.assertEqual((out['small']['lean']['status'], out['small']['same']), ('skipped', True))
+        self.assertIn('under', out['small']['lean']['reason'])
+        self.assertEqual((out['zigzag']['lean']['status'], out['zigzag']['same']), ('skipped', True))
+        self.assertIn('straight line', out['zigzag']['lean']['reason'])
+        self.assertEqual((out['wide']['lean']['status'], out['wide']['same']), ('skipped', True))   # a boot so wide that the leg is inside it anyway
+        self.assertIn('further inside', out['wide']['lean']['reason'])
+        self.assertEqual(out['wide']['lean']['inside_mm'], [0.0, 0.0])
+        self.assertGreater(ln['inside_mm'][0], ln['inside_mm'][1] + 0.5)                       # the leaning boot: the leg was through its top
+        self.assertEqual(ln['inside_mm'][1], 0.0)
+        self.assertEqual((out['capped']['status'], out['capped']['capped'], out['capped']['applied_deg']), ('ok', True, out['min_max'][1]))
 
     def test_centre_limb_pieces_modes(self):
         """geodiv.centre_limb_pieces under each CENTRE_MODE: a game arm (octagonal tube along +x: upper arm | forearm | hand) and a glove that is a
@@ -2409,7 +2850,7 @@ print(json.dumps({'pieces': {k: sorted(body.part_names[i] for i in v) for k, v i
 
     def test_real_body_wrist_rings(self):
         """On the repo's own game body caches (skipped without them): both hands end on ONE wrist ring between forearm_stretch and hand,
-        mirror images of each other, and the hand parts are not slots of the build contract (no bare hand layers)."""
+        mirror images of each other, and (since the hand joins, contract 3) the hand slots are bare layers of the build contract."""
         if not all((build.ROOT / 'tools' / 'preview' / 'cache' / 'bases' / f'human_male{x}.npz').is_file() for x in ('', '_rig')):
             self.skipTest('no game body caches')
         code = r'''
@@ -2432,7 +2873,7 @@ print(json.dumps({'hands': {k: [body.part_names[i] for i in v] for k, v in H.ite
 '''
         out = self.run_py(code)
         self.assertEqual(out['hands'], {'hand.r': ['hand.r'], 'hand.l': ['hand.l']})
-        self.assertEqual(out['in_slots'], [])
+        self.assertEqual(out['in_slots'], ['hand.l', 'hand.r'])
         for s_ in 'rl':
             (n, parts), = out['rings'][f'hand.{s_}']
             self.assertGreaterEqual(n, 4)

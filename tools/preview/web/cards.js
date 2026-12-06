@@ -3,6 +3,7 @@ import { h, pretty, badge } from './util.js';
 import { attachThumbnail, rendered } from './thumbs.js';
 import { isModalOpen } from './modal.js';
 import { verbClass, verbLabel } from './actions.js';
+import { withViewsOnly } from './views_only.js';
 
 const TONE_OF_STATUS = {
   reduced: 'ok', converting: 'info', ready: 'info', views: 'info', held: 'warn', failed: 'error', missing: '', dropped: '',
@@ -31,7 +32,7 @@ function progressBadges(progress, existing = []) {
         else if (value.colab_state) sum.colab += 1;                 // waiting for / on Colab (the module's colab_state.json), no module lock needed
         if (value.converting_step && !String(value.converting_step).startsWith('colab:')) sum.converting += 1;
         if (value.held_reason === 'not in convert list') sum.unlisted += 1;
-        else if (value.held_reason) sum.held += 1;
+        else if (value.held_reason && value.held_kind !== 'views_only') sum.held += 1;       // views only: the card's own badge says it
         if (value.error) sum.failed += 1;
         const bits = [value.views_total ? `views ${value.views_done ?? 0}/${value.views_total}` : null,
           value.converting_step && !String(value.converting_step).startsWith('colab:') ? `converting ${value.converting_step}` : null,
@@ -86,7 +87,7 @@ function thumbnail(card) {
 }
 
 function hoverButtons(card, tab, onAction) {
-  const actions = card.actions || [];
+  const actions = withViewsOnly(card);        // Approve (views only) beside Approve of a character set that lands in approved/
   if (!actions.length) return null;
   return h('div', { class: 'card-actions' }, actions.map(verb => h('button', {
     type: 'button',

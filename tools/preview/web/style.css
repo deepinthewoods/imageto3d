@@ -267,6 +267,8 @@ header{padding:.6rem .8rem}nav,.filters{padding-left:.8rem;padding-right:.8rem}
 .amount-row .auto-mark.missing{color:#e0b86a}
 .amount-row .auto-reset{font-size:.72rem;padding:0 .35rem}
 .filters-sort[hidden]{display:none}
+#release-views-only[hidden]{display:none}
+.held-block.views-only{background:#14263b;border-color:#3d86c9;color:#a9d3ff}
 .pick .lbl{display:flex;justify-content:space-between;color:#bcd;margin-bottom:.2rem}
 .pick .lbl .n{color:#789;font-size:.78rem}
 .pick .ctl{display:flex;gap:.3rem}
@@ -431,6 +433,7 @@ details.q-sec>summary h3{margin:0;font-size:.95rem;text-transform:uppercase;lett
 .paint-swatch{display:flex;align-items:center;gap:.4rem;text-align:left;padding:.25rem .4rem;background:#252c37;border:1px solid #3a4352;border-radius:6px;color:#dfe6f0}
 .paint-swatch.on{border-color:#ffa000;box-shadow:0 0 0 1px #ffa000 inset}
 .chip{display:inline-block;width:1rem;height:1rem;border-radius:3px;border:1px solid #0008;flex:none}
+.chip-remove{border-color:#aab3c2}
 .paint-row{display:flex;flex-wrap:wrap;gap:.25rem}
 .paint-row button{padding:.25rem .45rem;font-size:.8rem}
 .paint-flag.on{background:#2f6fd0;border-color:#8fb8ff;color:#fff}
@@ -442,6 +445,8 @@ details.q-sec>summary h3{margin:0;font-size:.95rem;text-transform:uppercase;lett
 .paint-lip-slider{flex:1 1 auto;min-width:0}
 .paint-lip-value{width:2rem;text-align:right;color:#bfd0e9;font-variant-numeric:tabular-nums}
 .paint-lip-count{color:#7fe9ff;font-variant-numeric:tabular-nums;min-height:1em}
+.paint-knife-hint{color:#ffe14a;line-height:1.3}
+.paint-knife-hint[hidden]{display:none}
 .paint-help summary{cursor:pointer;color:#9ca6b8}
 .paint-help div{color:#9ca6b8;line-height:1.35;margin-top:.2rem}
 .lod-grid td.painted{box-shadow:inset 0 -2px 0 #ffa000}

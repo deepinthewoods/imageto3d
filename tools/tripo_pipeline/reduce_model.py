@@ -43,6 +43,7 @@ from adaptive_lod04 import compact, measure
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import face_labels  # noqa: E402
+import hem_rules  # noqa: E402  (numpy only; the off-body / riser vetoes and the outfit's bare left foot, user decision 2026-12-04)
 import wearcut_rules  # noqa: E402  (numpy only)
 from palette import Palette  # noqa: E402
 
@@ -317,8 +318,10 @@ def canonical_order(v, f):
 
 def run(source, out, swatch_path=None, cameras_path=None, regions_path=None, module=None,
         parts_path=None, use_parts=True, interior_mode='auto', use_off_body=True, palette_path=None, mirror=None, separable=False, adaptive_hue='auto',
-        omit_views=(), wearable_method='cut', knee_cops=None, feature_labels=None, highpoly_blend=False):
+        omit_views=(), wearable_method='cut', knee_cops=None, feature_labels=None, highpoly_blend=False, hem_rule_params=None):
     omit_views = list(omit_views or ())
+    # hem_rules.py after the off-body / riser rules (config.json hem_rules, default on; `hem_rule_params` overrides, e.g. {'enabled': False})
+    hem_params = hem_rules.params(hem_rule_params)
     if feature_labels:
         import feature_hooks
         feature_labels = feature_hooks.normalise_spec(feature_labels)        # ValueError for a bad spec, None for 'none'
@@ -479,6 +482,7 @@ def run(source, out, swatch_path=None, cameras_path=None, regions_path=None, mod
             'omit_views': omit_views,
             'regions': str(regions_path) if regions_path else None,
             'parts': parts_info, 'mirror': mirror_info, 'palette': pal.describe(), 'interior': interior, 'source_review_reasons': review_reasons,
+            'hem_rules': {'version': hem_rules.VERSION, **hem_params} if hem_params['enabled'] else {'version': None, 'enabled': False},
             'wearable': {'requested': wearable_method, 'method': 'faces', 'status': 'done'},
             'levels': {}}
     if knee_cops is not None:
@@ -559,6 +563,26 @@ def run(source, out, swatch_path=None, cameras_path=None, regions_path=None, mod
             if off is not None:
                 labels, label_source, riser = face_labels.hem_risers(
                     v, f, labels, label_source, part_fit, prior, classes=pal.n_garments + 1)
+            hem_info = None
+            if hem_params['enabled']:
+                # the off-body / riser rules must not override a face whose own texture clearly reads skin (spikes on bare forearms and
+                # ankles), rule-made garment cut off from real garment is dropped, and an outfit's left foot (a bare anchor) stays base;
+                # BEFORE mirror_wear, so the wearable mirrors the right shoe onto that bare foot as designed
+                pa, pb = face_labels.face_adjacency(f)
+                fold = hem_rules.fold_angles(face_labels.face_normals(v, f)[0], pa, pb)
+                part_names = None if level_parts is None else np.array(part_fit.names, dtype=object)[level_parts]
+                hem_labels, hem_reason, hem_counts = hem_rules.apply(
+                    labels, label_source, face_labels.SOURCES, evidence_arrays['vote_share'], evidence_arrays['confidence'],
+                    part_names, module, pa, pb, fold, p=hem_params)
+                vetoed = np.isin(hem_reason, ['offbody_veto', 'riser_veto'])
+                orphan = hem_reason == 'orphan'
+                texture_base = (evidence_arrays['confidence'] >= .5) & (evidence_arrays['vote_share'].argmax(1) == 0)
+                label_source = label_source.copy()
+                label_source[vetoed | (orphan & texture_base)] = face_labels.SOURCES.index('texture')
+                label_source[orphan & ~texture_base] = face_labels.SOURCES.index('neighbours')
+                label_source[hem_reason == 'anchor_foot'] = face_labels.SOURCES.index('prior')
+                labels = hem_labels
+                hem_info = {'version': hem_rules.VERSION, **hem_counts}
             if mirror_x is not None:
                 mirror = face_labels.mirror_wear(v, f, labels, level_parts, part_fit.names, prior, mirror_x, mirror_groups)
             role_share = evidence_arrays['vote_share']
@@ -582,6 +606,8 @@ def run(source, out, swatch_path=None, cameras_path=None, regions_path=None, mod
                               'faces_flipped_from_base': int((label_source == face_labels.SOURCES.index('off_body')).sum()),
                               'area_share_flipped': by_source['off_body'],
                               'riser_faces': int(riser.sum()), 'riser_area_share': by_source['riser']},
+                          # hem_rules.py: faces the vetoes / the anchor-foot rule put back to base (None = rules off)
+                          'hem_rules': hem_info,
                           # NOTE (not fixed): no face ever gets the `uncertain` class in this mode (resolve_faces
                           # returns labels 0..K), so the count is 0 and the `uncertain_share > .1` review trigger
                           # below can never fire. Counting something real here would change the review flag of
@@ -766,6 +792,8 @@ if __name__ == '__main__':
     parser.add_argument('--parts', help='parts.npz of that base (base_parts.py); default: beside regions.json')
     parser.add_argument('--no-parts', action='store_true', help='ignore parts.npz; landmark prior, no body_part')
     parser.add_argument('--no-off-body', action='store_true', help='skip the off-body rule (faces outside the base body cannot be base)')
+    parser.add_argument('--no-hem-rules', action='store_true', help='skip hem_rules.py (the off-body / riser vetoes where the texture clearly '
+                        'reads skin, rule-made garment cut off from real garment, the bare left foot of an outfit); default config.json hem_rules.enabled')
     parser.add_argument('--interior', choices=['auto', 'strip', 'flag'], default='auto',
                         help='enclosed (inner shell) faces: auto = strip above the calibrated threshold, '
                              'strip = always, flag = measure and flag only')
@@ -792,4 +820,4 @@ if __name__ == '__main__':
     run(a.source, a.output_dir, a.swatches, a.cameras, a.regions, a.module, a.parts, not a.no_parts, a.interior, not a.no_off_body, a.palette, a.mirror, a.separable, a.adaptive_hue,
         [v for v in a.omit_views.split(',') if v], a.wearable_method,
         ({k: v for k, v in (('band_fraction', a.knee_cop_band), ('above_fraction', a.knee_cop_above)) if v is not None} or True)
-        if a.knee_cops else None, a.feature_labels, a.highpoly_blend)
+        if a.knee_cops else None, a.feature_labels, a.highpoly_blend, {'enabled': False} if a.no_hem_rules else None)

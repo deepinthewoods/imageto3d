@@ -79,6 +79,7 @@ Then label each reduced face from the original texture (`face_labels.py`, 2026-1
 - **Module prior** (`--module`): soft base/wear bias from body zones. `body_armor`: forearms, lower legs and head lean base. `right_gauntlet_boot`: right forearm and right lower leg lean wear, right thigh stays possible (tall boots), everything else leans base. `outfit`: head, hands and left foot lean base. Clear visible texture can override it. The zones (forearm = `forearm_stretch.*` + `hand.*`, hand = `hand.*`, head = `head.x`, lower leg = `leg_stretch.*` + `foot.*`, thigh = `thigh_stretch.*`, right = `.r` parts, left foot = `foot.l`) come from the **body parts** below when a `parts.npz` exists, so A-posed orcs and the legless gnome work; without one they fall back to the T-pose landmarks of `regions.json` (`face_labels.landmark_zones`), which are wrong for those bases. The module formulas are the same either way.
 - **Body parts.** Every marker base scene (`assets/marker_bases/<race>.blend`, `build_marker_base.py`) carries a FACE attribute `body_part` (names in the mesh property `body_part_names`: `head.x`, `hand.l`, `forearm_stretch.r`, `spine_01.x`, ...). `base_parts.py` writes it with the vertices in the normalized frame to `base_views/<race>/parts.npz` (`blender -b --python tools/tripo_pipeline/base_parts.py -- <marker_scene.blend> <out parts.npz>`; `human_male` uses `assets/marker_bases/human_male.blend`, vertex-identical to the frozen render scene). `reduce_model.py` finds `parts.npz` next to the resolved `regions.json` (job snapshot first, then `base_views/<race>/`; `--parts` overrides, `--no-parts` disables). Transfer: (1) trimmed ICP of the base onto the high-poly mesh with uniform scale + translation only (15 iterations, closest 70% of correspondences in both directions; identity is kept when no iterate improves the residual), because armour bulk shifts the mesh's bounding-box normalization; (2) each face takes the part of the nearest base surface (centroid plus three corner points for low-poly levels), with a flipped normal costing 0.04 of extra distance; (3) cleanup merges isolated faces and small islands into the neighbouring part they share most edges with. Left/right is never mirrored. The prior's zones use a distance-weighted vote of base surface samples within 0.07 (height 2) of each face, so the boundaries stay soft. The fit (scale, translation, trimmed residual before/after, in % of height) and the parts file's hash are recorded in `manifest.json` under `parts`; per level `body_parts` lists the part area shares of the full and wearable meshes. Every reduced level in `review.blend`, `wearable.blend` and the high-poly objects in `highpoly.blend` carry the FACE int attribute `body_part` (+ mesh property `body_part_names`); `review.blend` also has one `<level>_parts` object per level (one colour per part, placed below the level) and `highpoly.blend` a `highpoly_parts` object. GLB files cannot hold face attributes: each level's `_colors.npz` has `body_part` (review mesh face order), `body_part_names`, and the parts in each GLB's face order (`body_part_glb_order` for the full GLB, `wearable_body_part_glb_order` for the wearable GLB; the GLB exporter groups faces by material slot, stable, so `glb_face_order` / `wearable_face_order` give the review-mesh index of GLB face `i`).
 - **Off-body faces cannot be base.** Tripo bakes the body's red onto thin armour-edge slivers (the hems of cuisses at the knees), and hue alone calls them base. A face that reaches clearly **outside the fitted base body** is not bare skin: `face_labels.off_body_excess` takes the largest signed distance over a face's corners and centroid to the ICP-fitted base surface and compares it with a per-part threshold = the p99.9 of the same part on the **bare** Tripo mesh of that race (`base_clearance.py`, stored as `base_views/<race>/clearance.json`, copied into job snapshots by `claim`) + 0.02 (1% of height; never below 0.03); the base role then loses score (up to 3, more than clear texture, ramping over a further 0.02) and the face takes primary/secondary from its other texture votes, mirror face or neighbours. The rule only applies where the module prior is at least 0.4, so head, hands, feet, forearms and lower legs of `body_armor` (and everything but the right limbs of `right_gauntlet_boot`) stay base however far Tripo's reconstruction strays from the marker base. It needs a module and a parts file; without a `clearance.json` it is off (`human_male` has none until it gets a bare Tripo base, so neither off-body rule runs for it). Flipped faces get the label source `off_body` (`label_source`, `_colors.npz`, manifest `material.off_body`); `highpoly.blend` marks such high-poly faces magenta (`off_body`). A second, conservative **hem riser** rule (`face_labels.hem_risers`, label source `riser`) handles slivers flush with the skin: a base face that shares an edge with a wear face, lies where the prior is at least 0.4, and whose normal differs from the nearest base normal by more than 60 degrees (it faces along the limb, not out of it) takes the neighbouring wear role, at most 2 rings deep. Limits: a flush sliver that still faces outward is not caught; Tripo reconstructions of the same character differ in pose, which is why the thresholds are per part and not one number.
+- **Hem rules: vetoes on the off-body / riser rules (`hem_rules.py`, user decision 2026-12-04; `config.json` `hem_rules`, default on; `reduce_model.py --no-hem-rules`).** Compared with the user's paint on 35 units, the two rules above made most of the garment spikes on bare forearms, ankles and feet: the fitted base misses the generated limb's pose, so a bare forearm counts as "outside the body", and riser faces lying flat on the skin with skin texture are not hem risers. Right after `hem_risers`, on every labelled level (before `mirror_wear`): (A) in an `outfit`, garment on the anatomical-left foot (`foot.l`, a bare anchor) becomes base (label source `prior`); orphans: a face the rules made garment (source `off_body` / `riser`) more than 5 faces (`orphan_hops`) away from garment the rules did not make, through other rule-made faces, becomes base; (B) a rule-made face whose own texture clearly reads skin (garment vote share < 0.05 and evidence confidence > 0.8) becomes base when it is `off_body`, or when it is a spike: it meets the skin next to it at a fold flatter than 45 degrees (a real riser stands at a crease), repeated 3 rounds. Vetoed faces get the source `texture`. Validated against the user's paint: 238 faces fixed / 29 wrong (89 %; leave-one-set-out 244 / 40), never re-making a label review change the user undid; a scratch reduction with the rules off reproduces the stored labels face for face. Recorded in the manifest (`hem_rules`: version + parameters) and per level (`levels.<lv>.material.hem_rules`: counts `anchor_foot`, `orphans`, `offbody_vetoed`, `riser_vetoed`). The wearable is unaffected apart from that: `mirror_wear` then sees the left foot bare and mirrors the right shoe there as designed; the default `cut` wearable (`wearcut.py`) and the colour levels (`colour_lod.py`, built from the cut's high-poly labels) keep their own high-poly rules unchanged (not validated at that scale, and they feed the layer builds of existing sets). **Existing reductions are never relabelled** (the user's paint is keyed to each GLB's sha256): for them the app's 3D dialog has **Clean hems** (below, "Post-select step").
 - **Mirroring one-sided wear (wearable only; this is the `faces` wearable method, see "Wearable by cut" for the default `cut` method, which reflects the finished right piece exactly).** The concepts keep the anatomical-left hand and foot bare as alignment anchors, so the wearable would carry a shoe/gauntlet on the right only. `face_labels.mirror_wear` (called by `reduce_model.py` per level, after labelling) copies the right-side wear faces whose mirror position on the left is bare base onto the left: the parts come from `config.json` `mirror_to_anchor_side` (default `outfit`: foot, `right_gauntlet_boot`: hand + foot, `body_armor`: none; `--mirror foot,hand|off` overrides per run; foot = `foot.r` + `leg_stretch.r`, hand = `hand.r` + `forearm_stretch.r`). Mirror plane = sagittal plane of the base (mean x of its `.l` and `.r` part samples) mapped through the ICP fit (scale + translation, normal stays X); the manifest `mirror` records it with the base symmetry (reflected right samples vs the base surface: all 11 races measure p95 <= 0.4% of height with >= 98% landing on the matching left part; a base that fails the check (share < 0.8, p95 > 2% of height or right not -X) is not mirrored and the reason is recorded). Candidates: wear faces (any garment role) on those parts where the module prior allows wear (>= 0.4), skipped when a wear face lies within 0.05 (2.5% of height) of the mirrored centroid on the labelled mesh (a robe hem on both shins is not duplicated), patches under 3 faces dropped, then grown over 2 rings into neighbouring right-side wear faces that are not worn on the left. Copies are reflected vertices with reversed winding (normals face out), the same material/garment role, the left counterpart `body_part`, label source `mirrored` and the FACE attribute `mirrored` (`wearable.blend`; the npz has `wearable_mirrored_glb_order`, `wearable_label_source_glb_order`, `mirror_source_face`, `mirror_left_part`, `mirror_plane_x`, and `wearable_face_order` = -1 for copies). The full labelled level, review.blend and every label array are unchanged; only the wearable GLB/blend, `wearable_triangles`, and the `wearable_*` arrays grow. Measured 2026-10-22 at 0.4%: Tripo robe 57 faces copied (2.5% of area; 202 shin/hem faces skipped because the left already had them), Hyper3D robe 38 (1.9%), plate-mail `right_gauntlet_boot` 186 (18%; 93% of its wear), `body_armor` none.
 - **Resolution.** Weighted votes + prior + mirror face (body armour only) + crease-aware neighbours, iterated; each face records its deciding source (`label_source` face attribute and `_colors.npz`). A level is flagged when more than 20% of its area was decided by prior/neighbours. The prior only says garment-or-base, so a wear face nothing else decides (unseen, no decided neighbours) takes the **garment with the most seen area on that mesh** (`default_garment` in the manifest's `material`; a 1e-6 tie bonus, so texture/symmetry/neighbour evidence always wins); legacy `tricolor_v1` keeps `primary`, as the old tie-break did. `manifest.json` records the `palette` (scheme, hexes, source), `material.palette_scheme/garment_roles/default_garment`, and each `_colors.npz` has `palette_scheme`, `palette_garment_roles`, `palette_garment_hex`. Known and unchanged: `material.uncertain_faces` is always 0 (no face ever gets the uncertain class in this mode), so the `uncertain_share > 10%` review trigger cannot fire; fixing it would alter the review flag of already converted legacy modules, so it was left (`no_texture_evidence_faces` is reported instead, informational).
 
@@ -612,6 +613,125 @@ build 28 s, every default file byte-identical afterwards (137 files hashed), sha
 new role on 99 % / 92 % of the recoloured patch, keep 5-7 % garment on the removed patch (was 94 %) and cover 83-89 % of the painted bracer
 (its edges are smoothed by the cut field). An outfit (0p2, 21 faces) ran in 45 s. Tests: `python -m unittest tools/tripo_pipeline/test_label_edits.py`,
 `tools/preview/v2/test_post_select_v2.py`, `tools/outfit_studio/tests/test_core.py` (EditedEntryTest).
+
+### Clean hems (the app's suggestion pass for existing LODs; user decision 2026-12-04)
+
+The hem rules above only run in NEW reductions. The 3D dialog's **Clean hems** button (`tools/preview/v2/clean_hems.py`; only for an
+unapproved set in the 3D stage) proposes the same changes for already reduced units, as label edits: for every unit at its SELECTED LOD it reads
+the GLB, the level's `_colors.npz` evidence (`face_role_vote_share`, `face_confidence`, `face_label_source`, `body_part_glb_order`, in GLB order
+through `glb_face_order`) and the saved edits, runs `hem_rules.apply` on the current labels (GLB + edits) with every edited face frozen, and saves
+the faces it turns to base through `paint_labels.save` (sha256 / job / lock / `base_updated_at` checks, history copy; saved faces, marks and lips
+kept). It never overrides a face the user or a label review edited. Skipped with the reason: knife-cut LODs (v1), stale edits, a level without
+the evidence arrays. Record: `.codex_jobs/clean_hems/<set>/clean_hems_run.json` (+ `runs/`), every face it wrote with its rule; Undo takes those
+faces out again where they still have that role. A unit it changes is stale like after a repaint. Agents never run it on the user's behalf.
+
+### Knife cuts (`mesh_cuts.py`; 3D Paint, user request 2026-12-04)
+
+Low-poly faces are big, so a painted colour border could only follow the edges the reduction left. The painter's **Knife** adds edges: the user
+clicks a start and an end point on the model and the surface is cut along the straight screen line between them, across every face on the way.
+**End points never lie inside a triangle (user change 2026-12-04):** each point snaps to the nearest VERTEX of the face under the mouse, or, with
+Ctrl held, to the nearest point on the nearest EDGE of that face; so a cut only ever adds vertices on existing edges and no face is fanned round
+an end point.
+**No LOD file is rewritten.** The cuts are an ordered list of operations saved WITH the label edits of that unit + LOD, and ONE implementation,
+`mesh_cuts.py`, makes the EFFECTIVE mesh from the GLB's triangles and the ops; the app serves it to the browser (`POST /api/v2/cut_mesh`), and
+every reader of per-face data builds it through `label_edits.py`.
+
+* **File** (`reduced/label_edits/lod_<lv>.json`): without cuts exactly the schema 1 file as before. With cuts `"schema": 2`,
+  `"cuts": {"version": 2, "ops": [{"a": <end>, "b": <end>, "normal"}, ...], "faces": <effective triangles>, "mesh_sha256"}`,
+  `"source_face_count"` (the GLB's) and `"face_count"` = the effective count; `faces` / `marks` / `lips` index the EFFECTIVE mesh. An `<end>` names a
+  point of the mesh as it is when the op is applied (after the ops before it): `{"face": i, "corner": k}` = the vertex at corner k of face i, or
+  `{"face": i, "edge": k, "t": t}` = the point at t along the edge from corner k to corner k+1 (within 3 % of an end of the edge: that vertex).
+  `normal` is the cut plane's normal in the GLB's world coordinates (the plane goes through both points: in the browser the plane through the two
+  snapped points and the eye). **Version 1** ops (`{"face", "bary"}`: any point of a face, written before the snap rule) are still applied exactly
+  as they were (`mesh_cuts.VERSIONS = (1, 2)`; the digest tag did not change, so their `mesh_sha256` still matches). None exist in the real repo
+  (checked 2026-12-04: no edits file under `models/` has `cuts`).
+* **Effective mesh** (`mesh_cuts.apply(tri, ops)`): vertices welded by position (bit-identical corners, and corners within 1e-9 x the size:
+  rounding noise on a seam); a vertex within max(1e-7 x the size, 1 % of its shortest edge) of the plane is ON it (the cut runs through it: no
+  slivers), a vertex end point always is; the path is the shortest connected chain from a to b in the plane's intersection with the surface (it
+  crosses as many faces as lie between the points, never jumps a gap, takes the shorter way round a closed loop). It starts / ends AT the end
+  vertex or edge point and leaves through whichever face round it the walk takes; where the plane holds existing edges the path follows them
+  (nothing is cut there, no zero-area faces), and a path that only follows existing edges is refused ("nothing to cut"). Every face with a
+  piece of the path (or with a new vertex on an edge: no T-junctions) is re-triangulated: a chord, two convex polygons. (A version 1 end point
+  inside a face still starts at the end of its face's segment when within 3 % of it, else becomes a vertex inside the face with a fan.) **Face index:** the first piece keeps the
+  number of the face that was cut and the other pieces are appended, so the numbers of untouched faces never move and a cut is undone by
+  truncation. Per face: `parent` (its GLB face), `origin` (the face it was split from), `bary` (its corners in the parent: NORMAL is interpolated
+  with it; the LOD GLBs have no UV). A piece's own role is its parent's, so the pieces of a painted face are listed in `faces`. `mesh_sha256`
+  (float32 positions + parents) is stored and checked on load: a file whose cuts give another mesh (another `VERSION`) is refused, never mis-indexed.
+* **`label_edits.py`**: `load` returns the effective `face_count`, `cuts` (= `effective(...)`: tri, parent, origin, bary, ops, digest) and
+  `source_face_count`; `edited_roles`, `lod_mesh_review(cuts=)`, `HighpolyTransfer` (every high-poly face takes the nearest EFFECTIVE face, so the
+  re-cut wearable and the segment-first pieces follow the cut line) and `write_edited_glb(cuts=)` work on it. `edits_active` is unchanged (a
+  non-empty `faces`): cuts without paint change nothing and nothing is built from them.
+* **Post-select shadow**: `reduced/lod_error_<lv>.glb` of the shadow is the cut mesh with the edited roles (effective order), and
+  `label_edits.expand_colors_npz` rewrites the shadow's `_colors.npz`: `glb_face_order`, `body_part_glb_order` (and any other `*_glb_order` that is
+  not the wearable's) are expanded by `parent`, `cut_parent_face` is added; the per-row arrays stay. `align_body`, `split_pieces`,
+  `colour_lod.py --edited-wearable`, the layer build (`shell_slots.load_shell`, mirrored or not) and Outfit Studio read the shadow and need nothing
+  else. The record's `shadow_prep.cuts` says what was done. The record key is the edits file's sha256 as before, so a new / changed / undone cut
+  rebuilds exactly that unit (builds.py `edits_problem`).
+* **Not on cut LODs:** the label review (`label_review/full_pass.py` leaves such a unit out and says so: `cut_units_skipped`; its scripts number
+  the GLB's own faces, and the app refuses any save that does not carry `cuts` on a cut file with 409 `cuts`); `label_review/common.Lod`,
+  `harvest_label_edits.py` and `lips_reference.py` ignore / refuse a cut file. The Knife itself is off while a unit's mirrored view is shown.
+* Measured (a scratch copy of `srd_wizard_49_eightieth_backpedals` human_male outfit, 0p4, 1,396 faces): one 16 cm cut across 7 faces -> 1,412
+  faces, 12 painted pieces -> 6,192 high-poly faces relabelled, post-select 72 s, the layer build read the cut shadow (11 slots) and the same
+  shadow built mirrored (`--mirror left:1.0`, 0 open edges). Tests: `test_mesh_cuts.py` (geometry), `test_label_edits.py` (KnifeCuts),
+  `tools/preview/v2/test_paint_labels.py` (KnifeTests), `test_knife.mjs` (the browser's preview against the server's cut).
+
+### Remove paint (`mesh_remove.py`; 3D Paint, user request 2026-12-05)
+
+"Add a new color to the 3D paint mode. Call it remove. ... our paint sections I want just removed from the mesh. And we should close up the
+remaining hole somehow." The painter's last swatch is the pseudo-role **`remove`** (dark grey #2B2B2B). It is stored like any role in the label
+edits of the unit + LOD (`"faces": {"<i>": "remove"}`; schema 1, or on the effective faces of a knife-cut file), always allowed
+(`label_edits.REMOVE`; `paint_labels.py` takes it on every save and names it in GET as `remove_role`, never in `roles`), and it is the USER'S
+paint only: the label review (`label_review/common.Lod` reads such a face with its own label, `apply.py` sends the user's faces back as they
+are), Clean hems (frozen like every edited face, counted as no garment) and the lips (never from / to it) do not propose or write it.
+**No LOD file is rewritten**; the painter only stops drawing the faces (**Hide removed**). The deletion happens in the post-select shadow:
+
+* **One implementation**, `mesh_remove.remove(V, F, mask, labels)` (welded vertices, triangles, the faces to delete, a label per face) ->
+  `V`, `F` (the kept faces in their order, then the fill faces; unused vertices dropped), `parent` (the input face every output face carries its
+  attributes from), `filled`, `vsrc` (per-vertex data), `info` (removed / holes / fill_faces / fans / new_vertices / trims / unfilled).
+  After the deletion the open edges are walked into loops round each vertex through the kept faces; a walk that passes a vertex twice (a
+  pinch) is split into simple loops. A loop made ONLY of edges that had two faces before is a **hole** and is filled; a loop with an edge that
+  was open before (the patch reaches the mesh's own border) is a **trim** and stays open; a removed region that leaves no open edge (a whole
+  floating fragment) just goes. **Fill:** the loop is projected on its best-fit plane and ear-clipped (no new vertex; loops up to 96 vertices
+  take the best shaped ear each time); a projection that is not a simple polygon, a loop that leaves its plane by more than 0.35 x its
+  extent, one longer than 1,500 vertices or one without an ear gets a fan round ONE new vertex at the loop's length-weighted centre. The fill
+  runs against the kept faces' edge direction, so its winding agrees with the neighbours'. **Attributes:** one parent per hole = the kept
+  face next to it whose label (role) has the most edge length round the hole (within that role: the face with the longest edge there; a tie
+  of roles: the name that sorts first), so the fill takes that face's role, body part and evidence row. Deterministic.
+  Note: a patch WITHOUT inner vertices (a few big flat faces) is re-triangulated over the same vertices, so only its role changes (to the
+  neighbours'); what disappears is whatever stood on vertices of its own (a strap, a pouch, a spike).
+* **`label_edits.py`**: `removal(module, lod, edits)` = the FINAL mesh (after the knife cuts and the role edits): `tri`, `parent` (the GLB
+  face of every final face), `bary`, `flat` / `filled`, `effective_parent`, `roles` (never `remove`), `removed`, `info`; `has_remove(edits)`.
+  `write_edited_glb(cuts=final)` writes it (a fill face gets its own flat normal) and refuses the role `remove` itself;
+  `expand_colors_npz(final)` expands `glb_face_order` / `body_part_glb_order` (every non-wearable `*_glb_order`) by `parent` and adds
+  `cut_parent_face` + **`filled_glb_order`** (1 = a fill face; the per-row arrays such as `face_label_source` stay, a fill face reads its
+  parent's row, so `remove` never appears in a GLB, a sidecar or a label array). A sidecar that does not describe its GLB (the exporter
+  dropped triangles; every reader already ignores such arrays by length) is left alone with a warning, and refused only if the new face
+  count would make it look valid.
+* **Post-select shadow** (`post_select.prepare_shadow`): `reduced/lod_error_<lv>.glb` of the shadow is that final mesh, its `_colors.npz` is
+  expanded, the record's `shadow_prep.remove` has the counts. So `align_body`, `split_pieces`, `colour_lod.py --edited-wearable`, the layer
+  build (`shell_slots.load_shell`, mirrored or not; nothing in `tools/layers` changed, the layer fingerprint is the same), the Colab layer
+  lane (post-select runs on this PC, the build reads the same shadow) and Outfit Studio need nothing else. Every face painted `remove`
+  fails the step ("nothing would be left to build").
+* **High-poly path** (`label_edits.remove_from_prep`, called for the shadow's copies of `wearcut/prep` and, for a segment-first split,
+  `segment_first/prep`): the high-poly faces whose nearest LOD face (the rule of `HighpolyTransfer`, on the mesh before the removal) is
+  painted `remove` are deleted with the same `mesh_remove.remove` and the holes closed. The transferred mask is tidied first
+  (`clean_face_mask`: 3 majority passes over the edge neighbours, then kept chips the removal would cut loose go too). Every per-face array
+  of prep.npz is carried by the parent face, `remove_parent` + `remove_filled` are added (`colour_lod.py --edited-wearable` follows the
+  module's `wearcut/labels.npz` with it), prep.json gets the counts. `wearcut.py`, `segment_first.py` and `align_body.py` then just read a
+  mesh without those faces. `HighpolyTransfer` transfers the LABELS from the final LOD mesh (a fill face counts as edited, with its role),
+  so no high-poly face is ever labelled `remove`. A prep that is not in the shadow (it would be rebuilt from `source.glb`) cannot be
+  changed there: that is a WARNING of the step ("remove paint not applied to the high-poly mesh ..."): the labelled LOD and the layers are
+  right, the re-cut wearable / pieces keep those faces.
+* **Mirror:** the removal is made per ORIGINAL face before the layer build mirrors the unit, so the half that is kept decides (a strap
+  removed on the left is gone on both sides with Mirror Left and on neither with Mirror Right).
+* **Rebuilds:** the record key is the edits file's sha256, so painting / unpainting `remove` rebuilds exactly that unit (builds.py
+  `edits_problem`), like any repaint. Agents never paint `remove` on the user's behalf.
+* Measured (a scratch copy of `african_ceremonial_outfit_04_grassland_ceremony_dress` elf_female outfit, 0p4, 1,272 closed faces): one whole
+  chest strap painted `remove` (59 faces) -> 1,226 faces, 2 holes closed with 13 faces, 0 open edges; high-poly 999,998 -> 973,406 faces
+  (27,145 removed, 10 holes, 553 fill faces, 0 open edges); post-select 51 s, layer build 35 s; the same shadow built with Mirror Left has
+  no strap, with Mirror Right two; the colour level `0p4c` (68 faces -> 2 holes, 16 fill faces) ran the same way. Tests: `test_mesh_remove.py`
+  (geometry), `test_label_edits.py` (RemovePaint), `tools/layers/test_outfit_mirror.py` (remove + mirror), `tools/preview/v2/test_paint_labels.py`
+  / `test_clean_hems.py`.
 
 ## Colour-guided LODs (`colour_lod.py`, levels `0p8c` / `0p4c` / `0p2c` / `0p1c`; 2026-11-29; made by every new conversion)
 

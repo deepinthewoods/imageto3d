@@ -109,8 +109,10 @@ def load(red, lod):
     lab = np.array(orig, dtype=object)
     p = red / 'label_edits' / f'lod_{lod}.json'
     if p.is_file():
-        for k, r in json.loads(p.read_text())['faces'].items():
-            lab[int(k)] = r
+        ed = json.loads(p.read_text())
+        if not (ed.get('cuts') or {}).get('ops'):  # (knife cuts: the faces are numbered on the cut mesh, not on this GLB; the app refuses the save)
+            for k, r in ed['faces'].items():
+                lab[int(k)] = r
     return v, f, np.array(orig, dtype=object), lab
 
 

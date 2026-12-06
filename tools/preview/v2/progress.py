@@ -307,6 +307,7 @@ class Facts:
                 base = key.split('#', 1)[0]
                 self.set_holds.setdefault(set_of(base), []).append((key, [str(r) for r in value.get('reasons') or []]))
         self.patterns = convert_list.patterns(root)
+        self.views_only = convert_list.read_views_only(root)       # "Approve (views only)" sets (user 2026-12-05): {set: record}
         locks = convert_locks(root)
         self.fails, self.job_locks = locks['fails'], locks['locks']
 
@@ -454,7 +455,8 @@ def empty_progress(error: str | None = None) -> dict:
     return {'views_done': None, 'views_total': None, 'views_state': None, 'views_task': None, 'views_attempts': None,
             'fronts_state': None, 'fronts_task': None, 'held_reason': None, 'held_kind': None, 'held_detail': None,
             'converting_step': None, 'converting_pid': None, 'convert_fails': None, 'colab_state': None, 'colab_step': None, 'error': error,
-            'convert_with': None, 'convert_with_blocked': None, 'view_actions': None, 'views_blocked': None, 'views_omitted': None}
+            'convert_with': None, 'convert_with_blocked': None, 'view_actions': None, 'views_blocked': None, 'views_omitted': None,
+            'views_only': False}
 
 
 # ------------------------------------------------------------------------------------------------------------- view choices
@@ -585,6 +587,7 @@ def unit_progress(root, set_name: str, unit: dict, job: dict | None, facts: Fact
     out = empty_progress(unit.get('error'))
     if status == 'dropped':
         return out
+    out['views_only'] = set_name in facts.views_only
     images = set((job or {}).get('views', {}).get((race, module), {}) or {}) & set(VIEWS)
     prefix = job['name'].split('--')[0] if job else None
     if job is None and status not in ('reduced', 'pin_missing'):
@@ -627,7 +630,11 @@ def unit_progress(root, set_name: str, unit: dict, job: dict | None, facts: Fact
         out.update(held_kind='held_conversions', held_reason='held for review (held_conversions/)')
     elif job and stage in convert_list.STAGES and status in ('ready', 'converting'):
         info = convert_list.status(prefix, facts.patterns)
-        if info['state'] == 'excluded':
+        if set_name in facts.views_only and info['state'] != 'listed':
+            # approved with "Approve (views only)": held on purpose until Release (its exclude lines belong to the marker)
+            out.update(held_kind='views_only', held_reason=convert_list.VIEWS_ONLY_REASON,
+                       held_detail='approved without converting; Release adds the set to the convert list')
+        elif info['state'] == 'excluded':
             out.update(held_kind='excluded', held_reason='excluded', held_detail=f'excluded by {", ".join(info["exclude"])} in convert_sets.txt')
         elif info['state'] == 'unlisted':
             out.update(held_kind='convert_list', held_reason='not in convert list', held_detail='Release adds the set to convert_sets.txt')
@@ -666,6 +673,23 @@ def _add_view_choices(root, out: dict, job: dict, race: str, module: str, images
     out.update(choices, views_omitted=omitted or None)
 
 
+def unit_views_complete(unit: dict) -> bool:
+    """The unit's four views (or the ones its module converts with) are all made and nothing flags them: no views total is not complete."""
+    p = unit.get('progress') or {}
+    total = p.get('views_total')
+    return (bool(total) and (p.get('views_done') or 0) >= total and not p.get('error') and p.get('held_kind') != 'supervisor'
+            and unit['status'] in ('views', 'ready'))
+
+
+def views_only_state(units: list[dict]) -> str | None:
+    """None when no live unit is of a views-only set; 'waiting' while views are still being made; 'done' when every live unit's views are complete
+    (Release all views-only releases exactly these sets)."""
+    live = [u for u in units if u['status'] != 'dropped' and u.get('progress')]
+    if not live or not any(u['progress'].get('views_only') for u in live):
+        return None
+    return 'done' if all(unit_views_complete(u) for u in live) else 'waiting'
+
+
 def card_badges(units: list[dict]) -> list[dict]:
     """Approved-tab card badges from the live units' progress (DESIGN_PHASE4.md H): views a/b, converting n/m, held, not in convert list,
     excluded, failed. Units without progress (a fresh derive_one) are skipped."""
@@ -689,6 +713,9 @@ def card_badges(units: list[dict]) -> list[dict]:
     held = sum(1 for u in live if u['progress']['held_kind'] in ('supervisor', 'held_conversions'))
     if held:
         badges.append({'text': f'held {held}', 'tone': 'warn'})
+    state = views_only_state(live)
+    if state:
+        badges.append({'text': 'views only: done, not converted' if state == 'done' else 'views only', 'tone': 'warn' if state == 'done' else 'info'})
     if any(u['progress']['held_kind'] == 'convert_list' for u in live):
         badges.append({'text': 'not in convert list', 'tone': 'warn'})
     if any(u['progress']['held_kind'] == 'excluded' for u in live):

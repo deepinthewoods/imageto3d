@@ -413,7 +413,7 @@ Short: files written, dimensions, attempts and known issues (checks skipped by r
 CONCEPT_RULES = """COLOURS (hue assignments, lit and shaded exactly like the base: same light direction, per-facet shading, contact shadows, crease occlusion; a shadowed facet is a darker version of the same hue, a lit one lighter; no outlines):
    GREEN ~#19D228 = primary, the dominant/largest garment area.
    BLUE ~#1E41EB = secondary, the second large area.
-   YELLOW ~#F5DC14 = tertiary: trim, belts, laces, buttons, borders, studs. Clean lemon yellow, never gold/orange/brown.
+   YELLOW ~#F5DC14 = tertiary, used SPARINGLY and only where the brief names it: a few LARGE pieces (a wide belt or sash, broad border bands, big buttons, one large medallion). Never small or repeated yellow detail: no rows of studs or rivets, no stitching, laces, piping, thin trim, filigree, small buckles or scattered yellow bits (user rule 2026-12-05: small details do not survive the conversion to 3D). Many designs have no yellow at all. Clean lemon yellow, never gold/orange/brown.
    MAGENTA ~#E119DC = accent: small motifs, gems, brooches only. Keep it true magenta (not hot pink).
    Use only the colours the brief names. No other garment hues: no white, grey, silver, black, cream, brown, orange, rust, purple, teal (linen, lace, fur and leather are expressed in these four hues). Keep each colour a large clean region; no gradients between colours, no specks.
 

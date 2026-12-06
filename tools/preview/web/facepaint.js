@@ -30,10 +30,31 @@
 // the right foot; with Left and a Wrist / Elbow hand join the right hand (or forearm + hand) is shown on both sides, so painting either one paints the right side's faces of that region). Undo / redo work across a switch (their faces are source faces).
 // "Mirror X" (the nearest face across x = 0) is switched off while the unit's own mirror is shown: it would only reach faces that
 // are not shown. With no Mirror choice the display is the GLB itself, as before.
+// Knife (user request 2026-12-04; knife.js, tools/tripo_pipeline/mesh_cuts.py): low-poly faces are big, so a colour border could only follow
+// the edges the reduction left. The Knife (button or K) adds edges: click a start point on the surface, move (a live preview line shows where
+// the cut will run: the straight screen line projected onto the surface, across every face between the two points), click the end point to
+// commit; Shift+click commits and goes on from that point; Esc drops the start point, a second Esc (or K) leaves the tool.
+// END POINTS NEVER LIE INSIDE A TRIANGLE (user change 2026-12-04): every point (start, end, each chained one) snaps to the nearest VERTEX of
+// the face under the mouse; while CTRL is held it is the nearest point on the nearest EDGE of that face instead (near an end of the edge:
+// that vertex). The marker under the mouse shows the snap target live (yellow = a vertex, light blue = a point on an edge), so no face is
+// fanned around an end point. Ctrl does nothing else while the Knife is on (no remove-from-selection click, no box). The LOD file is
+// never changed: the cut ops are saved WITH the label edits (`cuts`), and the server's one implementation makes the EFFECTIVE mesh (POST
+// /api/v2/cut_mesh) that is shown, painted and built. The first piece of a cut face keeps the face's number and the other pieces are
+// appended, so paint, marks, selection and the undo stack stay valid; the pieces start with the role / mark / selection of the face they
+// were cut from. A cut is one undo step (Ctrl+Z removes it; the faces painted after it are undone before it, as always). The edges made by
+// cuts are drawn as thin light lines. The Knife is off while the unit's mirrored view is shown (switch Mirror to None to cut: the cuts
+// stay, and are shown and built mirrored), while Original is shown, and on an approved set.
+// Remove (user request 2026-12-05; tools/tripo_pipeline/mesh_remove.py): the last swatch, "remove" (dark grey), is painted like a role
+// (click / box / Assign, Mirror X, either side of a mirrored unit, undo, save) but is not a garment colour: the faces painted with it are
+// DELETED from the unit's mesh when the set is built (the post-select step) and every hole that leaves is closed with new triangles in
+// the role of the faces round it; a patch that reaches an open edge of the mesh is just trimmed. "Hide removed" stops drawing those faces
+// (not pickable, not selected; still painted and saved) so the model can be judged without them; the closed hole itself is made by the
+// server-side build only and shows in Aligned. The server names the role (`remove_role` of GET label_edits); the lips never propose it.
 // Picking renders face ids into an offscreen buffer, so a click hits the visible face and a box takes only visible faces (Blender's
 // solid mode); in X-ray the projected face centres decide (Blender's face dots).
 import * as THREE from 'three';
 import { api } from './api.js';
+import { cutEdgePositions, cutPlane, decodeCutMesh, endRef, expandMirrorInfo, nearestCorner, plainCutMesh, previewPath, rayHit, snapHit } from './knife.js';
 import { lipPrep, lipProposals, strengthParams } from './lips.js';
 import { buildMirror, mirrorPrep, mirrorSpec, plainDisplay } from './mirror3d.js';
 import { createNavigation } from './nav.js';
@@ -116,6 +137,21 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   const markEdgeMaterial = new THREE.LineBasicMaterial({ color: 0xffffff, depthWrite: false });
   const lipEdgeMaterial = new THREE.LineBasicMaterial({ color: 0x00e5ff, depthWrite: false });
   const lipOffEdgeMaterial = new THREE.LineBasicMaterial({ color: 0x6a7280, depthWrite: false });
+  // knife: the edges cuts made (subtle, always shown), the preview line (drawn over everything) and the picked points
+  const cutEdgeMaterial = new THREE.LineBasicMaterial({ color: 0xd8f6ff, transparent: true, opacity: 0.55, depthWrite: false });
+  const knifeLineMaterial = new THREE.LineBasicMaterial({ color: 0xffe14a, depthTest: false, depthWrite: false, transparent: true });
+  const knifeBadMaterial = new THREE.LineBasicMaterial({ color: 0xff5a4a, depthTest: false, depthWrite: false, transparent: true, opacity: 0.8 });
+  const knifeDotMaterial = new THREE.PointsMaterial({ color: 0xffe14a, size: 10, sizeAttenuation: false, depthTest: false, depthWrite: false, transparent: true });
+  const knifeEdgeDotMaterial = new THREE.PointsMaterial({ color: 0x7fe9ff, size: 10, sizeAttenuation: false, depthTest: false, depthWrite: false, transparent: true });
+  const knifeLine = new THREE.Line(new THREE.BufferGeometry(), knifeLineMaterial);
+  const knifeDots = new THREE.Points(new THREE.BufferGeometry(), knifeDotMaterial);          // end points snapped to a vertex
+  const knifeEdgeDots = new THREE.Points(new THREE.BufferGeometry(), knifeEdgeDotMaterial);  // end points on an edge (Ctrl)
+  knifeLine.renderOrder = 9;
+  knifeDots.renderOrder = knifeEdgeDots.renderOrder = 10;
+  knifeLine.visible = knifeDots.visible = knifeEdgeDots.visible = false;
+  knifeLine.frustumCulled = knifeDots.frustumCulled = knifeEdgeDots.frustumCulled = false;
+  scene.add(knifeLine, knifeDots, knifeEdgeDots);
+  const raycaster = new THREE.Raycaster();
 
   // ---- state ------------------------------------------------------------------------------------------------
   let model = null;          // {key, info, n, pos, centers, orig, cur, sel, mark, hidden, geom, mesh, ..., ro, roles, colors}
@@ -125,6 +161,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   let marksOn = storage.get('paint.marks', true) !== false;   // show the review marks (stripes); off only hides them
   let xray = false;
   let mirror = !!storage.get('paint.mirror', false);
+  let hideRemoved = !!storage.get('paint.hideRemoved', false);   // do not draw the faces painted `remove` (the build deletes them and closes the hole)
   const nav = navigation.state;
   let savedView = null;      // relative view kept across loads
   let undoStack = [];
@@ -145,6 +182,11 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   let lipTimer = null;
   let lipsSaved = [];        // lips record entries of the saved file: {strength, at, faces, roles (applied role per face), rejected}
   let lipsSession = [];      // Apply lips ops since the last save (op.lips = {strength, at, rejected, undone})
+  let knifeOn = false;       // the Knife tool: the left button picks cut points instead of selecting
+  let knifeStart = null;     // the picked start point, SNAPPED (knife.js snapHit): {face, kind: 'vertex' | 'edge', corner | edge + t, point}
+  let knifeHover = null;     // {hit, path}: the snapped point under the mouse (+ its ray: eye, dir, ortho) and the preview polyline from the start (null: not connected)
+  let knifeCtrl = false;     // Ctrl is held: the point is on the nearest edge instead of the nearest vertex
+  let knifeBusy = false;     // a cut is being made by the server
 
   // ---- sizing / rendering -------------------------------------------------------------------------------------
   const size = () => ({ w: canvasBox.clientWidth || 1, h: canvasBox.clientHeight || 1 });
@@ -202,9 +244,18 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   const xrayBtn = flag('X-ray', 'See and select through the mesh (Alt+Z)', () => xray, on => setXray(on));
   const marksBtn = flag('Marks', 'Show the review marks (white stripes); hiding them changes nothing that is saved',
     () => marksOn, on => { marksOn = on; storage.set('paint.marks', on); if (model) buildMarks(); });
+  const hideRemovedBtn = flag('Hide removed', 'Do not draw the faces painted "remove", to see the model without them. The build deletes those faces '
+    + 'and closes every hole with new triangles (the closed hole shows in Aligned after the build); a patch that reaches an open edge of the mesh is just trimmed.',
+    () => hideRemoved, on => { hideRemoved = on; storage.set('paint.hideRemoved', on); if (model) applyHidden(); });
   const orthoBtn = flag('Ortho', 'Orthographic view (Numpad 5)', () => nav.ortho, on => { nav.ortho = on; nav.autoOrtho = false; request(); });
   const resetViewBtn = button('Reset view', () => resetView(), '', 'Put the camera back in its default position (the whole model, from the front)');
   const exitBtn = button('Done', () => onExit(), '', 'Leave paint mode (Tab)');
+  const KNIFE_TITLE = 'Knife (K): add edges so a colour border can run where you want it. Click a start point on the model, move (the yellow line '
+    + 'previews the cut across every face in between), click the end point. Every point snaps to the nearest vertex (yellow dot); hold Ctrl to put it '
+    + 'on the nearest edge instead (light blue dot). Shift+click: cut and go on from there. Esc: drop the start point / leave. '
+    + 'The LOD file is not changed: the cuts are saved with the paint, one undo step each.';
+  const knifeBtn = flag('Knife', KNIFE_TITLE, () => knifeOn, on => setKnife(on));
+  const knifeHint = h('div', { class: 'paint-knife-hint', hidden: true });
   const lipsBtn = flag('Preview', 'Show the proposed lip faces: thin strips between garment layers that should take the outer layer\'s role '
     + '(tinted in that role, outlined cyan; Shift+click a proposed face to exclude its patch)', () => lipsOn, on => setLips(on));
   const lipValue = h('span', { class: 'paint-lip-value' });
@@ -226,8 +277,10 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     h('div', { class: 'paint-row' }, assignBtn, mirrorBtn),
     h('div', { class: 'paint-row' }, selectRoleBtn, deselectRoleBtn),
     h('div', { class: 'paint-row' }, markBtn, clearMarksBtn),
+    h('div', { class: 'paint-row' }, knifeBtn), knifeHint,
     h('div', { class: 'paint-row' }, undoBtn, redoBtn, saveBtn),
     h('div', { class: 'paint-row' }, originalBtn, wireBtn, marksBtn, xrayBtn, orthoBtn),
+    h('div', { class: 'paint-row' }, hideRemovedBtn),
     h('div', { class: 'paint-row' }, resetViewBtn),
     h('div', { class: 'paint-lips' },
       h('div', { class: 'paint-lip-head' }, h('b', { text: 'Lips' }), lipsBtn),
@@ -240,7 +293,9 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       + 'Click select + pick role · Shift+click toggle · drag box (Shift add, Ctrl remove) · A / Alt+A all / none · Ctrl+I invert · '
       + 'L / Shift+L linked under cursor · Ctrl+L linked · Ctrl+Numpad +/- grow / shrink · H / Shift+H / Alt+H hide / reveal · Alt+Z X-ray. '
       + 'Backspace or Ctrl+Shift+A assign · M mark · Ctrl+Z / Ctrl+Shift+Z undo / redo · Ctrl+S save · Tab done. '
-      + 'Lips preview: Shift+click a proposed face to exclude / include its patch.' })),
+      + 'Lips preview: Shift+click a proposed face to exclude / include its patch. '
+      + 'K knife: click start, click end (points snap to the nearest vertex; hold Ctrl for a point on the nearest edge; Shift+click: go on from there), '
+      + 'Esc drops the start / leaves; a cut is one undo step.' })),
     h('div', { class: 'paint-row' }, exitBtn));
 
   const roleName = i => model?.roles[i] ?? '?';
@@ -254,22 +309,29 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       status.textContent = '';
       lipCount.textContent = '';
       lipValue.textContent = String(lipStrength);
-      for (const b of [lipsBtn, lipSlider, applyLipsBtn, selectLipsBtn]) b.disabled = true;
+      for (const b of [lipsBtn, lipSlider, applyLipsBtn, selectLipsBtn, knifeBtn]) b.disabled = true;
+      knifeHint.hidden = true;
       return;
     }
     const assignable = model.assignable;
     swatches.replaceChildren(...model.roles.map((name, i) => {
       if (!assignable.has(name)) return null;
-      return h('button', { type: 'button', class: 'paint-swatch' + (i === active ? ' on' : ''), title: `Make ${name} the active role`,
+      const title = i === model.removeRole ? 'remove: faces painted with it are deleted from the mesh when the set is built, and the hole is closed'
+        : `Make ${name} the active role`;
+      return h('button', { type: 'button', class: 'paint-swatch' + (i === active ? ' on' : ''), title,
         onclick: () => { active = i; drawPanel(); } },
-        h('span', { class: 'chip', style: { background: model.colors[i] } }), h('span', { text: name }));
+        h('span', { class: i === model.removeRole ? 'chip chip-remove' : 'chip', style: { background: model.colors[i] } }), h('span', { text: name }));
     }));
     activeLine.replaceChildren('Active: ', h('span', { class: 'chip', style: { background: model.colors[active] } }), h('b', { text: roleName(active) }));
     const edits = editedCount();
     const marks = countOf(model.mark);
     const selected = countOf(model.sel);
     const hidden = countOf(model.hidden);
+    const cutCount = model.cut.ops.length;
+    const removed = removedCount();
     counts.textContent = `${selected.toLocaleString()} / ${model.n.toLocaleString()} selected · ${edits} painted · ${marks} marked`
+      + (removed ? ` · ${removed} to remove${hideRemoved ? ' (not shown)' : ''}` : '')
+      + (cutCount ? ` · ${cutCount} cut${cutCount === 1 ? '' : 's'} (${(model.n - model.n0).toLocaleString()} faces added)` : '')
       + (hidden ? ` · ${hidden} hidden` : '')
       + (model.mirrorShown ? ` · mirrored ${model.mirror.side} (${countOf(model.absent).toLocaleString()} faces of the other half not shown)` : '');
     const dirty = isDirty();
@@ -281,7 +343,17 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     undoBtn.disabled = !can || !undoStack.length;
     redoBtn.disabled = !can || !redoStack.length;
     saveBtn.disabled = model.ro || !dirty || !!saving;
-    for (const [b, on] of [[mirrorBtn, mirror && !model.mirrorShown], [originalBtn, showOriginal], [wireBtn, wire], [marksBtn, marksOn], [xrayBtn, xray], [orthoBtn, nav.ortho], [lipsBtn, lipsOn]]) b.classList.toggle('on', on);
+    for (const [b, on] of [[mirrorBtn, mirror && !model.mirrorShown], [originalBtn, showOriginal], [wireBtn, wire], [marksBtn, marksOn], [xrayBtn, xray], [orthoBtn, nav.ortho], [lipsBtn, lipsOn], [knifeBtn, knifeOn], [hideRemovedBtn, hideRemoved]]) b.classList.toggle('on', on);
+    hideRemovedBtn.disabled = model.removeRole < 0;
+    const noKnife = knifeBlock();
+    knifeBtn.disabled = !can || (!!noKnife && !knifeOn);
+    knifeBtn.title = noKnife ? `Knife not available: ${noKnife}` : KNIFE_TITLE;
+    knifeHint.hidden = !knifeOn;
+    const snapText = knifeCtrl ? 'on the nearest edge (Ctrl)' : 'snaps to the nearest vertex; hold Ctrl for a point on an edge';
+    knifeHint.textContent = !knifeOn ? '' : knifeBusy ? 'Knife: cutting...' : !knifeStart ? `Knife: click the start point: ${snapText} (Esc / K: leave)`
+      : knifeHover?.hit && !knifeHover.path ? 'Knife: no cut between these two points (not connected, the same point, or only along existing edges)'
+        : `Knife: click the end point: ${snapText} (Shift+click: cut and go on; Esc: drop the start)`;
+    canvas.style.cursor = knifeOn ? 'crosshair' : '';
     lipValue.textContent = String(lipStrength);
     const lip = lipCounts();
     lipCount.textContent = !lipsOn ? '' : !lip ? 'computing...'
@@ -293,6 +365,15 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   }
 
   const countOf = arr => { let c = 0; for (let i = 0; i < arr.length; i++) c += arr[i] ? 1 : 0; return c; };
+  /** The face is painted `remove` and "Hide removed" is on: it is not drawn, picked or selected (it stays painted). */
+  const gone = i => hideRemoved && !showOriginal && model.removeRole >= 0 && model.cur[i] === model.removeRole;
+  /** A face that is not drawn: hidden by the user (H), or a removed face while "Hide removed" is on. */
+  const unseen = i => !!model.hidden[i] || gone(i);
+  function removedCount() {
+    let c = 0;
+    if (model.removeRole >= 0) for (let i = 0; i < model.n; i++) if (model.cur[i] === model.removeRole) c++;
+    return c;
+  }
   function editedCount() {
     let c = 0;
     for (let i = 0; i < model.n; i++) if (model.cur[i] !== model.orig[i]) c++;
@@ -302,13 +383,16 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   // ---- model ------------------------------------------------------------------------------------------------
   function disposeModel() {
     if (!model) return;
-    for (const obj of [model.mesh, model.idMesh, model.markMesh, model.wire, model.selEdges, model.markEdges, model.lipEdges, model.lipOffEdges]) {
+    for (const obj of [model.mesh, model.idMesh, model.markMesh, model.wire, model.selEdges, model.markEdges, model.lipEdges, model.lipOffEdges, model.cutEdges]) {
       if (!obj) continue;
       obj.parent?.remove(obj);
       if (obj.geometry !== model.geom) obj.geometry?.dispose();
     }
     model.geom.dispose();
     model = null;
+    knifeStart = null;
+    knifeHover = null;
+    drawKnife();
   }
 
   /**
@@ -346,11 +430,67 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       return;
     }
     if (mine !== loads || !running) return;
-    build(key, target, info, gltf);
+    // knife cuts saved with the edits: the effective mesh comes from the server (the one implementation), never from this page
+    let cut = null;
+    let cutError = null;
+    const savedOps = info.edits && !info.edits.error && !info.stale ? (info.edits.cuts?.ops || []) : [];
+    if (savedOps.length) {
+      try {
+        cut = decodeCutMesh(await api.cutMesh(cutBody(target, info, savedOps)), savedOps);
+      } catch (error) {
+        cutError = error.message || 'error';
+      }
+      if (mine !== loads || !running) return;
+    }
+    build(key, target, info, gltf, cut, cutError);
     setMessage(null);
+    await restoreStash(key, info, mine);
   }
 
-  function build(key, target, info, gltf) {
+  const cutBody = (target, info, ops) => ({ id: target.itemId, race: target.race, module: target.module, lod: target.lod, job: target.job,
+    source_sha256: info.source_sha256, cuts: ops });
+
+  function addNote(text) {
+    model.notes.push(text);
+    warn.textContent = model.notes.join(' ');
+    warn.hidden = false;
+  }
+
+  /** Edits whose save failed earlier (this browser), on top of what was loaded; a stash with other knife cuts brings its own mesh. */
+  async function restoreStash(key, info, mine) {
+    const m = model;
+    const stash = storage.get(STASH + key);
+    if (!m || !stash || stash.sha !== info.source_sha256 || m.ro) return;
+    const ops = Array.isArray(stash.cuts) ? stash.cuts : null;
+    if (!ops && m.cut.ops.length) {
+      addNote('Unsaved edits from an earlier failed save were made before this LOD was cut: they are not restored.');
+      return;
+    }
+    if (ops && JSON.stringify(ops) !== JSON.stringify(m.cut.ops)) {
+      try {
+        const mesh = ops.length ? decodeCutMesh(await api.cutMesh(cutBody(m.target, info, ops)), ops) : plainCutMesh(m.pos0, m.n0);
+        if (mine !== loads || model !== m) return;
+        setMesh(mesh, false);
+      } catch (error) {
+        if (mine === loads && model === m) addNote(`Unsaved edits from an earlier failed save were not restored (their knife cuts: ${error.message}).`);
+        return;
+      }
+    }
+    const n = m.n;
+    for (let i = 0; i < n; i++) m.cur[i] = m.orig[i];
+    for (const [k, name] of Object.entries(stash.faces || {})) {
+      const r = m.roles.indexOf(name);
+      if (Number(k) < n && r >= 0) m.cur[Number(k)] = r;
+    }
+    m.mark.fill(0);
+    for (const i of stash.marks || []) if (i < n) m.mark[i] = 1;
+    lipsSaved = lipEntries(stash.lips, stash.faces);
+    addNote('Unsaved edits from an earlier failed save were restored: Save to keep them.');
+    repaint();
+    buildMarks();
+  }
+
+  function build(key, target, info, gltf, cut = null, cutError = null) {
     gltf.scene.updateMatrixWorld(true);
     // FILE order (meshes[m].primitives[k]), the face index contract: GLTFLoader's parser associations give each three.js mesh its
     // (mesh, primitive); a mesh used by two nodes counts once.
@@ -373,16 +513,20 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       || (p.mesh.material?.name || '') !== info.primitives[i].material)) {
       problems.push('the loaded GLB does not match the server\'s triangle order (reload)');
     }
-    const n = prims.reduce((a, p) => a + p.faces, 0);
+    const n0 = prims.reduce((a, p) => a + p.faces, 0);
     const roles = [...info.roles];
     const colorHex = { ...info.colors };
+    // the pseudo-role `remove` (user 2026-12-05): painted like a role; the build deletes those faces and closes the holes. Not one of the
+    // palette roles (`info.roles`), so nothing automatic (lips) proposes it. An older server does not name it: no swatch then.
+    const removeName = typeof info.remove_role === 'string' && info.remove_role ? info.remove_role : null;
+    if (removeName && !roles.includes(removeName)) roles.push(removeName);
     const roleIndex = name => {
       let i = roles.indexOf(name);
       if (i < 0) { roles.push(name); i = roles.length - 1; }
       return i;
     };
-    const pos = new Float32Array(n * 9);
-    const orig = new Uint8Array(n);
+    const pos0 = new Float32Array(n0 * 9);
+    const orig0 = new Uint8Array(n0);
     let f = 0;
     const v = new THREE.Vector3();
     for (const { mesh } of prims) {
@@ -394,24 +538,32 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       const r = roleIndex(name);
       const count = (idx ? idx.count : p.count) / 3;
       for (let t = 0; t < count; t++, f++) {
-        orig[f] = r;
+        orig0[f] = r;
         for (let k = 0; k < 3; k++) {
           const vi = idx ? idx.getX(t * 3 + k) : t * 3 + k;
           v.fromBufferAttribute(p, vi).applyMatrix4(mesh.matrixWorld);
-          pos.set([v.x, v.y, v.z], f * 9 + k * 3);
+          pos0.set([v.x, v.y, v.z], f * 9 + k * 3);
         }
       }
     }
     for (const { mesh } of prims) { mesh.geometry.dispose(); mesh.material?.dispose?.(); }
 
-    const centers = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) {
-      for (let c = 0; c < 3; c++) centers[i * 3 + c] = (pos[i * 9 + c] + pos[i * 9 + 3 + c] + pos[i * 9 + 6 + c]) / 3;
-    }
+    // knife cuts: the EFFECTIVE mesh (the server's) replaces the GLB's triangles; every piece's own role is its GLB face's (`parent`)
+    const rec = info.edits;
+    if (cutError) problems.push(`the knife cuts saved with these edits could not be applied (${cutError}): the uncut model is shown without the saved paint`);
+    if (cut && cut.n0 !== n0) { cut = null; cutError = 'mismatch'; problems.push('the cut mesh does not match the loaded GLB (reload)'); }
+    if (cut && rec?.cuts?.mesh_sha256 && cut.sha !== rec.cuts.mesh_sha256) problems.push('the saved knife cuts give another mesh than the one that was painted (another version of the cut code)');
+    const mesh0 = cut || plainCutMesh(pos0, n0);
+    const n = mesh0.n;
+    const pos = mesh0.pos;
+    const orig = cut ? Uint8Array.from(cut.parent, parent => orig0[parent]) : orig0;
+    const centers = centersOf(pos, n);
     const colors = roles.map(name => colorHex[name] || '#ff8000');
     model = {
-      key, target, info, n, pos, centers, orig, cur: orig.slice(), sel: new Uint8Array(n), mark: new Uint8Array(n), hidden: new Uint8Array(n),
-      geom: null, roles, colors, linear: colors.map(c => new THREE.Color(c)), assignable: new Set(info.roles), locked: !!target.locked,
+      key, target, info, n, n0, pos, pos0, orig0, cut: mesh0, notes: [],
+      centers, orig, cur: orig.slice(), sel: new Uint8Array(n), mark: new Uint8Array(n), hidden: new Uint8Array(n),
+      geom: null, roles, colors, linear: colors.map(c => new THREE.Color(c)), assignable: new Set(removeName ? [...info.roles, removeName] : info.roles),
+      removeRole: removeName ? roles.indexOf(removeName) : -1, goneKey: '', locked: !!target.locked,
       ro: !!target.locked || problems.length > 0, adjacency: null, grid: null,
       mirror: target.mirror?.side ? { side: target.mirror.side, snap: Number(target.mirror.snap) || 0, hand_join: target.mirror.hand_join } : null, mirrorShown: false, prep: undefined,
       absent: new Uint8Array(n), dn: 0, dpos: null, dsrc: null, dcenters: null,
@@ -421,13 +573,13 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     if (model.mirror && !model.mirrorShown) problems.push('the mirrored preview is not available for this unit (no plane data): the whole model is shown');
 
     // saved edits on top of the GLB's labels (only when painted on this very GLB)
-    const notes = [...problems];
-    const rec = info.edits;
+    const notes = model.notes;
+    notes.push(...problems);
     if (rec?.error) {
       notes.push(`The saved edits file is unreadable (${rec.error}); saving replaces it (the old one is kept in history).`);
     } else if (rec && info.stale) {
       notes.push(`Saved edits (${Object.keys(rec.faces || {}).length} faces, ${(rec.marks || []).length} marks) were painted on an older GLB and are not shown; saving replaces them (kept in history).`);
-    } else if (rec) {
+    } else if (rec && !cutError) {
       let unknown = 0;
       for (const [k, name] of Object.entries(rec.faces || {})) {
         const i = Number(k);
@@ -440,19 +592,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     }
     baseUpdatedAt = rec && !rec.error ? (rec.updated_at ?? null) : null;    // the server's check that nobody saved in between
     savedKey = editsKey();                     // what is shown now counts as saved (a stale / unreadable file is only replaced by a real edit)
-    // edits whose save failed earlier (this browser)
-    const stash = storage.get(STASH + key);
-    if (stash && stash.sha === info.source_sha256 && !model.ro) {
-      for (let i = 0; i < n; i++) model.cur[i] = model.orig[i];
-      for (const [k, name] of Object.entries(stash.faces || {})) {
-        const r = model.roles.indexOf(name);
-        if (Number(k) < n && r >= 0) model.cur[Number(k)] = r;
-      }
-      model.mark.fill(0);
-      for (const i of stash.marks || []) if (i < n) model.mark[i] = 1;
-      lipsSaved = lipEntries(stash.lips, stash.faces);
-      notes.push('Unsaved edits from an earlier failed save were restored: Save to keep them.');
-    }
+    // (edits whose save failed earlier in this browser: restoreStash, after the build)
     if (model.locked) notes.unshift('The set is approved: labels are view only (Back to 3D to edit).');
     warn.textContent = notes.join(' ');
     warn.hidden = !notes.length;
@@ -466,9 +606,45 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     repaint();
     buildMarks();
     buildWire();
+    buildCutEdges();
     setXray(xray);
+    if (knifeOn && knifeBlock()) setKnife(false);
     drawPanel();
     request();
+  }
+
+  function centersOf(pos, n) {
+    const centers = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      for (let c = 0; c < 3; c++) centers[i * 3 + c] = (pos[i * 9 + c] + pos[i * 9 + 3 + c] + pos[i * 9 + 6 + c]) / 3;
+    }
+    return centers;
+  }
+
+  /**
+   * Show another effective mesh of the same GLB (a knife cut was made, undone or redone; `mesh` = knife.js decodeCutMesh / plainCutMesh).
+   * Face numbers are stable (the first piece keeps the cut face's number, the others are appended), so the per-face state is kept and
+   * only its length changes: `grow` = the new faces take the role / mark / selection / hidden state of the face they were cut from;
+   * a shorter mesh (undo) drops the appended faces.
+   */
+  function setMesh(mesh, grow) {
+    const old = model.n;
+    const fit = arr => {
+      const out = new Uint8Array(mesh.n);
+      out.set(arr.subarray(0, Math.min(old, mesh.n)));
+      if (grow) for (let i = old; i < mesh.n; i++) out[i] = out[mesh.origin[i]];
+      return out;
+    };
+    for (const name of ['cur', 'sel', 'mark', 'hidden']) model[name] = fit(model[name]);
+    Object.assign(model, { cut: mesh, n: mesh.n, pos: mesh.pos, centers: centersOf(mesh.pos, mesh.n),
+      orig: Uint8Array.from(mesh.parent, parent => model.orig0[parent]), adjacency: null, grid: null, prep: undefined, lipPrep: null });
+    lipResult = null;
+    lipExcluded.clear();
+    knifeStart = null;
+    knifeHover = null;
+    makeDisplay();
+    applyHidden();
+    drawKnife();
   }
 
   /**
@@ -476,7 +652,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
    * (model.dsrc) and the faces that are not shown (model.absent). Without a choice the display is the source itself.
    */
   function makeDisplay() {
-    for (const slot of ['mesh', 'idMesh', 'markMesh', 'wire', 'selEdges', 'markEdges', 'lipEdges', 'lipOffEdges']) {
+    for (const slot of ['mesh', 'idMesh', 'markMesh', 'wire', 'selEdges', 'markEdges', 'lipEdges', 'lipOffEdges', 'cutEdges']) {
       const obj = model[slot];
       if (!obj) continue;
       obj.parent?.remove(obj);
@@ -484,9 +660,11 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       model[slot] = null;
     }
     model.geom?.dispose();
+    model.goneKey = '';        // (a new geometry draws every face until drawVisible runs)
     let shown = null;
     if (model.mirror) {
-      if (model.prep === undefined) model.prep = mirrorPrep(model.pos, model.n, model.info.mirror_info);
+      // (the parts of mirror_info are per GLB face: with knife cuts every piece reads its parent's)
+      if (model.prep === undefined) model.prep = mirrorPrep(model.pos, model.n, model.cut.ops.length ? expandMirrorInfo(model.info.mirror_info, model.cut.parent) : model.info.mirror_info);
       if (model.prep) shown = buildMirror(model.prep, model.mirror.side, model.mirror.snap, model.mirror.hand_join);
     }
     model.mirrorShown = !!shown;
@@ -522,7 +700,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   }
 
   /** A source face that takes no part in selection / editing now: hidden by the user, or of the half that is not shown. */
-  const off = i => model.hidden[i] || model.absent[i];
+  const off = i => model.hidden[i] || model.absent[i] || gone(i);
 
   /** The unit's Mirror choice changed ({side, snap, hand_join?} | null): redraw the same faces (edits, marks, undo and the camera stay). */
   function setMirror(choice) {
@@ -532,6 +710,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     model.mirror = next;
     makeDisplay();
     applyHidden();
+    if (knifeOn && model.mirrorShown) setKnife(false);       // the Knife works on the model as generated
   }
 
   function relativeView() {
@@ -570,7 +749,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     let any = false;
     for (let d = 0; d < model.dn; d++) {
       const i = model.dsrc[d];
-      if (model.hidden[i] || (useSelection && !model.sel[i])) continue;
+      if (unseen(i) || (useSelection && !model.sel[i])) continue;
       for (let k = 0; k < 3; k++) box.expandByPoint(p.fromArray(model.dpos, d * 9 + k * 3));
       any = true;
     }
@@ -580,6 +759,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   // ---- drawing of roles / selection / marks / wire ------------------------------------------------------------
   function repaint() {
     if (!model) return;
+    if (goneKeyOf() !== model.goneKey) drawVisible();     // "Hide removed": the painted set changed (assign, undo, Original)
     const col = model.geom.attributes.color.array;
     const c = new THREE.Color();
     const lip = lipsOn && lipResult && !showOriginal ? lipResult : null;
@@ -609,12 +789,12 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
 
   function edgeGeometry(flags) {
     let count = 0;
-    for (let d = 0; d < model.dn; d++) if (flags[model.dsrc[d]] && !model.hidden[model.dsrc[d]]) count++;
+    for (let d = 0; d < model.dn; d++) if (flags[model.dsrc[d]] && !unseen(model.dsrc[d])) count++;
     const out = new Float32Array(count * 18);
     let o = 0;
     for (let d = 0; d < model.dn; d++) {
       const i = model.dsrc[d];
-      if (!flags[i] || model.hidden[i]) continue;
+      if (!flags[i] || unseen(i)) continue;
       const b = d * 9;
       for (const [a, z] of [[0, 3], [3, 6], [6, 0]]) {
         out.set(model.dpos.subarray(b + a, b + a + 3), o); o += 3;
@@ -635,7 +815,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
 
   function buildMarks() {
     const idx = [];
-    for (let d = 0; d < model.dn; d++) if (model.mark[model.dsrc[d]] && !model.hidden[model.dsrc[d]]) idx.push(d * 3, d * 3 + 1, d * 3 + 2);
+    for (let d = 0; d < model.dn; d++) if (model.mark[model.dsrc[d]] && !unseen(model.dsrc[d])) idx.push(d * 3, d * 3 + 1, d * 3 + 2);
     model.markMesh.geometry.setIndex(idx);
     buildEdges('markEdges', model.mark, markEdgeMaterial, 4);
     model.markMesh.visible = marksOn;
@@ -654,12 +834,42 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     request();
   }
 
-  function applyHidden() {
+  /** The edges knife cuts made, as thin light lines (not while the mirrored view is shown: its triangles are clipped and reflected). */
+  function buildCutEdges() {
+    if (!model) return;
+    if (model.cutEdges) { scene.remove(model.cutEdges); model.cutEdges.geometry.dispose(); model.cutEdges = null; }
+    if (model.cut.ops.length && !model.mirrorShown) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(cutEdgePositions(model.pos, model.n, model.cut.flags, i => unseen(i)), 3));
+      model.cutEdges = new THREE.LineSegments(g, cutEdgeMaterial);
+      model.cutEdges.renderOrder = 2;
+      scene.add(model.cutEdges);
+    }
+    request();
+  }
+
+  /** Which faces "Hide removed" takes out of the picture now (a change of it rebuilds what is drawn: repaint). */
+  function goneKeyOf() {
+    if (!hideRemoved || showOriginal || model.removeRole < 0) return '';
+    const out = [];
+    for (let i = 0; i < model.n; i++) if (model.cur[i] === model.removeRole) out.push(i);
+    return out.join(',');
+  }
+
+  /** The drawn triangles (index buffer) and the overlays that follow them: everything but the faces that are not seen. */
+  function drawVisible() {
+    model.goneKey = goneKeyOf();
+    for (let i = 0; i < model.n; i++) if (gone(i)) model.sel[i] = 0;        // what is not drawn is not selected
     const idx = [];
-    for (let d = 0; d < model.dn; d++) if (!model.hidden[model.dsrc[d]]) idx.push(d * 3, d * 3 + 1, d * 3 + 2);
+    for (let d = 0; d < model.dn; d++) if (!unseen(model.dsrc[d])) idx.push(d * 3, d * 3 + 1, d * 3 + 2);
     model.geom.setIndex(idx);
     buildMarks();
     buildWire();
+    buildCutEdges();
+  }
+
+  function applyHidden() {
+    drawVisible();
     repaint();
     scheduleLips(0);
   }
@@ -670,7 +880,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     surface.opacity = xray ? 0.5 : 1;
     surface.depthWrite = !xray;
     surface.needsUpdate = true;
-    for (const m of [selEdgeMaterial, markEdgeMaterial, markMaterial, lipEdgeMaterial, lipOffEdgeMaterial]) { m.depthTest = !xray; m.needsUpdate = true; }
+    for (const m of [selEdgeMaterial, markEdgeMaterial, markMaterial, lipEdgeMaterial, lipOffEdgeMaterial, cutEdgeMaterial]) { m.depthTest = !xray; m.needsUpdate = true; }
     drawPanel();
     request();
   }
@@ -716,7 +926,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     const out = new Float32Array(model.dn * 2).fill(NaN);
     const v = new THREE.Vector4();
     for (let i = 0; i < model.dn; i++) {
-      if (model.hidden[model.dsrc[i]]) continue;
+      if (unseen(model.dsrc[i])) continue;
       v.set(model.dcenters[i * 3], model.dcenters[i * 3 + 1], model.dcenters[i * 3 + 2], 1).applyMatrix4(m);
       if (v.w <= 0 && !nav.ortho) continue;
       const x = v.x / v.w;
@@ -1002,6 +1212,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   }
 
   function redoOp(op) {
+    if (op.kind === 'cut') { setMesh(op.after, true); return; }
     const arr = op.kind === 'assign' ? model.cur : model.mark;
     if (typeof op.after === 'number') for (const f of op.faces) arr[f] = op.after;
     else op.faces.forEach((f, k) => { arr[f] = op.after[k]; });     // Apply lips: a role per face
@@ -1009,6 +1220,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   }
 
   function undoOp(op) {
+    if (op.kind === 'cut') { setMesh(op.before, false); return; }     // (everything done after the cut was undone before it)
     const arr = op.kind === 'assign' ? model.cur : model.mark;
     op.faces.forEach((f, k) => { arr[f] = op.before[k]; });
     changed(op.kind);
@@ -1038,6 +1250,138 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     drawPanel();
   }
 
+  // ---- knife (knife.js; the cut itself is the server's: POST /api/v2/cut_mesh) -------------------------------------
+  /** Why the Knife cannot be used on what is shown, or null. */
+  function knifeBlock() {
+    if (!model) return 'no model';
+    if (model.ro) return model.locked ? 'the set is approved' : 'this LOD is view only';
+    if (showOriginal) return 'the original labels are shown';
+    if (!model.info.knife) return 'the app server is older than this page: restart the app';
+    if (!model.info.knife.available) return model.info.knife.reason || 'not available for this GLB';
+    if (model.mirrorShown) return 'the mirrored view is shown: switch Mirror to None to cut (the cuts stay when the mirror is switched on again)';
+    return null;
+  }
+
+  function setKnife(on) {
+    if (on) {
+      if (refuse()) return;
+      const why = knifeBlock();
+      if (why) { toast(`Knife: ${why}`, { ms: 6000 }); return; }
+      if (lipsOn) setLips(false);
+    }
+    knifeOn = !!on;
+    knifeStart = null;
+    knifeHover = null;
+    drawKnife();
+    drawPanel();
+  }
+
+  /**
+   * The END POINT under css point (x, y): the surface hit snapped to the nearest vertex of its face, or with `onEdge` (Ctrl) to the nearest
+   * point on its nearest edge (knife.js snapHit), plus the ray it was picked with; null off the model. Hidden faces are skipped.
+   */
+  function knifeHit(x, y, onEdge = knifeCtrl) {
+    if (!model) return null;
+    const { w, h: hh } = size();
+    updateCamera();
+    const cam = camera();
+    raycaster.setFromCamera(new THREE.Vector2((x / w) * 2 - 1, 1 - (y / hh) * 2), cam);
+    const o = raycaster.ray.origin;
+    const d = raycaster.ray.direction;
+    const hit = rayHit(model.pos, model.n, [o.x, o.y, o.z], [d.x, d.y, d.z], off);
+    return hit ? { ...snapHit(model.pos, hit, onEdge), eye: [o.x, o.y, o.z], dir: [d.x, d.y, d.z], ortho: !!cam.isOrthographicCamera } : null;
+  }
+
+  /** Ctrl went down / up (or the mouse moved with it): the snap target under the mouse changes at once. */
+  function setKnifeCtrl(on) {
+    if (knifeCtrl === !!on) return;
+    knifeCtrl = !!on;
+    if (knifeOn && mouse) knifeMove(mouse);
+    if (knifeOn) drawPanel();
+  }
+
+  /** The cut plane of start point `a` and end point `b` as seen NOW (b's ray: the eye, or the view direction in ortho). */
+  const knifePlane = (a, b) => cutPlane(a.point, b.point, b.eye, b.dir, b.ortho);
+
+  function knifeMove(p) {
+    if (!knifeOn || knifeBusy || !model) return;
+    const hit = knifeHit(p.x, p.y);
+    let path = null;
+    if (hit && knifeStart) {
+      const normal = knifePlane(knifeStart, hit);
+      if (normal) path = previewPath(model.pos, model.n, adjacency().faceVerts, knifeStart, hit, normal);
+    }
+    const was = knifeHover;
+    knifeHover = hit ? { hit, path } : null;
+    drawKnife();
+    if (!!was?.path !== !!path || !!was !== !!knifeHover) drawPanel();
+  }
+
+  /**
+   * The preview: the picked start point and the snap target under the mouse (yellow dot = a vertex, light blue = a point on an edge) and the
+   * line of the cut between them (red and straight: no cut there).
+   */
+  function drawKnife() {
+    const dots = { vertex: [], edge: [] };
+    if (knifeOn && knifeStart) dots[knifeStart.kind].push(...knifeStart.point);
+    if (knifeOn && knifeHover?.hit) dots[knifeHover.hit.kind].push(...knifeHover.hit.point);
+    for (const [object, list] of [[knifeDots, dots.vertex], [knifeEdgeDots, dots.edge]]) {
+      object.geometry.dispose();
+      object.geometry = new THREE.BufferGeometry();
+      object.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(list), 3));
+      object.visible = list.length > 0;
+    }
+    const line = knifeOn && knifeStart && knifeHover?.hit ? (knifeHover.path || [...knifeStart.point, ...knifeHover.hit.point]) : null;
+    knifeLine.geometry.dispose();
+    knifeLine.geometry = new THREE.BufferGeometry();
+    knifeLine.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(line || []), 3));
+    knifeLine.material = line && !knifeHover.path ? knifeBadMaterial : knifeLineMaterial;
+    knifeLine.visible = !!line;
+    request();
+  }
+
+  /** A left click with the Knife: the first sets the start point, the second commits the cut (Shift: and goes on from its end). */
+  function knifeClick(p, event) {
+    if (knifeBusy) return undefined;
+    const why = knifeBlock();
+    if (why) { toast(`Knife: ${why}`, { ms: 6000 }); setKnife(false); return undefined; }
+    const hit = knifeHit(p.x, p.y);
+    if (!hit) { toast('Knife: click on the model', { ms: 1500 }); return undefined; }
+    if (!knifeStart) {
+      knifeStart = hit;
+      knifeHover = null;
+      drawKnife();
+      drawPanel();
+      return undefined;
+    }
+    return knifeCommit(knifeStart, hit, !!event?.shiftKey, p);
+  }
+
+  /** Make the cut from `a` to `b`: the server applies it to the cuts so far and returns the new effective mesh (one undo step). */
+  async function knifeCommit(a, b, chain, at) {
+    const normal = knifePlane(a, b);
+    if (!normal) { toast('Knife: the two points are the same', { ms: 2500 }); return; }
+    const m = model;
+    const op = { a: endRef(a), b: endRef(b), normal };          // (end points: a vertex or a point on an edge, never inside a face)
+    const ops = [...m.cut.ops, op];
+    knifeBusy = true;
+    drawPanel();
+    try {
+      const mesh = decodeCutMesh(await api.cutMesh(cutBody(m.target, m.info, ops)), ops);
+      if (model !== m) return;
+      const before = m.cut;
+      setMesh(mesh, true);
+      push({ kind: 'cut', before, after: mesh });
+      if (chain && knifeOn) knifeStart = nearestCorner(model.pos, model.n, b.point, off);      // go on from the end point: a vertex of the new mesh
+      toast(`Cut: ${mesh.n - before.n} face${mesh.n - before.n === 1 ? '' : 's'} added`, { ms: 2000 });
+    } catch (error) {
+      if (model === m) toast(`Knife: ${error.message}`, { ms: 7000 });
+    } finally {
+      knifeBusy = false;
+      if (model === m) { drawKnife(); drawPanel(); }
+    }
+  }
+
   // ---- lips (lips.js) -------------------------------------------------------------------------------------------
   function resetLips() {
     clearTimeout(lipTimer);
@@ -1051,6 +1395,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
 
   function setLips(on) {
     if (on && refuse()) return;
+    if (on && knifeOn) setKnife(false);
     lipsOn = !!on;
     lipExcluded.clear();
     clearTimeout(lipTimer);
@@ -1075,7 +1420,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     const noFrom = new Set();
     const noTo = new Set();
     model.roles.forEach((name, i) => {
-      if (name === 'base') { noFrom.add(i); noTo.add(i); } else if (!model.assignable.has(name)) noTo.add(i);   // never propose base / uncertain
+      if (name === 'base' || i === model.removeRole) { noFrom.add(i); noTo.add(i); } else if (!model.assignable.has(name)) noTo.add(i);   // never propose base / uncertain / remove
     });
     const frozen = model.mirrorShown ? Uint8Array.from(model.hidden, (h, i) => (h || model.absent[i] ? 1 : 0)) : model.hidden;   // not shown = not proposed
     lipResult = lipProposals(model.lipPrep, model.cur, { ...strengthParams(lipStrength), noFrom, noTo, frozen });
@@ -1190,7 +1535,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       if (model.cur[i] !== model.orig[i]) faces[i] = model.roles[model.cur[i]];
       if (model.mark[i]) marks.push(i);
     }
-    return { faces, marks, lips: lipsRecord() };
+    return { faces, marks, lips: lipsRecord(), cuts: model.cut.ops };
   }
   const editsKey = () => JSON.stringify(editsOf());
   const isDirty = () => !!model && !model.ro && editsKey() !== savedKey;
@@ -1201,11 +1546,12 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     if (saving) await saving.catch(() => {});
     if (!isDirty()) return true;
     const m = model;
-    const { faces, marks, lips } = editsOf();
-    const key = JSON.stringify({ faces, marks, lips });
+    const { faces, marks, lips, cuts } = editsOf();
+    const key = JSON.stringify({ faces, marks, lips, cuts });
     const t = m.target;
+    // `cuts` is always sent (the knife ops the face numbers belong to; [] = none): the server refuses a save without it on a cut file
     const body = { id: t.itemId, race: t.race, module: t.module, lod: t.lod, job: t.job, source_sha256: m.info.source_sha256,
-      face_count: m.n, base_updated_at: baseUpdatedAt, faces, marks, lips };
+      face_count: m.n, base_updated_at: baseUpdatedAt, faces, marks, lips, cuts };
     saving = api.saveLabelEdits(body);
     drawPanel();
     try {
@@ -1217,14 +1563,15 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
         lipsSaved = lipEntries(lips, faces);
         lipsSession = [];
       }
-      onSaved({ ...t, faces: result.faces, marks: result.marks, updated_at: result.updated_at });
+      onSaved({ ...t, faces: result.faces, marks: result.marks, cuts: cuts.length, updated_at: result.updated_at });
       toast(`Labels saved: ${result.faces} painted, ${result.marks} marked (${pretty(t.race)} ${pretty(t.module)} ${lodLabel(t.lod)})`, { ms: 3000 });
       return true;
     } catch (error) {
-      storage.set(STASH + m.key, { sha: m.info.source_sha256, faces, marks, lips, at: Date.now() });
+      storage.set(STASH + m.key, { sha: m.info.source_sha256, faces, marks, lips, cuts, at: Date.now() });
       const why = error.code === 'glb' ? 'the GLB changed since it was loaded'
         : error.code === 'changed' ? 'the labels were saved elsewhere meanwhile'
-          : error.code === 'locked' ? 'the set is approved' : error.message;
+          : error.code === 'locked' ? 'the set is approved'
+            : error.code === 'cuts' ? 'the saved edits have knife cuts this page did not load (reload the page)' : error.message;
       toast(`Labels NOT saved: ${why}. Your edits are kept in this browser and come back when this LOD is opened again.`, { ms: 12000 });
       return false;
     } finally {
@@ -1234,14 +1581,15 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   }
 
   /** Save when there is anything unsaved (before another LOD / unit / closing). */
+  /** Save unsaved edits; false when a save was needed and failed (the caller should not go on as if they were saved). */
   async function flush() {
-    if (isDirty()) await save();
+    return (await save()) !== false;      // save() waits for a running save and is a no-op when nothing is unsaved
   }
 
   function beforeUnload(event) {
     if (!isDirty()) return;
-    const { faces, marks, lips } = editsOf();
-    storage.set(STASH + model.key, { sha: model.info.source_sha256, faces, marks, lips, at: Date.now() });
+    const { faces, marks, lips, cuts } = editsOf();
+    storage.set(STASH + model.key, { sha: model.info.source_sha256, faces, marks, lips, cuts, at: Date.now() });
     event.preventDefault();
     event.returnValue = '';
   }
@@ -1260,6 +1608,11 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   // middle / right drag, wheel, context menu: nav.js (its own listeners on the canvas). Here: the left button's selection.
   canvas.addEventListener('pointermove', event => {
     mouse = local(event);
+    if (knifeOn) {
+      const held = event.ctrlKey || event.metaKey;
+      if (held !== knifeCtrl) { knifeCtrl = held; drawPanel(); }
+      knifeMove(mouse);
+    }
     if (!drag) return;
     const p = mouse;
     drag.last = p;
@@ -1280,8 +1633,9 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     const p = local(event);
     mouse = p;
     if (event.button === 0) {
-      drag = { kind: 'select', start: p, last: p, box: false, pointer: event.pointerId,
-        mode: event.shiftKey ? 'add' : event.ctrlKey ? 'sub' : 'set' };
+      drag = knifeOn ? { kind: 'knife', start: p, last: p, pointer: event.pointerId }
+        : { kind: 'select', start: p, last: p, box: false, pointer: event.pointerId,
+          mode: event.shiftKey ? 'add' : event.ctrlKey ? 'sub' : 'set' };
     } else {
       return;
     }
@@ -1297,13 +1651,29 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       const p = event ? local(event) : d.last;
       if (d.box) boxSelect(d.start.x, d.start.y, p.x, p.y, d.mode);
       else click(d.start.x, d.start.y, event);
+    } else if (d.kind === 'knife') {
+      const p = event ? local(event) : d.last;
+      if (Math.hypot(p.x - d.start.x, p.y - d.start.y) <= DRAG_THRESHOLD * 3) {     // a click, not a drag (Ctrl = on an edge, nothing else)
+        if (event) knifeCtrl = event.ctrlKey || event.metaKey;
+        knifeClick(p, event);
+      }
     }
   };
   canvas.addEventListener('pointerup', event => endDrag(event));
   canvas.addEventListener('pointercancel', event => endDrag(event, true));
-  canvas.addEventListener('pointerleave', () => { if (!drag) mouse = null; });
+  canvas.addEventListener('pointerleave', () => {
+    if (!drag) mouse = null;
+    if (knifeOn && knifeHover) { knifeHover = null; drawKnife(); drawPanel(); }
+  });
 
   // ---- keys -------------------------------------------------------------------------------------------------
+  /** Ctrl pressed / released while the Knife is on: the snap target switches between vertex and edge without a mouse move. */
+  function onCtrl(event) {
+    if (visible && knifeOn && (event.key === 'Control' || event.key === 'Meta')) setKnifeCtrl(event.type === 'keydown');
+  }
+  window.addEventListener('keydown', onCtrl, true);
+  window.addEventListener('keyup', onCtrl, true);
+
   function onKey(event) {
     if (!visible) return;
     const t = event.target;
@@ -1317,6 +1687,11 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     if (key === 'backspace' || (ctrl && event.shiftKey && key === 'a')) { handled(); if (!event.repeat) assign(); return; }
     if (key === 'tab') { handled(); onExit(); return; }
     if (key === 'escape' && (drag || navigation.dragging)) { handled(); endDrag(null, true); navigation.cancelDrag(); return; }
+    if (key === 'escape' && knifeOn) {                      // first Esc drops the start point, the next leaves the Knife
+      handled();
+      if (knifeStart) { knifeStart = null; knifeHover = null; drawKnife(); drawPanel(); } else setKnife(false);
+      return;
+    }
     if (ctrl && key === 's') { handled(); save(); return; }
     if (ctrl && key === 'z') { handled(); if (event.shiftKey) redo(); else undo(); return; }
     if (ctrl && key === 'y') { handled(); redo(); return; }
@@ -1337,6 +1712,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     if (key === 'm') { handled(); if (!event.repeat) toggleMarks(); return; }
     if (key === 'l') { handled(); linkedUnderCursor(!event.shiftKey); return; }
     if (key === 'h') { handled(); hide(!event.shiftKey); return; }
+    if (key === 'k') { handled(); if (!event.repeat) setKnife(!knifeOn); return; }
     if (key.length === 1) event.stopPropagation();      // other letters do nothing here (no Approve on A, no base toggle on B)
   }
   window.addEventListener('keydown', onKey, true);
@@ -1360,14 +1736,34 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       root.hidden = true;
       drag = null;
       boxRect.hidden = true;
+      if (knifeOn) setKnife(false);
     },
     /** For the browser test: counts of the shown model. */
     stats() {
       if (!model) return null;
       return { n: model.n, selected: countOf(model.sel), painted: editedCount(), marked: countOf(model.mark), active: roleName(active), dirty: isDirty(),
         ro: model.ro, roles: [...model.roles], lips: { on: lipsOn, strength: lipStrength, ...(lipCounts() || {}) },
-        mirror: model.mirrorShown ? mirrorSpec(model.mirror) : null, shown: model.dn, absent: countOf(model.absent) };
+        mirror: model.mirrorShown ? mirrorSpec(model.mirror) : null, shown: model.dn, absent: countOf(model.absent),
+        n0: model.n0, cuts: model.cut.ops.length, undo: undoStack.length, redo: redoStack.length };
     },
+    /** Browser check of the Knife: its state, the preview polyline (points) and the tool's own entry points. */
+    knife: {
+      get on() { return knifeOn; },
+      get busy() { return knifeBusy; },
+      get block() { return knifeBlock(); },
+      get start() { return knifeStart ? { ...endRef(knifeStart), kind: knifeStart.kind, point: knifeStart.point } : null; },
+      get hover() { return knifeHover?.hit ? { ...endRef(knifeHover.hit), kind: knifeHover.hit.kind, point: knifeHover.hit.point } : null; },
+      get ctrl() { return knifeCtrl; },
+      get preview() { return knifeHover?.path ? Array.from(knifeHover.path) : null; },
+      get lineVisible() { return knifeLine.visible; },
+      set: on => setKnife(on),
+      move: (x, y) => knifeMove({ x, y }),
+      click: (x, y, shift = false, ctrl = false) => { knifeCtrl = ctrl; return knifeClick({ x, y }, { shiftKey: shift }); },
+      hit: (x, y, onEdge = false) => knifeHit(x, y, onEdge),
+      ops: () => (model ? model.cut.ops.slice() : []),
+    },
+    undo: () => undo(),
+    redo: () => redo(),
     /** Browser check of the Lips tool: proposed faces ([face, new role, excluded]) and the record that would be saved. */
     lipInfo() {
       if (!model) return null;
@@ -1394,13 +1790,19 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       ++loads;
       clearTimeout(lipTimer);
       window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('keydown', onCtrl, true);
+      window.removeEventListener('keyup', onCtrl, true);
       navigation.dispose();
       window.removeEventListener('beforeunload', beforeUnload);
       observer.disconnect();
       pending.finally(() => {
         disposeModel();
         idTarget.dispose();
-        for (const m of [surface, idMaterial, markMaterial, wireMaterial, selEdgeMaterial, markEdgeMaterial, lipEdgeMaterial, lipOffEdgeMaterial]) m.dispose();
+        for (const m of [surface, idMaterial, markMaterial, wireMaterial, selEdgeMaterial, markEdgeMaterial, lipEdgeMaterial, lipOffEdgeMaterial,
+          cutEdgeMaterial, knifeLineMaterial, knifeBadMaterial, knifeDotMaterial, knifeEdgeDotMaterial]) m.dispose();
+        knifeLine.geometry.dispose();
+        knifeDots.geometry.dispose();
+        knifeEdgeDots.geometry.dispose();
         renderer.dispose();
         renderer.forceContextLoss();
         root.remove();

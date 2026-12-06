@@ -6,12 +6,13 @@ import { api } from './api.js';
 import { h, layered, picture, pretty, button } from './util.js';
 import { mutationKey, onDialogBody } from './modal.js';
 import { verbClass, verbLabel } from './actions.js';
+import { withViewsOnly } from './views_only.js';
 
 /** Verbs offered in the dialog: the card's own, plus Archive for concepts (the dialog has room for it). */
 function dialogVerbs(card, tab) {
   const verbs = [...(card.actions || [])];
   if (tab === 'concepts' && !verbs.includes('archive')) verbs.push('archive');
-  return verbs;
+  return withViewsOnly(card, verbs);          // Approve (views only) right after Approve (user 2026-12-05)
 }
 
 function detailSections(races) {

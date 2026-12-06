@@ -47,6 +47,16 @@ outside the layer pool (`_start_label_reviews`; nothing starts in mode `pause`);
 cancels it for want of an approval. Kill & retry stops its runner and wrapper; judges still running finish on their own (they only write
 decisions.json files), and the fresh attempt resumes from what they wrote.
 
+LAYER BUILDS ON COLAB (2026-12-04; tools/layers/COLAB.md). With the setting `layer_location` = `colab` or `auto` a `layers` task can be
+started as a COLAB attempt instead of a local one: the same row, attempt, wrapper, token, claim, result and Kill & retry machinery, but the
+command is the client tools/pixal3d_colab_pipeline/layers_task.py (post-select on this PC, the build on a Colab CPU runtime, verification and
+publication on this PC with build.py's own publish rules) and the attempt's task file says `"where": "colab"`. Colab attempts do not take a
+slot of the local pool: they have their own limit (`colab_layers.dispatch`: `colab_layer_instances` runtimes x slots, a quarter more so uploads
+stay ahead) and start only while the colab service is enabled and its layers manager is alive (a fresh colab_layers_status.json). `colab`:
+every layers task goes to Colab (it waits while Colab is not ready); `auto`: the local pool is filled first (its limits as before), the rest
+goes to Colab, and without Colab everything runs locally. `bare` tasks always run locally. Nothing starts in mode `pause`. The verdict, the
+publication check, the retries and the stall rule are the local ones (the client prints a line every few minutes while it waits).
+
 COLOUR LOD LANE (2026-11-29; colour_lod_lane.py). `colour_lod` tasks (the 3D dialog's Colour LODs: tools/tripo_pipeline/colour_lod.py <module_dir>
 --force, one task per unit) share the queue, the attempts, the wrapper and the adopt / orphan / kill machinery too. ONE at a time in the whole
 app, outside the layer pool (`_start_colour_lods`; nothing starts in mode `pause`); checked right before the start (trashed / approved / the
@@ -83,6 +93,11 @@ import set_trash  # noqa: E402  (claimed sets in the trash stay stopped: DESIGN.
 import settings as app_settings  # noqa: E402
 import taskqueue  # noqa: E402
 
+_COLAB_DIR = HERE.parents[1] / 'pixal3d_colab_pipeline'
+if str(_COLAB_DIR) not in sys.path:
+    sys.path.append(str(_COLAB_DIR))
+import layers_backend as colab_layers  # noqa: E402  (stdlib only: the layer builds on Colab, tools/layers/COLAB.md)
+
 try:
     import psutil  # noqa: E402
 except ImportError:      # the conservative fallback below
@@ -92,6 +107,7 @@ REPO = HERE.parents[2]
 RUN_TASK = HERE / 'run_task.py'
 BUILD_PY = REPO / 'tools' / 'layers' / 'build.py'
 POST_SELECT_PY = REPO / 'tools' / 'tripo_pipeline' / 'post_select.py'   # the layers lane's command (it runs BUILD_PY itself)
+LAYERS_TASK_PY = _COLAB_DIR / 'layers_task.py'                          # ... and its command for a Colab attempt (the local client)
 PRESENCE_FILE = Path('C:/Users/niall/.claude/presence.json')
 PRESENCE_FRESH_S = 30.0
 AWAY_IDLE_S = 300.0
@@ -331,6 +347,54 @@ last_output = builds.last_output          # the heartbeat: when the attempt's tw
 stalled = builds.is_stalled                # an active attempt whose logs have not grown for build_stall_minutes
 
 
+_WHERE: dict[str, str] = {}
+
+
+def task_where(task: dict) -> str:
+    """'colab' when the task's CURRENT attempt is a Colab attempt (its task file says `"where": "colab"`), else 'local'."""
+    paths = paths_of(task)
+    if not paths:
+        return 'local'
+    key = str(paths['spec'])
+    if key not in _WHERE:
+        spec = _json_file(paths['spec'])
+        if spec is None:
+            return 'local'                                     # (not written yet: asked again)
+        if len(_WHERE) > 20000:
+            _WHERE.clear()
+        _WHERE[key] = 'colab' if spec.get('where') == 'colab' else 'local'
+    return _WHERE[key]
+
+
+def colab_status_file(task: dict) -> Path | None:
+    """`<id>-a<n>.colab.json` beside the attempt's log: the client's {lid, state, vm, note} (layers_task.py --status-file)."""
+    paths = paths_of(task)
+    return Path(str(paths['log'])[:-4] + '.colab.json') if paths else None
+
+
+def colab_step(task: dict) -> str:
+    """"colab: processing" / "colab: post-select (on this PC)" for the Queue tab."""
+    data = _json_file(colab_status_file(task)) or {}
+    state, note = data.get('state'), str(data.get('note') or '')
+    if not state:
+        return 'colab: starting'
+    return f'colab: {state}' + (f' ({note[:80]})' if note and state in ('post-select', 'queued', 'processing', 'staged') else '')
+
+
+def colab_pool(root: Path, mode=None, settings: dict | None = None) -> dict:
+    """{"location", "limit", "ready", "why"}: whether layers tasks may be sent to Colab now and how many at once (colab_layers.dispatch on the
+    settings `layer_location` / `colab_layer_instances` / `services.colab`; nothing in mode `pause`). Never raises."""
+    try:
+        loaded = app_settings.load(root) if settings is None else settings
+        plan = colab_layers.dispatch(root, {'layer_location': loaded.get('layer_location'), 'colab_layer_instances': loaded.get('colab_layer_instances'),
+                                            'services': loaded.get('services')})
+    except Exception as exc:  # noqa: BLE001
+        return {'location': 'local', 'limit': 0, 'ready': False, 'why': f'{type(exc).__name__}: {exc}'}
+    if (supervisor_mode(root) if mode is None else mode) == 'pause' and plan['ready']:
+        plan = plan | {'ready': False, 'why': 'Pause all'}
+    return plan
+
+
 def classify(result: dict) -> tuple[bool, str | None, bool]:
     """(ok, error, retryable) of a result record `{exit, last_json, ...}`. Success needs exit 0 AND a builder verdict `ok` / `current` on
     stdout; exit 0 without a verdict is a failure (review F10)."""
@@ -379,8 +443,10 @@ class Orchestrator:
 
     def __init__(self, root: Path, *, argv_for=None, idle=None, interval: float = INTERVAL, stale_interval: float = STALE_INTERVAL,
                  scan_stale: bool = True, require_approval: bool = True, reconcile_queue: bool = True,
-                 monster_ready: threading.Event | None = None, app_url: str | None = None) -> None:
+                 monster_ready: threading.Event | None = None, app_url: str | None = None, colab_argv_for=None) -> None:
         self.root = Path(root)
+        self.colab_argv_for = colab_argv_for or self.colab_argv    # the command of a Colab attempt of a layers task
+        self.colab_plan: dict = {}                                 # the last Colab dispatch decision (colab_pool + running)
         self.app_url = app_url                         # this server's URL, for the label review lane (None: the default port)
         self.queue = taskqueue.for_root(self.root)
         self.argv_for = argv_for or self.default_argv
@@ -491,7 +557,7 @@ class Orchestrator:
                 self.errors = (self.errors + [f'monster tick: {type(exc).__name__}: {exc}'])[-20:]
         idle = self.idle()
         pool = pool_status(self.root, idle, None)
-        started = self._start_queued(pool['limit'], now)
+        started = self._start_queued(pool['limit'], now, pool)
         try:
             started += self._start_label_reviews(pool, now)
         except Exception as exc:  # noqa: BLE001  (never stops the layer builds)
@@ -1111,6 +1177,16 @@ class Orchestrator:
             argv += ['--expect-source-sha256', args['glb_sha256']]
         return argv
 
+    def colab_argv(self, task: dict) -> list[str]:
+        """The command of a COLAB attempt of a layers task: the local client (tools/pixal3d_colab_pipeline/layers_task.py), the same shape as
+        the local command. `--root` = THIS project root (its .codex_jobs/_batch holds the Colab job folders)."""
+        args = task.get('args') or {}
+        argv = [sys.executable, str(LAYERS_TASK_PY), 'module', str(args['module_dir']), '--lod', str(args['lod']),
+                '--out', str(Path(args['module_dir']) / 'layers'), '--root', str(self.root)]
+        if isinstance(args.get('glb_sha256'), str):
+            argv += ['--expect-source-sha256', args['glb_sha256']]
+        return argv
+
     def _bare_current(self, race: str) -> bool:
         ptr = builds.bare_pointer(self.root, race)
         if not ptr:
@@ -1120,17 +1196,30 @@ class Orchestrator:
         except OSError:
             return False
 
-    def _start_queued(self, limit: int, now: float) -> int:
-        """The layer pool (`bare` + `layers`): start queued layer tasks while fewer than `limit` of them are active."""
-        running = self.queue.count(taskqueue.ACTIVE, lanes=LAYER_LANES)
-        if running >= limit:
+    def _start_queued(self, limit: int, now: float, pool: dict | None = None) -> int:
+        """The layer pool (`bare` + `layers`): start queued layer tasks while fewer than `limit` LOCAL attempts are active, and (setting
+        `layer_location` = colab | auto, tools/layers/COLAB.md) send layers tasks to Colab while fewer than the Colab limit are there:
+        `auto` fills the local pool first, `colab` sends every layers task to Colab (it waits while Colab is not ready)."""
+        active = [t for t in self.queue.tasks(state=taskqueue.ACTIVE, limit=100000) if t['lane'] in LAYER_LANES]
+        remote = sum(1 for t in active if task_where(t) == 'colab')
+        running = len(active) - remote
+        colab = colab_pool(self.root, (pool or {}).get('mode'))
+        self.colab_plan = colab | {'running': remote}
+        room = colab['limit'] - remote if colab['ready'] else 0
+        if running >= limit and room <= 0:
             return 0
         open_bare = {t['unit'] for t in self.queue.tasks(state=taskqueue.OPEN, lane='bare')}
         started = 0
-        for task in self.queue.next_queued(LAYER_LANES, 100, now):
-            if running >= limit:
+        for task in self.queue.next_queued(LAYER_LANES, 100 + 2 * max(0, room), now):
+            if running >= limit and room <= 0:
                 break
             args = task.get('args') or {}
+            where = 'local'
+            if task['lane'] == 'layers' and colab['location'] in ('colab', 'auto'):
+                if colab['location'] == 'colab' or (running >= limit and colab['ready']):
+                    where = 'colab'
+            if (where == 'colab' and room <= 0) or (where == 'local' and running >= limit):
+                continue                                       # no slot of its kind (a colab-only task waits for Colab)
             if task['lane'] == 'layers':
                 race = str(args.get('race') or '')
                 if race in open_bare and not self._bare_current(race):
@@ -1142,9 +1231,14 @@ class Orchestrator:
                 if builds.cached_sha256(builds.source_glb(Path(args['module_dir']), args['lod'])) != args['glb_sha256']:
                     self.queue.fail_queued(task['id'], 'source changed: the LOD GLB is not the one the 3D approval pinned (send the set back to 3D)')
                     continue
-            if self._spawn(task):
-                running += 1
+            if self._spawn(task, where):
                 started += 1
+                if where == 'colab':
+                    room -= 1
+                    remote += 1
+                else:
+                    running += 1
+        self.colab_plan = colab | {'running': remote}
         return started
 
     def _start_label_reviews(self, pool: dict, now: float) -> int:
@@ -1196,10 +1290,10 @@ class Orchestrator:
             catalog.invalidate()
         return started
 
-    def _spawn(self, task: dict) -> bool:
+    def _spawn(self, task: dict, where: str = 'local') -> bool:
         """Commit the attempt (queued -> starting, token, attempt paths), write its task file and start the detached wrapper. A start that fails
         fails the attempt (no retry; a monster conversion's failure is persisted as its disposition first). False when the row was no
-        longer queued."""
+        longer queued. `where` = 'colab': a Colab attempt of a layers task (the client's command, `"where": "colab"` in the task file)."""
         attempt = task['attempts'] + 1
         while attempt_paths(self.logs, task['id'], attempt)['spec'].exists():     # (a manual retry resets the count: files stay unique)
             attempt += 1
@@ -1215,7 +1309,11 @@ class Orchestrator:
             env = monster_lane.TASK_ENV if task['lane'] == monster_lane.LANE else \
                 label_review_lane.TASK_ENV if task['lane'] == label_review_lane.LANE else \
                 colour_lod_lane.TASK_ENV if task['lane'] == colour_lod_lane.LANE else TASK_ENV
-            spec = {'id': task['id'], 'attempt': attempt, 'token': token, 'argv': self.argv_for(task), 'env': env, 'log': str(paths['log']),
+            if where == 'colab':
+                argv = self.colab_argv_for(task) + ['--status-file', str(paths['log'])[:-4] + '.colab.json']
+            else:
+                argv = self.argv_for(task)
+            spec = {'id': task['id'], 'attempt': attempt, 'token': token, 'argv': argv, 'where': where, 'env': env, 'log': str(paths['log']),
                     'err': str(paths['err']), 'result': str(paths['result']), 'claim': str(paths['claim']), 'cwd': str(REPO),
                     'task': {'key': task['key'], 'lane': task['lane'], 'set': task.get('set_name'), 'unit': task.get('unit'),
                              'args': task.get('args') or {}, 'max_attempts': task.get('max_attempts'), 'approval_gen': task.get('approval_gen')}}
@@ -1257,7 +1355,9 @@ class Orchestrator:
 
 def scan_stale(root: Path) -> dict:
     """The stale scan (also callable without an orchestrator). A unit is stale when its published build's fingerprint is no longer the one
-    `build.fingerprint_module` gives now (code, game body, align, LOD file or manifest changed since). Bare layers the same per race."""
+    `build.fingerprint_module` gives now (code, game body, align, LOD file or manifest changed since; `kind` 'inputs'), or when it does not carry
+    the unit's current label edits (`builds.edits_problem`, `kind` 'edits': a repaint; the derivation checks that one live as well). Bare layers
+    the same per race (fingerprint only)."""
     root = Path(root)
     derived = catalog.derive_all(root)
     units: dict[str, dict] = {}
@@ -1282,7 +1382,14 @@ def scan_stale(root: Path) -> dict:
             except (OSError, ValueError):
                 continue
             if ptr.get('fingerprint') != current:
-                units[f'{name}/{key}'] = {'build_id': ptr['build_id'], 'lod': rec['lod'], 'fingerprint': ptr.get('fingerprint'), 'current': current}
+                units[f'{name}/{key}'] = {'build_id': ptr['build_id'], 'lod': rec['lod'], 'fingerprint': ptr.get('fingerprint'), 'current': current,
+                                          'kind': 'inputs', 'reason': builds.STALE_INPUTS}
+                continue
+            # label edits the build does not carry (a repaint; the shadow's fingerprint cannot see it: builds.edits_problem, user 2026-12-04)
+            why = builds.edits_problem(module, rec['lod'])
+            if why:
+                units[f'{name}/{key}'] = {'build_id': ptr['build_id'], 'lod': rec['lod'], 'fingerprint': ptr.get('fingerprint'), 'current': current,
+                                          'kind': 'edits', 'reason': why}
     for race in sorted(races):
         ptr = builds.bare_pointer(root, race)
         if ptr:
@@ -1660,13 +1767,18 @@ def queue_state(root: Path, active: bool, now: float | None = None) -> dict:
             view['step'] = label_review_lane.step_of(root, task)        # "preparing 3/11", "judging 2/8", "applying" (the Now running strip)
         elif task['lane'] == colour_lod_lane.LANE and task['state'] in taskqueue.ACTIVE:
             view['step'] = colour_lod_lane.step_of(root, task)          # "colour LODs: human_male/outfit"
+        elif task['lane'] == 'layers' and task['state'] in taskqueue.ACTIVE and task_where(task) == 'colab':
+            view['where'] = 'colab'                                     # a Colab attempt (tools/layers/COLAB.md): "colab: processing"
+            view['step'] = colab_step(task)
     try:
         monsters = monster_lane.lane_status(root)
     except Exception as exc:  # noqa: BLE001  (display only: a damaged monster root never breaks the queue view)
         monsters = {'lane': monster_lane.LANE, 'error': f'{type(exc).__name__}: {exc}'}
+    on_colab = sum(1 for v in views if v.get('where') == 'colab')
     return {'tasks': views,
-            'workers': {'limit': pool['limit'], 'running': queue.count(taskqueue.ACTIVE, lanes=LAYER_LANES), 'present': pool['present'],
-                        'mode': pool['mode'], 'idle': pool['idle'], 'orchestrator': bool(active)},
+            'workers': {'limit': pool['limit'], 'running': queue.count(taskqueue.ACTIVE, lanes=LAYER_LANES) - on_colab, 'present': pool['present'],
+                        'mode': pool['mode'], 'idle': pool['idle'], 'orchestrator': bool(active),
+                        'colab': colab_pool(root, pool['mode']) | {'running': on_colab}},
             'monsters': monsters,
             'totals': totals, 'stalled': sum(v['stalled'] for v in views), 'stall_minutes': stall,
             'page': {'open_limit': OPEN_PAGE, 'open_total': open_total, 'open_shown': len(open_rows), 'recent_limit': RECENT_PAGE,

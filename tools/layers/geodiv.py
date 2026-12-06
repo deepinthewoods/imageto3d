@@ -6,7 +6,7 @@ What the layers use: the game body of a race (`game_body`, subdivided where its 
 `all_parts`, `game_faces`), the module loader re-exports from shell_slots (`load_shell`, `mirror_mesh`, ...), `relabel_off_body_skin`,
 `inflate_to_body` (a layer generated far too slim), `centre_limb_pieces` (gauntlets / boots standing off the game limbs), `fit_glove_hand` (a gloved
 hand posed differently from the game hand: the hand-fitted glove pair), `fit_boot_foot` (a boot whose foot does not follow the game foot: the
-foot-fitted boot pair), `kept_garment` and the Amount morph's fill: `coherent_fill` (since 2026-12-02: one smooth field on the game body moves
+foot-fitted boot pair), `fit_outfit_arms` (an outfit's generated arms retargeted onto the game arms, user 2026-12-03), `kept_garment` and the Amount morph's fill: `coherent_fill` (since 2026-12-02: one smooth field on the game body moves
 the garment out of it, riders go along; README "The Amount fill") or, with layers.FILL_MODE 'legacy', `fill_grouped` (each garment vertex pushed
 out of the body on its own, per limb group) after `inflate_to_body`.
 """
@@ -316,6 +316,28 @@ CENTRE_MODE = 'shift'      # how a limb piece is moved onto the game limb (see c
 #                            ends of a limb opposite ways (hide_04 dwarf_female boot: knee end 18 mm back, foot 19 mm forward; gnome glove: hand 24 mm
 #                            forward); 'shift' never does: feet better in 22 / worse in 4 units, shins and forearms stay centred, gloves about neutral.
 CENTRE_RIGID_MAX_DEG = 15.0   # 'rigid': the piece is swung by at most this
+CENTRE_SHIN_LEAN = True       # 'shift', the SHIN only (user 2026-12-05: "the whole top part of the boot is quite far back compared to where the leg is"): a
+#                               boot generated leaning against the game shin is bent at the ankle onto it. 'shift' alone moves the whole piece by the
+#                               offset at the middle station, so with a lean the ankle fits and the TOP of the shaft stays off the leg (padded_06 orc_male:
+#                               9.5 degrees, the boot top 30-40 mm behind the knee). The shaft from the middle station up (the boot top above the knee
+#                               included) is turned about the module line's middle point onto the game shin's direction, the turn fades out towards the
+#                               ankle-side station, and the FOOT stays exactly where 'shift' puts it (the 2026-12-02 survey and Fit boot feet stay valid).
+#                               Gloves / forearms are not leaned.
+CENTRE_LEAN_MIN_DEG = 2.0     # ... a lean under this is left alone (survey of the armour boots: the median lean is about 2.5 degrees)
+CENTRE_LEAN_MAX_DEG = 15.0    # ... and the shaft is turned by at most this
+CENTRE_LEAN_MIN_STATIONS = 5  # ... only with section centres at this many of the 7 stations
+CENTRE_LEAN_FIT_MM = 20.0     # ... and only when the straight line through the MODULE's section centres fits them this well (RMS): a worse fit is
+#                               not a lean (a flap or a wide flared cuff in the sections, an ankle boot with no shaft), and its "angle" is not trusted.
+#                               From the 150 armour boots published on 2026-12-05: RMS median 4.5 mm, 90 % under 12, the largest real shafts 13-17 mm;
+#                               then a gap, and 29-35 mm for the four whose "lean" was wrong when looked at (chain_mail_05 dwarf_male 43 degrees: an
+#                               ankle boot with a flap; magic_leather_08 / magic_chain_mail_03 / magic_plate_mail_15 orc_female: flared tops). The game
+#                               shin's own line is not judged (its centres bow by up to 7 mm RMS on every boot of a race: the calf).
+CENTRE_LEAN_MIN_GAIN_MM = 0.25  # ... and only when it brings the leg further INSIDE the boot: the mean depth of the shaft's vertices inside the game body
+#                               must drop by at least this against the plain shift. The line through a leg's section centres is not its surface: on
+#                               the stubby dwarf legs (the calf bulges backwards) aligning the lines turned a well-fitting boot top BACK off the knee
+#                               (hide_04 dwarf_female: mean depth 1.7 -> 6.8 mm, the case that made 'shear' go on 2026-12-02), while on the long orc
+#                               legs it is what the user asked for (padded_06 orc_male 2.2 -> 1.3 mm, magic_plate_mail_15 orc_male 1.3 -> 0.2).
+#                               Of the 150 boots: 20 are bent (9 orc_male, 6 dwarf_male, 5 others), 67 lean 2 degrees or more and gain nothing, all four bad fits above lose.
 
 
 def _section_centre(V, F, c, a, s):
@@ -354,6 +376,56 @@ def _swing(u, v, max_deg):
     return np.eye(3) + np.sin(ang) * K + (1. - np.cos(ang)) * (K @ K), float(np.degrees(ang)), bool(capped)
 
 
+def _shin_lean(o, X, sv, a, A_, ss_, mcs, gcs, cap, held, signed):
+    """The 'shift' move `o` (one row per vertex X of the shin piece, all the same) with the shaft bent onto the game shin: (o', notes).
+    Straight lines centre(s) = l[0] + s l[1] are fitted through the module's (mcs) and the game shin's (gcs) section centres at the stations
+    ss_ (A_ = [1, s]). With R = the swing of the module line's direction onto the game line's (at most CENTRE_LEAN_MAX_DEG) and Pm = the
+    module line at the middle station, the full alignment is x -> R (x - Pm) + Pm + t (t = the shift: it puts Pm on the game line across the
+    limb) and a vertex takes o' = t + w (R - I)(x - Pm), w by its station sv (s grows from the knee to the ankle): 1 up to the middle station
+    and everything above it (the boot top), a smoothstep down to 0 at the last (ankle-side) station, 0 beyond (the foot) and on the vertices
+    `held` (the foot's, wherever their station is). Where w is 0 the row of `o` is returned untouched. The part of o' across the limb is at
+    most `cap`. No lean (o returned as it is, notes say why): fewer than CENTRE_LEAN_MIN_STATIONS stations, a module line that fits its
+    centres worse than CENTRE_LEAN_FIT_MM, a lean under CENTRE_LEAN_MIN_DEG, or a bend that does not bring the leg further inside the boot
+    (`signed(P)` = the signed distance of points to the game body, negative inside: the mean depth inside the body of the vertices the bend
+    moves must drop by CENTRE_LEAN_MIN_GAIN_MM; notes['inside_mm'] = [plain shift, with the lean]).
+    notes['fit_rms_mm'] = [module line, game line, their offset]."""
+    lm, *_ = np.linalg.lstsq(A_, mcs, rcond=None)
+    lg, *_ = np.linalg.lstsq(A_, gcs, rcond=None)
+    res = [(A_ @ l) - pts for l, pts in ((lm, mcs), (lg, gcs))]
+    rms = [float(np.sqrt((r_ ** 2).sum(1).mean())) for r_ in (res[0], res[1], res[1] - res[0])]      # module line, game line, their offset
+    um, ug = lm[1] / max(float(np.linalg.norm(lm[1])), 1e-12), lg[1] / max(float(np.linalg.norm(lg[1])), 1e-12)
+    deg = float(np.degrees(np.arctan2(float(np.linalg.norm(np.cross(um, ug))), float(um @ ug))))
+    notes = {'deg': round(deg, 2), 'stations': int(len(ss_)), 'fit_rms_mm': [round(x * 1000 / _DENS['anat'], 2) for x in rms]}
+    if len(ss_) < CENTRE_LEAN_MIN_STATIONS:
+        return o, notes | {'status': 'skipped', 'reason': f'section centres at {len(ss_)} stations only (needs {CENTRE_LEAN_MIN_STATIONS})'}
+    if rms[0] > CENTRE_LEAN_FIT_MM / 1000 * _DENS['anat']:
+        return o, notes | {'status': 'skipped', 'reason': f"the boot's section centres are not on a straight line (RMS over {CENTRE_LEAN_FIT_MM:g} mm)"}
+    if deg < CENTRE_LEAN_MIN_DEG:
+        return o, notes | {'status': 'skipped', 'reason': f'a lean under {CENTRE_LEAN_MIN_DEG:g} degrees'}
+    R, applied, capped = _swing(um, ug, CENTRE_LEAN_MAX_DEG)
+    s_mid, s_low = float((ss_.min() + ss_.max()) / 2), float(ss_.max())
+    Pm = lm[0] + s_mid * lm[1]
+    x_ = np.clip((sv - s_mid) / max(s_low - s_mid, 1e-9), 0., 1.)
+    w = np.where(held, 0., 1. - x_ * x_ * (3. - 2. * x_))
+    on = w > 0
+    out = o.copy()
+    new = o[on] + w[on, None] * ((X[on] - Pm) @ R.T - (X[on] - Pm))
+    along = new @ a
+    across = new - np.outer(along, a)
+    n_ = np.linalg.norm(across, axis=1)
+    over = n_ > cap
+    across[over] *= (cap / n_[over])[:, None]
+    out[on] = across + np.outer(along, a)
+    inside = [float(np.maximum(-np.asarray(signed(X[on] + d_)), 0.).mean()) / _DENS['anat'] for d_ in (o[on], out[on])] if on.any() else [0., 0.]
+    notes['inside_mm'] = [round(x * 1000, 2) for x in inside]
+    if inside[0] - inside[1] < CENTRE_LEAN_MIN_GAIN_MM / 1000:
+        return o, notes | {'status': 'skipped', 'reason': 'the bend does not bring the leg further inside the boot'}
+    return out, notes | {'status': 'ok', 'applied_deg': round(applied, 2), 'capped': capped, 'move_capped': int(over.sum()),
+                         'blend_stations': [round(s_mid, 4), round(s_low, 4)], 'pivot': [round(float(x), 4) for x in Pm],
+                         'vertices': {'full': int((w >= 1).sum()), 'blend': int(((w > 0) & (w < 1)).sum()), 'foot': int((w <= 0).sum())},
+                         'top_moved_mm': round(float(np.linalg.norm(out - o, axis=1).max() * 1000), 1)}
+
+
 def centre_limb_pieces(m, body, side='r'):
     """A gauntlet / boot module's generator puts the covered limb where it likes (no bare skin there to align with): each garment piece on the
     forearm / shin is moved across the limb so its cross-section centres (middle 60 % of the game limb) match the game limb's; the rest of the
@@ -363,9 +435,11 @@ def centre_limb_pieces(m, body, side='r'):
       'rigid'  straight lines are fitted through the module's and the game limb's section centres; the piece (with its hand / foot) is swung about
                the module line's point at the upper station (elbow / knee end) so the directions agree (at most CENTRE_RIGID_MAX_DEG), then moved
                across the limb so the middle stations meet;
-      'shift'  the piece is moved by the fitted offset at the middle station (no slope, no turn);
+      'shift'  the piece is moved by the fitted offset at the middle station (no slope, no turn); with CENTRE_SHIN_LEAN the SHIN piece is also
+               bent onto the game shin (`_shin_lean`: the shaft from the middle station up is turned onto the game shin's direction, fading out
+               to the ankle-side station; the foot is exactly where the plain shift puts it; notes[limb]['lean']);
       'none'   nothing is moved.
-    The moves are across the limb only and at most CENTRE_MAX_MM. Returns notes (per limb: mode, and what was applied)."""
+    The moves are across the limb only (the lean's turn aside) and at most CENTRE_MAX_MM. Returns notes (per limb: mode, and what was applied)."""
     if CENTRE_MODE not in CENTRE_MODES:
         raise ValueError(f'CENTRE_MODE must be one of {CENTRE_MODES}, got {CENTRE_MODE!r}')
     if CENTRE_MODE == 'none':
@@ -444,6 +518,10 @@ def centre_limb_pieces(m, body, side='r'):
             if CENTRE_MODE == 'shift':
                 t, t_capped = capped_across(coef[0] + s_mid * coef[1])
                 o = np.repeat(t[None], len(verts), 0)
+                if limb == 'shin' and CENTRE_SHIN_LEAN:
+                    held = np.isin(vpart[verts], [pn.index(extra)]) if extra in pn else np.zeros(len(verts), bool)
+                    o, applied['lean'] = _shin_lean(o, m.V[verts], (m.V[verts] - c) @ a, a, A_, ss_, np.array(mcs), np.array(gcs), cap, held,
+                                                    lambda P: body.measure(P)['d'])
             else:                                      # 'rigid'
                 lm, *_ = np.linalg.lstsq(A_, np.array(mcs), rcond=None)      # the lines centre(s) = l[0] + s l[1] through the section centres
                 lg, *_ = np.linalg.lstsq(A_, np.array(gcs), rcond=None)
@@ -833,6 +911,228 @@ def fit_boot_foot(m, body, side='r'):
     V[mv] = m.V[mv] + D
     m.V = V
     return notes
+
+
+# ----------------------------------------------------------------------------------------------- outfit arm fit (user 2026-12-03)
+#
+# An outfit's arms and hands are the GENERATOR's (bare skin hands, sleeves), placed only by the body alignment (align_body: a similarity + small
+# per-bone rotations, no bone lengths). On some units the generated hand lies 50-110 mm from the game hand (the gnome peasant smock: the arm
+# posed differently; the ragged goatherd gnome: the arm too short; human_female: too long). fit_outfit_arms retargets each generated arm onto the
+# game arm with two bones: the upper arm turns about the shoulder (a swing, no twist) and stretches along itself so the generated elbow lands on the
+# game elbow; the forearm turns about the elbow and stretches so the generated HAND lands on the game hand, the hand itself following rigidly
+# (turned, never stretched). Weights: the arm against the rest of the module by distance along the mesh from the arm|torso label border (so the
+# shoulder and armpit of a garment bend instead of tearing), the forearm against the upper arm across the elbow plane. Far vertices keep their
+# exact coordinates.
+ARM_FIT = True                # the layer builder fits the arms of every outfit module (layers.module_layers); False: never
+ARM_FIT_MAX_DEG = 35.0        # each bone is turned by at most this
+ARM_FIT_STRETCH = (0.8, 1.25)    # ... and stretched along itself by a factor within these (human_female: the label elbow sits 35-40 mm
+                                 # towards the shoulder on every unit, an upper arm of 1.3: capped, the forearm then makes up for it)
+ARM_FIT_SHOULDER_BLEND = 0.04    # x the body height: half width of the arm | rest blend, along the mesh from the arm's label border
+ARM_FIT_ELBOW_BLEND = 0.03       # x the body height: half width of the upper arm | forearm blend, across the elbow plane
+ARM_FIT_NEAR = 0.08           # x the body height: a separate arm-labelled piece this close to the main arm piece belongs to the arm (a cuff shell)
+ARM_FIT_MIN_HAND_FACES = 3    # a side whose generated hand has fewer faces is not fitted
+ARM_FIT_MIN_FORE = 0.4        # a side whose generated forearm (elbow to wrist) is shorter than this x the game's is not fitted
+ARM_FIT_MIN_MOVE_MM = 0.5     # a side whose fit moves nothing by this much is left as it is
+ARM_FIT_ELBOW_SKIN = 0.5      # the generated elbow is read from the label border only where the arm there is at least this share bare skin (a
+                              # sleeve's section centre is not the arm's: wide gnome sleeves put it 60-110 mm off while the hand fitted within 10 mm,
+                              # and bending the arm to it turned up to 61 faces) ...
+ARM_FIT_ELBOW_TRUST = 0.03    # ... and lies within this x the body height of the elbow the game arm's own bend predicts; otherwise that prediction
+                              # (the game arm turned and scaled about the shoulder so its hand is on the generated hand) is the generated elbow
+
+
+def _area_centroid(V, F):
+    T = V[F]
+    a = np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1)
+    return (T.mean(1) * a[:, None]).sum(0) / max(float(a.sum()), 1e-18)
+
+
+def _bone_map(P, J, u, L, R, k, E):
+    """Points P of a bone that starts at J with direction u and length L, turned by R and stretched by k along it, its start put at E: the part
+    of each point along the bone (clipped to [0, L]) is stretched, beyond the end the bone continues rigidly."""
+    X = P - J
+    c = np.clip(X @ u, 0., L)
+    return E + (X + (k - 1.) * c[:, None] * u[None]) @ R.T
+
+
+def _graph_dist(V, F, src):
+    """Distance along the edges of (V, F) from the vertices `src` (inf where unreachable)."""
+    E = np.unique(np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1), axis=0)
+    E = E[E[:, 0] != E[:, 1]]
+    w = np.linalg.norm(V[E[:, 0]] - V[E[:, 1]], axis=1) + 1e-9
+    G = sparse.coo_matrix((np.r_[w, w], (np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]])), shape=(len(V), len(V))).tocsr()
+    if not len(src):
+        return np.full(len(V), np.inf)
+    return csgraph.dijkstra(G, directed=False, indices=np.asarray(src), min_only=True)
+
+
+def _arm_game_joints(body, side, rig=None):
+    """(shoulder, elbow, wrist, hand centre, shoulder_from) of the game arm `side`, or None when the body has no such arm. The elbow and wrist
+    are the centres of the part borders (the same rings the layers are cut on), the shoulder the rig's arm_stretch head (else the border of the
+    upper arm with the torso), the hand centre the area-weighted centre of the game hand."""
+    pn = body.part_names
+    names = [f'{n}.{side}' for n in ('arm_stretch', 'forearm_stretch', 'hand')]
+    if not all(n in pn and (body.part == pn.index(n)).any() for n in names):
+        return None
+    a, f, h = (pn.index(n) for n in names)
+    vs = lambda ids: set(body.F[np.isin(body.part, ids)].ravel().tolist())   # noqa: E731
+    va = vs([a])
+    J1, J2 = _joint(body, va, vs([f])), _joint(body, vs([f]), vs([h]))
+    J0, src = None, 'rig'
+    if rig is not None and pn[a] in rig:
+        J0 = np.asarray(rig[pn[a]], np.float64)
+    if J0 is None:
+        rest = [i for i in range(len(pn)) if i not in (a, f, h) and (body.part == i).any()]
+        nb = [i for i in rest if va & vs([i])]
+        if not nb:
+            return None
+        J0, src = _joint(body, va, vs(nb)), 'border'
+    return J0, J1, J2, _area_centroid(body.V, body.F[body.part == h]), src
+
+
+def fit_outfit_arms(m, body, rig_heads=None):
+    """Fit both generated arms of an outfit module `m` onto the game arms (see the section comment); `m.V` is changed in place. `rig_heads`
+    = {bone name: head position} of the race's rig (the shoulder joints), or None. Returns notes {status: 'ok' | 'skipped', reason?, sides: {l, r:
+    per side {status, reason?, elbow_from, joints_mm {before, after} (generated elbow / hand centre minus the game's), upper {angle_deg, stretch},
+    fore {angle_deg, stretch}, capped [names], hand_offset_mm {before, after} (generated hand centre to the game's), moved_vertices,
+    moved_mm_max, faces_turned}}}."""
+    H = float(body.H)
+    pn = body.part_names
+    mm = 1000.
+    sides = {}
+    V0 = m.V.copy()
+    Vn = m.V.copy()
+    area = m.tri_area()
+    for side in ('r', 'l'):
+        g = _arm_game_joints(body, side, rig_heads)
+        if g is None:
+            sides[side] = {'status': 'skipped', 'reason': f'the game body has no arm .{side}'}
+            continue
+        J0, J1g, J2g, Hg, j0_from = g
+        a, f, h = (pn.index(f'{n}.{side}') for n in ('arm_stretch', 'forearm_stretch', 'hand'))
+        on = np.isin(m.part, [a, f, h])
+        if not on.any():
+            sides[side] = {'status': 'skipped', 'reason': 'no generated faces labelled with this arm'}
+            continue
+        lab = components(len(m.F), face_adjacency(m.F, on), on)
+        ids = np.unique(lab[lab >= 0])
+        ca = np.bincount(lab[on], area[on], int(lab.max()) + 1)
+        main = int(ids[np.argmax(ca[ids])])
+        arm = lab == main
+        from scipy.spatial import cKDTree
+        tree = cKDTree(m.V[np.unique(m.F[arm])])
+        for c in ids:
+            if c != main and tree.query(_area_centroid(m.V, m.F[lab == c]))[0] < ARM_FIT_NEAR * H:
+                arm |= lab == c
+        hand = arm & (m.part == h)
+        if hand.sum() < ARM_FIT_MIN_HAND_FACES:
+            sides[side] = {'status': 'skipped', 'reason': f'the generated hand has {int(hand.sum())} faces (need {ARM_FIT_MIN_HAND_FACES})'}
+            continue
+        Hm = _area_centroid(m.V, m.F[hand])
+        # the generated elbow: the section of the arm through the centre of its arm_stretch | forearm_stretch label border, across the arm
+        va = set(m.F[arm & (m.part == a)].ravel().tolist())
+        vb = set(m.F[arm & np.isin(m.part, [f, h])].ravel().tolist())
+        border = sorted(va & vb)
+        L1g, L2gw = float(np.linalg.norm(J1g - J0)), float(np.linalg.norm(Hg - J1g))
+        # the elbow the game arm's own bend predicts: the game arm turned and scaled about the shoulder so its hand centre is on the generated one
+        Rp, _dp, _cp = _swing((Hg - J0) / max(float(np.linalg.norm(Hg - J0)), 1e-9), (Hm - J0) / max(float(np.linalg.norm(Hm - J0)), 1e-9), 180.)
+        J1p = J0 + float(np.linalg.norm(Hm - J0)) / max(float(np.linalg.norm(Hg - J0)), 1e-9) * (Rp @ (J1g - J0))
+        J1m, elbow_from, why = J1p, 'the game arm bend', 'no label border'
+        if len(border) >= 3:
+            cb = m.V[border].mean(0)
+            n = (Hm - J0) / max(float(np.linalg.norm(Hm - J0)), 1e-9)
+            sc = _section_centre(m.V, m.F[arm], cb, n, 0.)
+            lab_e = sc if sc is not None else cb
+            near = arm & (np.abs((m.V[m.F].mean(1) - cb) @ n) < ARM_FIT_ELBOW_BLEND * H)
+            skin_share = float(area[near & (m.role == SKIN)].sum()) / max(float(area[near].sum()), 1e-18)
+            off = float(np.linalg.norm(lab_e - J1p))
+            if skin_share < ARM_FIT_ELBOW_SKIN:
+                why = f'a sleeve at the elbow (bare skin {skin_share:.0%})'
+            elif off > ARM_FIT_ELBOW_TRUST * H:
+                why = f'the label border is {off * mm:.0f} mm off the predicted elbow'
+            else:
+                J1m, elbow_from, why = lab_e, 'label border section' if sc is not None else 'label border', None
+        capped = []
+        # upper arm: J0 -> J1m onto J0 -> J1g
+        L1m = float(np.linalg.norm(J1m - J0))
+        if L1m < 1e-3 or L1g < 1e-3:
+            sides[side] = {'status': 'skipped', 'reason': 'no usable upper arm'}
+            continue
+        u1m, u1g = (J1m - J0) / L1m, (J1g - J0) / L1g
+        R1, d1, c1 = _swing(u1m, u1g, ARM_FIT_MAX_DEG)
+        k1 = L1g / L1m
+        if not ARM_FIT_STRETCH[0] <= k1 <= ARM_FIT_STRETCH[1]:
+            capped.append('upper stretch')
+        k1 = float(np.clip(k1, *ARM_FIT_STRETCH))
+        if c1:
+            capped.append('upper angle')
+        E = _bone_map(J1m[None], J0, u1m, L1m, R1, k1, J0)[0]           # where the generated elbow goes (J1g unless capped)
+        # forearm + hand: J1m -> Hm onto E -> Hg; only the forearm part (up to the wrist) is stretched, the hand keeps its size
+        Dg, Dm = float(np.linalg.norm(Hg - E)), float(np.linalg.norm(Hm - J1m))
+        u2g, u2m = (Hg - E) / max(Dg, 1e-9), (Hm - J1m) / max(Dm, 1e-9)
+        wg = float((J2g - J1g) @ ((Hg - J1g) / max(L2gw, 1e-9)))          # the game wrist along the elbow -> hand line
+        reach = L2gw - wg                                                 # the hand centre past the wrist (kept as it is)
+        L2m = Dm - reach
+        if L2m < ARM_FIT_MIN_FORE * wg or wg < 1e-3:
+            sides[side] = {'status': 'skipped', 'reason': f'the generated forearm is too short ({L2m * mm:.0f} mm, the game one {wg * mm:.0f} mm)'}
+            continue
+        R2, d2, c2 = _swing(u2m, u2g, ARM_FIT_MAX_DEG)
+        k2 = (Dg - reach) / L2m
+        if not ARM_FIT_STRETCH[0] <= k2 <= ARM_FIT_STRETCH[1]:
+            capped.append('forearm stretch')
+        k2 = float(np.clip(k2, *ARM_FIT_STRETCH))
+        if c2:
+            capped.append('forearm angle')
+        # weights: the arm against the rest by the distance along the mesh from either side of the label border; the forearm across the elbow plane
+        av = np.unique(m.F[arm])
+        rv = np.unique(m.F[~arm])                                          # everything else (stray pieces of this arm's labels too)
+        da, dr = _graph_dist(m.V, m.F, av), _graph_dist(m.V, m.F, rv)
+        B = ARM_FIT_SHOULDER_BLEND * H
+        da = np.where(np.isfinite(da), da, 1e3)
+        dr = np.where(np.isfinite(dr), dr, 1e3)
+        w_arm = _smoothstep_np(0.5 + (dr - da) / (2 * B))
+        ne = u1m + u2m
+        ne /= max(float(np.linalg.norm(ne)), 1e-9)
+        Be = ARM_FIT_ELBOW_BLEND * H
+        mv = np.flatnonzero(w_arm > 0)
+        P = m.V[mv]
+        w_f = _smoothstep_np(((P - J1m) @ ne + Be) / (2 * Be))
+        Tu = _bone_map(P, J0, u1m, L1m, R1, k1, J0)
+        Tf = _bone_map(P, J1m, u2m, L2m, R2, k2, E)
+        new = P + w_arm[mv, None] * ((1 - w_f)[:, None] * Tu + w_f[:, None] * Tf - P)
+        moved = np.linalg.norm(new - P, axis=1)
+        note = {'elbow_from': elbow_from, **({'elbow_why': why} if why else {}), 'shoulder_from': j0_from,
+                'joints_mm': {'before': {'elbow': [round(float(x) * mm, 1) for x in J1m - J1g], 'hand': [round(float(x) * mm, 1) for x in Hm - Hg]}},
+                'upper': {'angle_deg': round(d1, 2), 'stretch': round(k1, 3)}, 'fore': {'angle_deg': round(d2, 2), 'stretch': round(k2, 3)},
+                'capped': capped, 'moved_vertices': int((moved > 1e-7).sum()), 'moved_mm_max': round(float(moved.max()) * mm, 1) if len(moved) else 0.}
+        if not len(moved) or moved.max() * mm < ARM_FIT_MIN_MOVE_MM:
+            sides[side] = note | {'status': 'skipped', 'reason': 'the arm already fits', 'hand_offset_mm': {'before': round(float(np.linalg.norm(Hm - Hg)) * mm, 1)}}
+            continue
+        Vn[mv] = Vn[mv] + (new - P)                                       # each side from the ORIGINAL positions (the arms never share a vertex
+        sides[side] = note | {'status': 'ok', '_hand': hand, '_hg': Hg, '_moved': mv[moved > 1e-7]}   # that both move: the torso between them stays)
+    if np.any(Vn != V0):
+        m.V = Vn
+    n0 = np.cross(V0[m.F[:, 1]] - V0[m.F[:, 0]], V0[m.F[:, 2]] - V0[m.F[:, 0]])
+    n1 = np.cross(m.V[m.F[:, 1]] - m.V[m.F[:, 0]], m.V[m.F[:, 2]] - m.V[m.F[:, 0]])
+    turned = (np.linalg.norm(n0, axis=1) > 1e-12) & ((n0 * n1).sum(1) < 0)
+    for side, note in sides.items():
+        if note.get('status') != 'ok':
+            continue
+        hand, Hg, own = note.pop('_hand'), note.pop('_hg'), note.pop('_moved')
+        Hm1 = _area_centroid(m.V, m.F[hand])
+        note['hand_offset_mm'] = {'before': round(float(np.linalg.norm(np.array(note['joints_mm']['before']['hand']))), 1),
+                                  'after': round(float(np.linalg.norm(Hm1 - Hg)) * mm, 1)}
+        note['joints_mm']['after'] = {'hand': [round(float(x) * mm, 1) for x in Hm1 - Hg]}
+        note['faces_turned'] = int((turned & np.isin(m.F, own).any(1)).sum())
+    ok = [s for s, n in sides.items() if n.get('status') == 'ok']
+    out = {'status': 'ok' if ok else 'skipped', 'sides': sides, 'faces_turned': int(turned.sum())}
+    if not ok:
+        out['reason'] = '; '.join(f"{s}: {n.get('reason')}" for s, n in sides.items())
+    return out
+
+
+def _smoothstep_np(x):
+    x = np.clip(x, 0., 1.)
+    return x * x * (3. - 2. * x)
 
 
 # ----------------------------------------------------------------------------------------------- one module in its slot

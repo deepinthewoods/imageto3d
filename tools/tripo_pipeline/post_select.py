@@ -19,7 +19,11 @@ LODs and their _colors.npz, the wearables, segment_first/ and pieces/, fit/. Two
 * label edits (`reduced/label_edits/lod_<lv>.json` with a non-empty `faces`, label_edits.edits_active; painted in the 3D tab): everything is
   made in the SHADOW module `<project>/post_select/lod_<lv>/<set>/<job>/<race>/<module>/` (label_edits.shadow_dir; outside models/, git-ignored,
   the same last four path parts): copies of the manifest, the LOD's _colors.npz, the default wearable and the high-poly preps; the labelled LOD
-  rewritten there with the edited roles (label_edits.write_edited_glb, same triangle order); the wearable of the level cut again with the edits
+  rewritten there with the edited roles (label_edits.write_edited_glb, same triangle order; with KNIFE CUTS in the edit file, user 2026-12-04,
+  the shadow's LOD is the cut EFFECTIVE mesh of mesh_cuts.py and the per-GLB-face arrays of its _colors.npz are expanded by the parent face,
+  label_edits.expand_colors_npz, so the layer build and every step below get exactly the cut borders; with faces painted `remove`, user
+  2026-12-05, the shadow's LOD is the FINAL mesh of label_edits.removal: those faces deleted and every hole closed by mesh_remove.py, the
+  sidecar expanded the same way, and the shadow's high-poly preps lose the matching faces, label_edits.remove_from_prep); the wearable of the level cut again with the edits
   transferred to the high-poly labels (`wearcut_blender.py reedit`, wearcut.py --label-edits: the shadow's wearcut/labels.npz is the edited copy);
   segment-first / per-face split with the same edits; align_body (evidence = the shadow's prep + edited labels) + body_fit; winding. Build source
   = the shadow. Undo = clear the edits: the build source is the module folder again, nothing to re-run. A changed edit file rebuilds the shadow
@@ -272,12 +276,64 @@ def prepare_shadow(module_dir, shadow, lod, method, edits, log):
     import body_fit as bf
     src = label_edits.source_glb(module_dir, lod)
     roles = label_edits.edited_roles(label_edits.glb_roles(bf.Glb(src)), edits)
-    rec['primitives'] = label_edits.write_edited_glb(src, label_edits.source_glb(shadow, lod), roles)
+    cuts = edits.get('cuts')                      # knife cuts (mesh_cuts.py): the shadow's LOD is the EFFECTIVE mesh, its sidecar expanded by parent
+    effective_faces = len(roles)
+    # REMOVE (user 2026-12-05; mesh_remove.py): faces painted `remove` are deleted and the holes closed: the shadow's LOD is that FINAL mesh
+    # (after the cuts and the role edits), its sidecar expanded by the parent face like a cut mesh's
+    try:
+        final = label_edits.removal(module_dir, lod, edits)
+    except Exception as error:  # noqa: BLE001
+        raise StepFailed(f'invalid input: remove paint: {type(error).__name__}: {error}') from None
+    if final is not None:
+        if not len(final['roles']):
+            raise StepFailed('invalid input: every face of the LOD is painted `remove`: nothing would be left to build')
+        roles = final['roles']
+    mesh = final or cuts
+    rec['primitives'] = label_edits.write_edited_glb(src, label_edits.source_glb(shadow, lod), roles, cuts=mesh)
+    if mesh:
+        try:
+            expanded = label_edits.expand_colors_npz(shadow / 'reduced' / f'lod_error_{lod}_colors.npz', mesh)
+        except label_edits.EditsError as error:
+            raise StepFailed(f'invalid input: knife cuts / remove paint: {error}') from None
+        if cuts:
+            rec['cuts'] = {'ops': len(cuts['ops']), 'source_faces': int(cuts['source_faces']), 'faces': effective_faces,
+                           'mesh_sha256': cuts['mesh_sha256'], 'npz_expanded': expanded}
+    if final is not None:
+        if expanded is None:
+            say(f'WARNING post-select {lod}: the colours npz does not describe the LOD GLB: its per-face arrays (body parts) are not carried '
+                'to the mesh after the removal (they were not usable before either)')
+        rec['remove'] = {**final['info'], 'npz_expanded': expanded, 'highpoly': remove_from_preps(module_dir, shadow, lod, edits, method)}
+        say(f'post-select {lod}: remove paint: {final["info"]["removed"]} faces deleted, {final["info"]["holes"]} holes closed with '
+            f'{final["info"]["fill_faces"]} faces' + (f', {final["info"]["trims"]} open trims' if final['info']['trims'] else ''))
     check = label_edits.glb_roles(bf.Glb(label_edits.source_glb(shadow, lod)))
     if check != list(roles):
         raise StepFailed('the edited LOD GLB does not carry the edited roles in face order')
     rec['faces'] = len(roles)
     return rec
+
+
+def remove_from_preps(module_dir, shadow, lod, edits, method):
+    """REMOVE on the high-poly meshes of a fresh shadow (label_edits.remove_from_prep): its copies of wearcut/prep and, for a segment-first
+    split, segment_first/prep lose the faces that lie on a removed LOD face and get the holes closed, so the re-cut wearable, the rigid
+    pieces and the alignment evidence follow the paint. Returns {<prep>: info | 'no high-poly face on the removed faces' | 'missing: ...'};
+    a prep that is not in the shadow (rebuilt later from source.glb) cannot be changed here: that is said LOUDLY (a warning of the step)."""
+    out = {}
+    transfer = None
+    for name in ['wearcut/prep'] + (['segment_first/prep'] if method == 'segment-first' else []):
+        prep = Path(shadow) / name
+        if not (prep / 'prep.npz').is_file():
+            out[name] = 'missing: the removed faces stay in what is made from this high-poly mesh'
+            say(f'WARNING post-select {lod}: remove paint: {name}/prep.npz is not in the shadow: the removed faces stay in what is made from it')
+            continue
+        try:
+            transfer = transfer or label_edits.HighpolyTransfer(module_dir, lod, edits)
+            info = label_edits.remove_from_prep(prep, transfer)
+        except Exception as error:  # noqa: BLE001  (the labelled LOD, which the layers are built from, is already right)
+            out[name] = f'failed: {type(error).__name__}: {error}'[:300]
+            say(f'WARNING post-select {lod}: remove paint: {name}: {out[name]}')
+            continue
+        out[name] = info or 'no high-poly face on the removed faces'
+    return out
 
 
 def colour_wearable_step(module_dir, work, lod, log):
@@ -568,7 +624,7 @@ def _run_locked(module_dir, lod, force, source_sha):
     record = {'version': VERSION, 'module': rel(module_dir), 'lod': lod, 'key': key, 'status': 'running', 'started': now_iso(), 'log': rel(log),
               'build_source': rel(work), 'shadow': rel(work) if active else None,
               'edits': ({'file': rel(edits['path']), 'sha256': edits['sha256'], 'faces': len(edits['faces']), 'roles': edits['roles'],
-                         'noop_faces': edits['noop']} if edits else None),
+                         'noop_faces': edits['noop'], 'cuts': len((edits.get('cuts') or {}).get('ops') or [])} if edits else None),
               'previous': ({k: prev.get(k) for k in ('status', 'finished', 'key')} if prev else None), 'warnings': [], 'timings_s': {}}
     write_json(path, record)
     try:
@@ -578,6 +634,9 @@ def _run_locked(module_dir, lod, force, source_sha):
             write_json(path, record)
             say(f'post-select {lod}: shadow module with {len(edits["faces"])} edited faces at {rel(work)}')
             record['shadow_prep'] = prepare_shadow(module_dir, work, lod, method, edits, log)
+            for name, value in (((record['shadow_prep'].get('remove') or {}).get('highpoly')) or {}).items():
+                if isinstance(value, str) and value.startswith(('missing', 'failed')):
+                    record['warnings'].append(f'remove paint not applied to the high-poly mesh {name} ({value[:160]})')
             record['step'] = 'wearable'
             write_json(path, record)
             try:

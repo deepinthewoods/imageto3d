@@ -83,9 +83,11 @@ export const api = {
     request('/action', { method: 'POST', json: { id, verb, ...(rev != null ? { rev } : {}), ...(args ? { args } : {}) }, quiet: quiet === true }),
   /** One unit: {id, race, module, lod, rev}; every unit: {id, lod, all: true, rev}; monsters: {id, lod}. */
   lod: body => request('/lod', { method: 'POST', json: body }),
-  /** Set an Amount: {id, race, group: outfit|body|limbs, value: 0..100, rev}. */
+  /** Set an Amount: {id, race, group: outfit|shoes|body|gloves|boots|shoulders|glove_size|boot_tops|knee_size, value: 0..100 | null, rev}. */
   amount: body => request('/amount', { method: 'POST', json: body }),
   shoes: body => request('/shoes', { method: 'POST', json: body }),
+  /** POST /api/v2/hands {id, race, join: auto | wrist | elbow | null, game, rev}: an outfit's Hands box (user 2026-12-03). */
+  hands: body => request('/hands', { method: 'POST', json: body }),
   /** The Fit glove hands checkbox of one race of an armour set (Aligned, user 2026-12-01): {id, race, on: true|false, rev}. */
   handFit: body => request('/hand_fit', { method: 'POST', json: body }),
   /** The Fit boot feet checkbox of one race (with legs) of an armour set (Aligned, user 2026-12-01): {id, race, on: true|false, rev}. */
@@ -108,9 +110,19 @@ export const api = {
    */
   colourLods: (set, units) => request('/queue', { method: 'POST', json: { op: 'colour_lod', set, ...(units ? { units } : {}) }, quiet: true }),
   labelReview: (set, units) => request('/queue', { method: 'POST', json: { op: 'label_review', set, ...(units ? { units } : {}) }, quiet: true }),
+  /** Clean hems of a set in the 3D stage (3D dialog; tools/preview/v2/clean_hems.py): runs at once, answers {totals, units, clean_hems}; and its Undo. */
+  cleanHems: set => request('/queue', { method: 'POST', json: { op: 'clean_hems', set }, quiet: true }),
+  cleanHemsUndo: set => request('/queue', { method: 'POST', json: { op: 'clean_hems_undo', set }, quiet: true }),
   /** Face label edits of a reduced LOD (3D modal paint mode): {id, race, module, lod} -> roles, triangle counts, GLB sha256, saved edits. */
   labelEdits: query => request('/label_edits', { query }),
   /** Save them: {id, race, module, lod, job, source_sha256, base_updated_at, faces, marks}. A 409 (glb / changed / job / locked) is the caller's to word. */
   saveLabelEdits: body => request('/label_edits', { method: 'POST', json: body, quiet: true }),
+  /**
+   * The Knife (3D Paint, user 2026-12-04): the EFFECTIVE mesh of a LOD after `cuts` (the ops), made by the server's one implementation
+   * (tools/tripo_pipeline/mesh_cuts.py). {id, race, module, lod, job, source_sha256, cuts} -> {faces, source_faces, mesh_sha256, parent,
+   * origin, edge_flags, positions (base64 typed arrays)}. Computes only (a POST for the body's size; a read-only server answers it too).
+   * A cut that cannot be made is a 400 with the reason; the caller words every error.
+   */
+  cutMesh: body => request('/cut_mesh', { method: 'POST', json: body, quiet: true }),
   thumbnail: (glbUrl, blob) => request('/thumbnail', { method: 'POST', query: { url: glbUrl }, blob }),
 };

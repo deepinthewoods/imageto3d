@@ -639,3 +639,46 @@ An old supervisor still overwrites a foreign PAUSE.
   its tab only, the Hyper3D browser lock (I.4) for as long as the window is open. A module in a tab also holds `convert_job.py`'s module lock, so the set
   actions' "is being converted" checks see it. A module waits like a Colab module (`convert_job.py` exit 5, `WAITING`).
 - **Not yet in the app**: the Queue tab does not show the lane (`hyper3d_lane/status.json`, `python tools/hyper3d_pipeline/lane.py status`).
+
+## J. Approve (views only) (user request 2026-12-05)
+
+The user wants to generate a batch of multi-views without converting the sets to 3D yet. **Approve (views only)** is the ordinary Approve with
+`args.views_only: true` on the same `POST /api/v2/action` (Concepts, Provisional and Archive cards, hover and modal; also the flat legacy entries; characters
+only, monsters keep their own flow and have no button): same checks, same folder move, same claim / fronts / views. The only difference is that the set
+is **marked views-only instead of being put on the convert list** (`actions._land`, `legacy_approve`; the UI verb `approve_views_only` is turned into
+approve + `views_only` by `web/views_only.js` `serverVerb`, called from `actions.js` `runAction`). `views_only` is checked (a non-boolean is a 400, any
+verb but approve with it is a 400).
+
+* **The chain does not read the convert list.** `pipeline_supervisor.py` `gate_promoted` (claim, other races' fronts, `add_views`), `view_batch.py`
+  (fronts / views tasks) and `workflow.py claim / ready` contain no reference to `convert_sets.txt` (grep). Only the convert worker (`convert_queue.py`
+  `listed` / `next_job` / `owner_allows`), the Colab manager and uploader (`convert_list.pending_jobs`), `reduce_upstream.py` and the app's estimates read it,
+  and all of them honour `!` excludes. A set outside the patterns of `advance.json` is never auto-`ready`d (gate 2 only handles those); that is unchanged.
+* **What keeps the worker off a views-only set** is the list itself, because the real `convert_sets.txt` holds wildcards (`noble_outfit_*`, `magic_*`,
+  `srd_*`): not adding the set would not be enough. `convert_list.mark_views_only` writes the exact `!<id>` exclude lines of the set's family ids (the
+  ones `add_sets` would have written, same skip rules through the shared `_family_lines`; an exclude beats every allow pattern) and records them in
+  **`.codex_jobs/_app/views_only.json`** `{"version": 1, "sets": {S: {"time", "excludes": [the lines THIS marker added]}}}` (next to `set_namespace.json`: both
+  are app records about sets that exist before they have a job folder, which is why it is not a `models/<set>` decision file). The marker owns only the
+  lines it added (an exclude the user wrote is never removed). The marker is written first, then the lines, under the convert-list lock; the set is registered
+  in `set_namespace.json` like an approval. An unreadable record makes every writer refuse (fail closed, nothing moved); readers show nothing, the
+  exclude lines protect the set either way.
+* **Order**: mark BEFORE the move (a failure refuses the approval; a failed move or promotion takes the marker away again); a legacy approve records
+  `views_only` in its intent, so a Recovery Complete marks instead of listing and a Roll back clears.
+* **Every `add_sets` caller**: `actions.add_to_convert_list` (after an ordinary approve and a Recovery Complete of an ordinary legacy approve) and
+  `actions.release_set` (op `release`) are the only ones; no startup migration, supervisor, `finish_sets`, worker, retry / reset op or `set_trash`
+  restore writes `convert_sets.txt` allow lines (`set_trash` only adds / removes its own `!` lines; the marker's lines are "present", so the trash does
+  not own them and a Restore leaves them). An ordinary Approve of a set with a stale marker ends the marker first (`_clear_views_only_result`).
+* **Display** (`progress.unit_progress`): `progress.views_only`; once the job is staged (`multiview_ready` / `processing`) and the set is not listed,
+  `held_kind: "views_only"`, `held_reason: "views only - Release to convert"`. `Facts.views_only` reads the marker once per derivation. Card badges:
+  `views only` while views are made, `views only: done, not converted` when every live unit's views are complete (`progress.views_only_state` /
+  `unit_views_complete`: a views total, all made, no error, no supervisor hold, unit status `views` or `ready`); `card.views_only = {state: "waiting"
+  | "done"}`. An unclaimed `approved/` card gets the `views only` badge. Queue tab held rows: reason `views_only` (Release goes through the set `views_only`).
+  The Approved modal shows a views-only block with Release.
+* **Release** (op `release`, `actions.release_set`): `add_sets` first (while the marker's excludes still hold the set back), then `clear_views_only`
+  (removes exactly the marker's lines, then the record); an exclude of the user that still matches is reported as before. **Release all views-only**
+  (header button of the Approved tab, `web/release_all.js`; op `release_views_only {sets?}` -> `release_views_only`): releases through `release_set`
+  every marked set whose `views_only_state` is `done` (and that is in the client's confirmed `sets`, when given); answer `{released, skipped: {set: why},
+  failed: {set: error}}`.
+* **Unapprove** (before the claim) clears marker and lines (`views_only_cleared`), and its undo is `approve` with `args.views_only` so an Undo never turns
+  the set into a converting approval. A claimed set cannot be unapproved; **trash** keeps the marker (Restore returns the set as it was; Release refuses a
+  trashed set).
+* Tests: `test_views_only.py` (marker, wildcard, release, release-all, approve flows), `test_views_only.mjs` (the pure helpers).

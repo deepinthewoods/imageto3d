@@ -104,27 +104,38 @@ class ReduceTransport(colab_transport.Transport):
 
 
 class ReduceManager:
+    # What a sibling stage overrides (layers_manager.LayersManager runs the app's layer builds on the same kind of runtimes with this loop):
+    rb = rb                                   # the module side: state files, registry, staging of inputs, installing results
+    code = reduce_code                        # the code snapshot (`snapshot(root)` -> (hash, tgz bytes, names))
+    worker_files = (WORKER,)                  # sent to the runtime (LF line ends); the LAST one is the program started there
+    transport_class = None                    # the transport made when none is passed (None: ReduceTransport, defined above)
+    STATUS, EVENTS, STATE_FILE, LOCK_FILE = STATUS, EVENTS, STATE_FILE, LOCK_FILE
+    STOP_FILE = 'colab_reduce_manager.stop'
+    default_prefix, remote_base, tag, label = 'r3dc-', '/content/r3d', 'R3DC', 'reduce'
+    code_cache_dir, partial_name = 'colab_reduce_code', '.colab_reduce_result.tgz.partial'
+
     def __init__(self, root=None, config=None, transport=None, threads=True, clock=time.time, max_instances=None, downloads=None,
                  code_root=None):
         self.root = Path(ROOT if root is None else root)
         self.code_root = Path(ROOT if code_root is None else code_root)     # the checkout whose tools/ the runtimes run
-        self.config = config or rb.load_config()
-        self.transport = transport or ReduceTransport(self.config)
+        self.config = config or self.rb.load_config()
+        self.transport = transport or (self.transport_class or ReduceTransport)(self.config)
         self.threads, self.clock = threads, clock
         self.max_override, self.downloads_override = max_instances, downloads
-        self.batch = rb.batch_dir(self.root)
-        self.status_file, self.events_file = self.batch / STATUS, self.batch / EVENTS
-        self.state_file = self.batch / STATE_FILE
-        self.prefix = self.config.get('session_prefix', 'r3dc-')
+        self.batch = self.rb.batch_dir(self.root)
+        self.status_file, self.events_file = self.batch / self.STATUS, self.batch / self.EVENTS
+        self.state_file = self.batch / self.STATE_FILE
+        self.prefix = self.config.get('session_prefix', self.default_prefix)
         self.lock = threading.RLock()
         self.tasks, self.events, self.once = {}, deque(maxlen=40), set()
-        saved = rb.read_json(self.state_file, {}) or {}
+        saved = self.rb.read_json(self.state_file, {}) or {}
         self.instances = dict(saved.get('instances') or {})     # name -> {started_at}
         self.code_uploaded = set(saved.get('code_uploaded') or [])
         self.stats = dict(saved.get('stats') or {'modules': 0, 'seconds': 0.0, 'runtime_s': 0.0, 'last': []})
         self.backoff_until = float(saved.get('backoff_until') or 0)
         self.heartbeats, self.hb_seen, self.hb_modtime, self.first_seen = {}, {}, {}, {}
         self.stopping, self.touched, self.touch_ok = set(), {}, {}
+        self.kernel_only = set()                               # runtimes started through the kernel because ssh was refused
         self.missing, self.gone, self.claims, self.claim_since = {}, {}, {}, {}
         self.uploading, self.downloading, self.download_fails = {}, {}, {}
         self.orphans, self.balance, self.rate, self.usage_at = [], None, None, 0
@@ -136,7 +147,7 @@ class ReduceManager:
 
     # ------------------------------------------------------------------ settings
     def settings(self):
-        return rb.app_settings(self.root)
+        return self.rb.app_settings(self.root)
 
     def max_instances(self):
         if self.max_override is not None:
@@ -191,7 +202,7 @@ class ReduceManager:
                     handle.write(f'{stamp:%m-%d %H:%M:%S} {name} {detail}\n')
             except OSError:
                 pass
-        print(f'{stamp:%m-%d %H:%M:%S} reduce {name} {detail}', flush=True)
+        print(f'{stamp:%m-%d %H:%M:%S} {self.label} {name} {detail}', flush=True)
 
     def clear(self, once):
         self.once.discard(once)
@@ -213,7 +224,7 @@ class ReduceManager:
         if not self.threads:
             body()
             return True
-        thread = threading.Thread(target=body, name=f'reduce-{key}', daemon=True)
+        thread = threading.Thread(target=body, name=f'{self.label}-{key}', daemon=True)
         with self.lock:
             self.tasks[key] = thread
         thread.start()
@@ -225,14 +236,14 @@ class ReduceManager:
 
     def set_state(self, out, state, note=None, **fields):
         with self.lock:
-            return rb.set_state(out, state, note, **fields)
+            return self.rb.set_state(out, state, note, **fields)
 
     def save_state(self):
         with self.lock:
             data = {'instances': self.instances, 'code_uploaded': sorted(self.code_uploaded)[-20:], 'stats': self.stats,
                     'backoff_until': self.backoff_until}
         try:
-            rb.write_json(self.state_file, data)
+            self.rb.write_json(self.state_file, data)
         except OSError:
             pass
 
@@ -256,17 +267,17 @@ class ReduceManager:
     def entries(self):
         """{rid: {'out': Path, 'state': dict}} of the registered modules (a registration whose module no longer holds it is dropped)."""
         out = {}
-        for rid, folder in rb.registered(self.root).items():
-            state = rb.read_state(folder)
+        for rid, folder in self.rb.registered(self.root).items():
+            state = self.rb.read_state(folder)
             if state is None or state.get('rid') != rid:
-                path = rb.registry_dir(self.root) / f'{rid}.json'
+                path = self.rb.registry_dir(self.root) / f'{rid}.json'
                 try:
                     old = time.time() - path.stat().st_mtime > 60
                 except OSError:
                     old = True
                 if not folder.exists() or old:
                     self.event('DROPPED', f'{rid}: its module folder no longer holds this hand-over; anything in Drive is left')
-                    rb.unregister(self.root, rid)
+                    self.rb.unregister(self.root, rid)
                 continue
             out[rid] = {'out': folder, 'state': state}
         return out
@@ -274,12 +285,12 @@ class ReduceManager:
     # ------------------------------------------------------------------ a. uploads
     def ensure_code(self):
         """The current code snapshot in Drive (cache/code/<hash>.tgz); returns its hash."""
-        code, blob, names = reduce_code.snapshot(self.code_root)
+        code, blob, names = self.code.snapshot(self.code_root)
         if code in self.code_uploaded:
             return code
         name = f'code/{code}.tgz'
         if not self.transport.cache_exists(name):
-            local = self.batch / 'colab_reduce_code' / f'{code}.tgz'
+            local = self.batch / self.code_cache_dir / f'{code}.tgz'
             local.parent.mkdir(parents=True, exist_ok=True)
             local.write_bytes(blob)
             self.transport.upload_cache(local, name, timeout=self.config.get('upload_timeout_s', 3600))
@@ -295,28 +306,28 @@ class ReduceManager:
         started = self.clock()
         folder = None
         try:
-            state = rb.read_state(out) or {}
+            state = self.rb.read_state(out) or {}
             if state.get('rid') != rid or state.get('state') not in ('staged', 'uploading'):
                 return
             self.set_state(out, 'uploading', 'uploading the inputs')
             code = self.ensure_code()
-            folder, job = rb.stage_inputs(out, state, code, self.root)
+            folder, job = self.rb.stage_inputs(out, state, code, self.root)
             total = sum(p.stat().st_size for p in folder.iterdir())
             with self.lock:
                 self.uploading[rid] = {'rid': rid, 'total': total, 'started': started}
             self.transport.delete_dir(f'queue/pending/{rid}')      # a half upload of an earlier try (never READY)
             self.transport.upload_dir(folder, f'queue/pending/{rid}', timeout=self.config.get('upload_timeout_s', 3600),
                                       bwlimit=self.upload_bwlimit())
-            self.transport.write_text(f'queue/pending/{rid}/READY', rb.now() + '\n')
+            self.transport.write_text(f'queue/pending/{rid}/READY', self.rb.now() + '\n')
             seconds = self.clock() - started
             self.set_state(out, 'queued', f'uploaded {total / 1e6:.1f} MB in {seconds:.0f} s', code=code,
-                           upload={'bytes': total, 'seconds': round(seconds, 1), 'at': rb.now()})
+                           upload={'bytes': total, 'seconds': round(seconds, 1), 'at': self.rb.now()})
             self.event('QUEUED', f'{rid}: {total / 1e6:.1f} MB in {seconds:.0f} s (code {code})')
             self.clear(f'upload:{rid}')
         except (TransportError, OSError) as error:
             self.set_state(out, 'staged', f'upload failed ({error}); will retry')
             self.event('UPLOAD-RETRY', f'{rid}: {error}', once=f'upload:{rid}')
-        except rb.Stop as error:
+        except self.rb.Stop as error:
             self.set_state(out, 'failed', 'upload impossible', error=str(error))
             self.event('FAILED', f'{rid}: {error}')
         finally:
@@ -400,7 +411,7 @@ class ReduceManager:
             self.event('CLEANUP-RETRY', f'{rid}: {error}', once=f'cleanup:{rid}')
             return False
         self.clear(f'cleanup:{rid}')
-        rb.unregister(self.root, rid)
+        self.rb.unregister(self.root, rid)
         return True
 
     # ------------------------------------------------------------------ c. runtimes
@@ -450,7 +461,7 @@ class ReduceManager:
 
     def worker_version(self):
         # the bytes the runtime gets: heredoc() sends the text with LF line ends (a CRLF checkout would otherwise never match)
-        text = WORKER.read_bytes().decode('utf-8').replace('\r\n', '\n')
+        text = ''.join(path.read_bytes().decode('utf-8').replace('\r\n', '\n') for path in self.worker_files)
         return hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]
 
     def worker_config(self, name):
@@ -464,14 +475,15 @@ class ReduceManager:
                 'apt': config.get('apt') or []}
 
     def launch_script(self, name):
-        return ('set -e\nmkdir -p /content/r3d\n'
+        base, program = self.remote_base, self.worker_files[-1].name
+        return (f'set -e\nmkdir -p {base}\n'
                 + heredoc('/root/.config/rclone/rclone.conf', self.transport.rclone_conf(), '600')
-                + heredoc('/content/r3d/worker.json', json.dumps(self.worker_config(name), indent=1))
-                + heredoc('/content/r3d/reduce_worker.py', WORKER.read_text(encoding='utf-8'), '755')
-                + 'cd /content/r3d\n'
-                + 'if [ -f worker.pid ] && kill -0 "$(cat worker.pid)" 2>/dev/null; then echo R3DC_RUNNING; exit 0; fi\n'
-                + 'setsid nohup python3 /content/r3d/reduce_worker.py /content/r3d/worker.json > /content/r3d/worker.out 2>&1 < /dev/null &\n'
-                + 'sleep 1\necho R3DC_STARTED\n')
+                + heredoc(f'{base}/worker.json', json.dumps(self.worker_config(name), indent=1))
+                + ''.join(heredoc(f'{base}/{path.name}', path.read_text(encoding='utf-8'), '755') for path in self.worker_files)
+                + f'cd {base}\n'
+                + f'if [ -f worker.pid ] && kill -0 "$(cat worker.pid)" 2>/dev/null; then echo {self.tag}_RUNNING; exit 0; fi\n'
+                + f'setsid nohup python3 {base}/{program} {base}/worker.json > {base}/worker.out 2>&1 < /dev/null &\n'
+                + f'sleep 1\necho {self.tag}_STARTED\n')
 
     def start_task(self, name):
         started = self.clock()
@@ -501,10 +513,19 @@ class ReduceManager:
                 self.touched[name] = self.clock()
             script = self.launch_script(name)
             code, text = self.transport.colab_ssh(name, script, self.config.get('ssh_timeout_s', 120))
-            if code != 0 or not ('R3DC_STARTED' in text or 'R3DC_RUNNING' in text):
+            if code != 0 or not (f'{self.tag}_STARTED' in text or f'{self.tag}_RUNNING' in text):
                 code, text = self.transport.colab_ssh(name, script, self.config.get('ssh_timeout_s', 120))
-            if code != 0 or not ('R3DC_STARTED' in text or 'R3DC_RUNNING' in text):
-                raise TransportError(f'the worker could not be started over ssh (exit {code}): {colab_transport.tail(text)}')
+            if code != 0 or not (f'{self.tag}_STARTED' in text or f'{self.tag}_RUNNING' in text):
+                # ssh refused (2026-12-04: `colab ssh` answered HTTP 403 on fresh runtimes while the kernel worked): the same script through
+                # the session's Jupyter kernel, a short fire-and-forget cell (the worker detaches itself)
+                kernel_code, kernel_text = self.kernel_bash(name, script, self.config.get('ssh_timeout_s', 120))
+                if kernel_code == 0 and (f'{self.tag}_STARTED' in kernel_text or f'{self.tag}_RUNNING' in kernel_text):
+                    self.event('START-VIA-KERNEL', f'{name}: ssh failed (exit {code}: {colab_transport.tail(text, 1, 160)}); the worker was started through the kernel')
+                    with self.lock:
+                        self.kernel_only.add(name)
+                else:
+                    raise TransportError(f'the worker could not be started over ssh (exit {code}): {colab_transport.tail(text)}'
+                                         f'; nor through the kernel (exit {kernel_code}): {colab_transport.tail(kernel_text, 2, 200)}')
         except TransportError as error:
             with self.lock:
                 self.backoff_until = self.clock() + self.config.get('capacity_backoff_s', 600)
@@ -523,6 +544,20 @@ class ReduceManager:
                 table.pop(name, None)
         self.save_state()
         self.event('STARTED', f'{name}: {runtime} allocated in {allocated:.0f} s, worker launched after {self.clock() - started:.0f} s')
+
+    def kernel_bash(self, name, script, timeout=120):
+        """Run a bash script on the runtime through its Jupyter kernel (`colab exec`): (exit status, output). For SHORT scripts only (the
+        launch script, a touch): the kernel path dies on flaky links, long work never goes through it."""
+        import base64  # noqa: PLC0415
+        body = base64.b64encode(script.replace('\r\n', '\n').encode('utf-8')).decode('ascii')
+        cell = ('import base64, subprocess\n'
+                f'_r = subprocess.run(["bash", "-s"], input=base64.b64decode("{body}").decode("utf-8"), capture_output=True, text=True)\n'
+                'print(_r.stdout[-1500:])\nprint(_r.stderr[-500:])\nprint("KERNEL_BASH_EXIT", _r.returncode)\n')
+        try:
+            code, text = self.transport.colab_exec(name, cell, timeout=timeout, idle=min(90, int(timeout)))
+        except TransportError as error:
+            return None, str(error)
+        return (0 if 'KERNEL_BASH_EXIT 0' in text else code or 1), text
 
     def stop_task(self, name, why):
         try:
@@ -752,7 +787,16 @@ class ReduceManager:
 
     def touch_task(self, name):
         try:
-            code, text = self.transport.colab_ssh(name, 'true\n', self.config.get('touch_timeout_s', 90))
+            if name in self.kernel_only:                       # a runtime whose ssh is refused: the touch is a kernel connection
+                code, text = self.kernel_bash(name, 'true\n', self.config.get('touch_timeout_s', 90))
+            else:
+                code, text = self.transport.colab_ssh(name, 'true\n', self.config.get('touch_timeout_s', 90))
+                if code != 0:                                  # (also a runtime started before a manager restart: `kernel_only` is not saved)
+                    kernel_code, kernel_text = self.kernel_bash(name, 'true\n', self.config.get('touch_timeout_s', 90))
+                    if kernel_code == 0:
+                        code, text = 0, kernel_text
+                        with self.lock:
+                            self.kernel_only.add(name)
         except TransportError as error:
             code, text = None, str(error)
         with self.lock:
@@ -798,7 +842,7 @@ class ReduceManager:
 
     def download_task(self, rid, out):
         out = Path(out)
-        partial = out / '.colab_reduce_result.tgz.partial'
+        partial = out / self.partial_name
         self.set_state(out, 'downloading', 'download started')
         started = self.clock()
         with self.lock:
@@ -817,20 +861,20 @@ class ReduceManager:
                     digest.update(block)
             if digest.hexdigest() != result['sha256']:
                 raise ValueError(f'sha256 mismatch (got {digest.hexdigest()[:12]}, expected {str(result["sha256"])[:12]})')
-            names = rb.install_results(out, partial, result.get('remote_root'), self.root, self.config.get('result_exclude') or ())
+            names = self.rb.install_results(out, partial, result.get('remote_root'), self.root, self.config.get('result_exclude') or ())
             partial.unlink(missing_ok=True)
             seconds = self.clock() - started
             timings = result.get('timings') or {}
             self.set_state(out, 'downloaded', f'{result.get("bytes", 0) / 1e6:.1f} MB downloaded in {seconds:.0f} s',
                            result={'vm': result.get('vm'), 'slot': result.get('slot'), 'seconds': result.get('seconds'), 'timings': timings,
                                    'host': result.get('host'), 'code': result.get('code'), 'bytes': result.get('bytes'),
-                                   'download_seconds': round(seconds, 1), 'installed': names, 'downloaded_at': rb.now()})
+                                   'download_seconds': round(seconds, 1), 'installed': names, 'downloaded_at': self.rb.now()})
             with self.lock:
                 self.stats['modules'] = int(self.stats.get('modules', 0)) + 1
                 self.stats['seconds'] = float(self.stats.get('seconds', 0)) + float(timings.get('total_s') or result.get('seconds') or 0)
                 last = list(self.stats.get('last') or [])
                 last.append({'rid': rid, 'vm': result.get('vm'), 'seconds': result.get('seconds'), 'timings': timings,
-                             'max_child_rss_mb': (result.get('host') or {}).get('max_child_rss_mb'), 'at': rb.now()})
+                             'max_child_rss_mb': (result.get('host') or {}).get('max_child_rss_mb'), 'at': self.rb.now()})
                 self.stats['last'] = last[-20:]
             self.download_fails.pop(rid, None)
             self.clear(f'download:{rid}')
@@ -842,13 +886,13 @@ class ReduceManager:
             partial.unlink(missing_ok=True) if partial.exists() else None
             self.set_state(out, 'processed', f'download failed ({error}); will retry')
             self.event('DOWNLOAD-RETRY', f'{rid}: {error}', once=f'download:{rid}')
-        except (ValueError, rb.Stop) as error:
+        except (ValueError, self.rb.Stop) as error:
             try:
                 partial.unlink(missing_ok=True)
             except OSError:
                 pass
             count = self.download_fails[rid] = self.download_fails.get(rid, 0) + 1
-            if isinstance(error, rb.Stop) or count >= self.config.get('download_retries', 3):
+            if isinstance(error, self.rb.Stop) or count >= self.config.get('download_retries', 3):
                 self.set_state(out, 'failed', 'download', error=f'result rejected: {error}')
                 self.event('FAILED', f'{rid}: result rejected: {error}')
             else:
@@ -876,8 +920,12 @@ class ReduceManager:
                 self.stats['runtime_s'] = float(self.stats.get('runtime_s', 0)) + len(live) * min(now - self.last_tick, 600)
         self.last_tick = now
 
+    def wanted(self, setting):
+        """Whether the Queue setting (`rb.location`) hands new work to this stage (the status mode `idle` rather than `off`)."""
+        return setting == 'colab_cpu'
+
     def status(self, entries, blocked):
-        counts = {name: 0 for name in rb.STATES if name != 'downloaded'}
+        counts = {name: 0 for name in self.rb.STATES if name != 'downloaded'}
         for entry in entries.values():
             name = entry['state'].get('state')
             if name in counts:
@@ -898,7 +946,7 @@ class ReduceManager:
             stats = json.loads(json.dumps(self.stats))
         for item in downloads:
             try:
-                item['bytes'] = (Path(item['out']) / '.colab_reduce_result.tgz.partial').stat().st_size
+                item['bytes'] = (Path(item['out']) / self.partial_name).stat().st_size
             except OSError:
                 item['bytes'] = 0
             item['qid'] = item.pop('rid')
@@ -908,8 +956,8 @@ class ReduceManager:
         modules = int(stats.get('modules') or 0)
         cu_spent = float(stats.get('runtime_s') or 0) / 3600 * self.cu_per_hour()
         in_flight = sum(counts[n] for n in counts if n != 'failed')
-        setting = rb.location(self.root)
-        mode = 'paused' if blocked else 'active' if in_flight or instances else 'idle' if setting == 'colab_cpu' else 'off'
+        setting = self.rb.location(self.root)
+        mode = 'paused' if blocked else 'active' if in_flight or instances else 'idle' if self.wanted(setting) else 'off'
         status = {'updated_at': iso(), 'pid': os.getpid(), 'mode': mode, 'paused_reason': blocked, 'setting': setting,
                   'balance': self.balance, 'rate_hourly': self.rate, 'cu_reserve': self.config.get('cu_reserve', 50),
                   'runtime': self.config.get('runtime', 'CPU-HM'), 'cu_per_hour': self.cu_per_hour(),
@@ -925,7 +973,7 @@ class ReduceManager:
                   'backoff_until': iso(self.backoff_until) if self.backoff_until > self.clock() else None,
                   'worker_version': self.worker_version(), 'orphans': self.orphans[:50], 'events': list(self.events)[-30:]}
         try:
-            rb.write_json(self.status_file, status)
+            self.rb.write_json(self.status_file, status)
         except OSError:
             pass
         return status
@@ -985,7 +1033,7 @@ class ReduceManager:
 
     def run(self, interval=None, once=False, exit_when_done=False, stop_on_exit=False, stop_event=None):
         interval = self.config.get('loop_interval_s', 30) if interval is None else interval
-        stop_file = self.batch / 'colab_reduce_manager.stop'
+        stop_file = self.batch / self.STOP_FILE
         self.recover()
         self.event('MANAGER', f'started (pid {os.getpid()}, max_instances {self.max_instances()}, namespace {self.config.get("namespace") or "-"})')
 
@@ -1007,7 +1055,7 @@ class ReduceManager:
         finally:
             stop_file.unlink(missing_ok=True)
             for thread in [t for t in list(self.tasks.values()) if isinstance(t, threading.Thread)]:
-                if thread.name.startswith(('reduce-start:', 'reduce-stop:', 'reduce-download:', 'reduce-upload:')):
+                if thread.name.startswith(tuple(f'{self.label}-{kind}:' for kind in ('start', 'stop', 'download', 'upload'))):
                     thread.join(timeout=60 if not stop_on_exit else self.config.get('new_timeout_s', 420) + 240)
             if stop_on_exit:
                 try:
@@ -1021,26 +1069,27 @@ class ReduceManager:
                 pass
 
 
-def start_thread(root=None, stop_event=None, namespace=None):
+def start_thread(root=None, stop_event=None, namespace=None, cls=None):
     """Run the manager in a daemon thread of the calling process (colab_manager.py run) when no other one holds its lock. Returns
     (thread, stop_event) or (None, None)."""
+    cls = cls or ReduceManager
     root = Path(ROOT if root is None else root)
-    lock = cm().InstanceLock(rb.batch_dir(root) / LOCK_FILE)
+    lock = cm().InstanceLock(cls.rb.batch_dir(root) / cls.LOCK_FILE)
     if not lock.acquire():
-        print(f'reduce manager: already running (pid {lock.holder()}); not starting it in this process', flush=True)
+        print(f'{cls.label} manager: already running (pid {lock.holder()}); not starting it in this process', flush=True)
         return None, None
-    config = rb.load_config()
+    config = cls.rb.load_config()
     if namespace:
         config['namespace'] = namespace
     stop_event = stop_event or threading.Event()
-    manager = ReduceManager(root, config)
+    manager = cls(root, config)
 
     def body():
         try:
             manager.run(stop_event=stop_event)
         finally:
             lock.release()
-    thread = threading.Thread(target=body, name='reduce-manager', daemon=True)
+    thread = threading.Thread(target=body, name=f'{cls.label}-manager', daemon=True)
     thread.start()
     return thread, stop_event
 

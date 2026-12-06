@@ -150,6 +150,19 @@ the mtimes of the inputs. Only published units of sets in 3d, aligned or complet
 - **Notes panel:** per loaded layer, its slot, set and faces, plus build warnings and metrics (wall crossings left, boundary edges).
 - **Buttons:** **Rebuild** (`rebuild`), **Back to 3D** (`unapprove` `to: 3d`), and **Approve**. Approve sends `approve` with the
   amount map of every race and moves on to the next set.
+- **Back to 3D hands over to Paint (user 2026-12-04):** after the unapprove succeeds the 3D tab opens the set's 3D modal at once, on the
+  race the Aligned modal showed (module: the 3D modal's own default for that race, the one last shown there, else the race's first) and in
+  Paint mode (router handoff `host.openIn('3d', {race, paint: true})`, also reachable as `#3d/<id>?race=<race>&paint=1`; main.js).
+- **Approving again builds only what changed (user 2026-12-04):** the 3D Approve (`ensure_set_tasks(..., rebuild_changed=True)`) queues a
+  layer task only for a unit without a valid publication or whose published build is not current (`builds.build_problem`): another LOD /
+  job / source digest / Mirror choice (no pointer for it), a changed fingerprint (code, game body, align, LOD file, manifest), or label
+  edits the build does not carry (`builds.edits_problem`: the post-select record `<module>/post_select/lod_<lod>.json` must be a finished
+  run keyed with the sha256 of the edits file as it is now; the edited shadow's fingerprint cannot see a repaint, because only the layer
+  task's post-select step rewrites the shadow). Unchanged units keep their builds (no task), the bare layers are only built when missing,
+  and the Aligned choices (Amounts, Shoes, Hands, fits) are top-level keys of pipeline_v2.json that Back to 3D never clears. The same rule
+  marks a repainted unit `stale` (with `stale_reason`) in the item, the stale scan (`kind: edits`), Rebuild / Rebuild stale and the
+  Aligned approval; label edits added to / cleared from a built unit switch its build source, so its old build shows as not built (never
+  `damaged`) and is queued. The answer of Approve says which units are rebuilt (`building`, `queued`, `kept`).
 - **Camera:** carries over between sets and races.
 
 ### Completed modal
@@ -460,7 +473,7 @@ Review: `.codex_jobs/review_v2_phase3_recheck_20261125/result.md`. Frontend part
 
 Outfits are generated with footwear on the right foot only. The layer build (tools/layers/README.md "Outfit shoes") makes the shoes separate layers
 at two joins, both always built on a body with legs; the app adds a per-race **Shoes** control, a `shoes` Amount group and the choice in the
-approval. Hands: nothing yet.
+approval. Hands: section M (2026-12-03).
 
 1. **Builds.** An outfit build (contract 2) has the slots `outfit`, `outfit_above_knee`, `outfit_above_ankle` (required) and, when the right leg has
    footwear below that join, the pairs `lower_leg.l/.r` (knee) and `foot.l/.r` (ankle) (build.json `optional`). `metrics.shoes = {join, barefoot,
@@ -732,3 +745,287 @@ an alternative just for the gnomes - a separate slider for the shoulders and nec
    unaffected; Hold Space puts both at 0. `viewer.js`: without a Shoulders weight, `fill_shoulders` follows `fill` (the single-target shape): Mix
    (one preview slider) and any other caller need no change. `GET /api/v2/layers` adds `amount_shoulders` to split layers (data only).
 6. Agents never save, reset or approve a Shoulders value on the user's behalf. A gnome unit gets the target only after a rebuild with this code.
+
+## M. Outfit arm fit and hand joins (user decisions 2026-12-03)
+
+User: "do both, with a checkbox to switch the hand stitching off". An outfit's arms and hands were the GENERATOR's, placed only by the body
+alignment: on some units the generated hand lay 50-110 mm from the game hand (gnome peasant smock: the arm posed differently; ragged goatherd gnome:
+the arm short; human_female: long). Geometry: `tools/layers/README.md` "Outfit arm fit" and "Outfit hand joins". The app's side:
+
+1. **Builder.** Every outfit build first retargets both generated arms onto the game arms (`geodiv.fit_outfit_arms`, `metrics.arm_fit`). An
+   UNMIRRORED outfit unit on a body with whole arms (every race, the gnome included) is then built with the **hand joins** (build.json contract 3):
+   its outfit layers (`outfit`, `outfit_above_knee`, `outfit_above_ankle`) end at the game body's ELBOW rings, and its generated arm ends are optional
+   slots of their own, each side its own (nothing is mirrored), each slot on its own (no pair rule: a cut-off cuff can leave a forearm with nothing
+   of its own; a full sleeve across the elbow is divided at the elbow and wrist by body part, user report 2026-12-05, `layers.SLEEVE_SPLIT`): `forearm_gen.r/.l` (elbow ring to wrist ring) and `hand_gen.r/.l` (below the wrist ring). `metrics.hands = {active: true, join,
+   reason, evidence, pieces}` is the builder's default join (`layers.pick_hands`: the elbow when both generated forearms are at least 75 % bare
+   skin, else the wrist). Bare builds (contract 3) gain `hand.l/.r`. A mirrored unit (Left / Right) records `metrics.hands = {active: false,
+   reason}` and keeps its Mirror hand join (section H; its outfit layers keep their welded hands). A contract-2 build (before this) stays a valid
+   publication: one outfit layer per join with its own hands, no Hands box ("rebuild for hand joins" in the Layers notes).
+2. **Item.** `item.hands = {race: {auto: {join, game: true, reason}, saved: {join: auto | wrist | elbow, game} | null, choice: {join: wrist |
+   elbow, game}, frozen: {join, game} | null, own: {slot: true}, bare_hands: bool, pieces: [[slot, own | bare], ...]}}` for the races whose outfit
+   build has `metrics.hands.active` (`catalog.hands_state`). `choice` = the saved one (a saved join `auto` and an unsaved race take the builder's
+   join; an unsaved race has Game hands on). `pieces` (`catalog.hand_pieces`, the same rule as `aligned.js handPieces`), per side right then left:
+   Game hands + wrist = own `forearm_gen.<s>` (when built) + bare `hand.<s>`; Game hands + elbow = bare `lower_arm.<s>`; own hands = own
+   `forearm_gen.<s>` (when built) + own `hand_gen.<s>` (bare `hand.<s>` when it was not built). A bare build without `hand.l/.r` (contract 2):
+   `bare_hands: false`, the wrist + Game hands pieces fall back to the own hands, and Approve refuses that choice (rebuild the bare layers).
+3. **`POST /api/v2/hands`** `{id, race, join: auto | wrist | elbow, game: bool, rev}`: saves `pipeline_v2.json` `hands[race] = {join, game}`
+   (`decisions.set_hands`: same lock, rev check and history as the Shoes; the same value writes nothing); `join: null` clears it (the default: Game
+   hands on, the builder's join). 400: not an outfit set, not approved in 3D, a race without the hand joins, a bad value; 409 on a rev mismatch.
+   Response `{ok, rev, hands, stage, state}`.
+4. **Amount.** No new group: the own arm ends move with the outfit's Amount (`slot_group` -> `outfit`). `catalog.shown_amount_slots` adds the own
+   pieces of the shown choice to the `outfit` group, so the automatic Amount and the worst-fit-first score measure what is shown (the bare game
+   pieces have no curve and need none). The shoulder split is unchanged (only the outfit layers have it; the arm ends are below the shoulder band).
+5. **Approve.** `args.hands = {race: {join: wrist | elbow, game}}` for exactly the races in `item.hands`, equal to their shown `choice` (another race
+   set or another choice: 409 `changed`; a value of the wrong form, e.g. `auto`: 400; Game hands at the wrist without bare hand layers: 409).
+   Absent: the shown choices. Under the publish locks the pieces are recomputed from the approved unit build and the freshly read bare build and
+   must equal the shown ones. Stored: `aligned_approval.hands` (the saved choices are not rewritten: what was approved is the shown value);
+   `ready.json races.<race>.hands = {join, game, pieces: [[slot, own | bare], ...]}` (own slots are in `races.<race>.units.outfit.slots`, bare ones in
+   the race's bare build folder `bare.<race>`). **For the game export:** with `hands` present the outfit layers end at the elbows and the listed
+   pieces complete the arms; without it the outfit layers carry their own hands. A shown choice that differs from the frozen one gives the card
+   badge `hands changed since approval` (Completed shows `hands changed: now ...`).
+6. **Aligned modal** (`aligned.js`). A **Hands** box per race (only with `item.hands[race]`): **Game hands** checkbox (default on) and **Join**
+   stepper Auto (the builder's join; its reason is the tooltip and the hint) / Wrist / Elbow (disabled while Game hands is off: the join only
+   matters for the game pieces); a change is shown at once and saved in the background (POST /api/v2/hands; the default clears the saved choice).
+   Composition: the outfit layer (above the shoe join, or the single one) + the pieces. Approve needs the own pieces on screen as own layers and the
+   bare ones loaded; it sends `args.hands`. The Base outline skips the bare `hand.*` layers (they are the hands of `lower_arm.*`). Completed shows the
+   frozen choice as text. **Mix:** an outfit's layer rows carry `hands = {join, game, pieces}` (the set's shown choice) and Mix composes those pieces.
+7. Agents never set the Game hands checkbox or the join, and never approve them, on the user's behalf. An outfit unit gets the hand joins only after a
+   rebuild with this code; the bare layers of a race get `hand.l/.r` only after their rebuild.
+
+## N. Knife cuts in Paint (user request 2026-12-04)
+
+"Click a start and an end point and it creates edges in between, across as many faces as are in the way, with a preview of where the cut will
+happen." Purpose: paint is per face, low-poly faces are big; the Knife adds the edges a colour border should follow, and the layers then have
+exactly those borders.
+
+1. **Principles.** A LOD file is never rewritten. Cuts are an ordered list of ops stored with the unit + LOD's label edits (the same file: one
+   atomic save, one optimistic check, one history copy, one sha256 for the post-select key / `builds.edits_problem`). ONE implementation applies
+   them: `tools/tripo_pipeline/mesh_cuts.py` (the README there, "Knife cuts", has the file contract and the geometry rules). The browser only
+   computes the preview line; the committed mesh always comes from the server.
+2. **Endpoints** (`paint_labels.py`). `POST /api/v2/cut_mesh {id, race, module, lod, job?, source_sha256?, cuts: [ops]}` -> the effective mesh
+   (`faces`, `source_faces`, `mesh_sha256`, base64 `parent` / `origin` int32, `edge_flags` uint8, `positions` float32 x 9 per face). It computes
+   only and writes nothing, so a read-only server answers it too (`server.COMPUTE_POSTS`); meshes are cached per (GLB sha, ops), a commit applies
+   one op to the cached mesh before it. `POST /api/v2/label_edits` takes `cuts` (the painter always sends it; `[]` removes the cuts) and checks
+   the face numbers against the effective mesh; a save without the key on a file that has cuts (of the current GLB) is 409 `cuts`. `GET` keeps
+   `faces` / `primitives` = the GLB's and adds `effective_faces`, `knife = {version, available, reason}` (not available when the GLB's file order
+   is not the order the pipeline reads it in), and `edits.cuts`. `item.units[].label_edits.<lod>.cuts` = the number of cuts.
+3. **Painter** (`facepaint.js`, helpers in `knife.js`). Button **Knife** / key **K**. First click = start point, mouse move = live preview
+   (yellow polyline: the plane through the two points and the eye, walked over the mesh from the start to the point under the mouse; red and
+   straight when there is no cut: not connected, the same point, or only along existing edges), second click = commit, **Shift+click** = commit
+   and go on from that point (the vertex it became), **Esc** = drop the start point, then leave.
+   **End points never lie inside a triangle (user change 2026-12-04).** Every point (start, end, each chained one) is the ray pick SNAPPED
+   (`knife.js snapHit`): by default to the nearest VERTEX of the face under the mouse (`{face, corner}`, yellow marker); while **Ctrl** is held to
+   the nearest point on the nearest EDGE of that face, the pick's projection clamped to the edge (`{face, edge, t}`, light blue marker; within
+   3 % of an end of the edge it is that vertex, the server's `END_TOL`). The marker under the mouse shows the target live, also when Ctrl goes
+   down / up without a mouse move. The preview line and the plane use the snapped points. So a cut adds vertices only on existing edges and
+   no face is fanned round an end point. Ctrl does nothing else while the Knife is on: the left button is the Knife's (no Ctrl+click
+   "remove from selection", no box), `nav.js` never navigates with the painter's left button (`leftNavigates: false`; Ctrl+right-drag still
+   dollies), and Ctrl+Z / Ctrl+S keep their meaning. `cuts.version` is 2; files of version 1 (end points anywhere in a face) still load, show
+   and build as they were. The commit posts all ops so far + the new one and swaps the model's arrays for the
+   returned mesh; the first piece keeps the face's number and the others are appended, so role / mark / selection / hidden state and the undo stack
+   stay valid (new faces copy the state of the face they were split from). A cut is ONE undo step (undo = the mesh before, truncated state).
+   The edges cuts made are drawn as thin light lines. The stash of a failed save carries its cuts. Off (with the reason as the button's tooltip
+   / a toast): approved set, Original shown, a GLB the pipeline numbers differently, and **while the unit's mirrored view is shown** (switch Mirror
+   to None to cut; existing cuts stay and are shown mirrored: `mirror_info.parts` is expanded by the parent face in the browser).
+4. **Plain viewer** (`model3d.js`): when the saved edits have cuts it asks for the same mesh (cached per saved `mesh_sha256`) and shows it with
+   the paint, plain or mirrored; the face line adds "n cuts". When the cuts cannot be applied it shows the uncut model without the paint.
+5. **Builds.** Nothing new: the edits file changes -> `edits_sha256` differs from the post-select record -> exactly that unit is stale and is
+   rebuilt at the next approval; the post-select step writes the cut mesh into the shadow (README "Knife cuts"). Cuts without any painted face do
+   not make the edits active.
+6. **Label review**: a unit whose selected LOD has cuts is left out by `full_pass.py` (said in its log and summary); its helper scripts cannot
+   write to such a unit (409 `cuts`). The user's Mirror choice, LOD picks and approvals are untouched by any of this; agents never cut a unit.
+7. **Tests**: `tools/tripo_pipeline/test_mesh_cuts.py`, `test_label_edits.py` (KnifeCuts), `tools/preview/v2/test_paint_labels.py` (KnifeTests),
+   `test_back_to_3d.py` (a cut rebuilds exactly that unit), `test_label_review_lane.py` (cut units skipped), `node --test
+   tools/preview/v2/test_knife.mjs`.
+
+## O. Clean hems (user decision 2026-12-04)
+
+An analysis of the user's paint on 35 units found that most garment "spikes" on bare forearms, ankles and feet come from two labelling rules
+(`off_body`, the hem `riser`) and from garment on an outfit's bare left foot. The user chose BOTH fixes: the rules are vetoed in new reductions
+(`tools/tripo_pipeline/hem_rules.py`, run by `reduce_model.py`; README "Hem rules") and existing sets get a suggestion pass in the 3D dialog.
+
+1. **Button.** **Clean hems** beside Colour LODs (`tools/preview/web/cleanhems.js`, wired in `model3d.js`), shown for a set in the 3D stage that is
+   not approved; disabled with the reason otherwise (`item.clean_hems.blocked`, the label review's rule + not in the trash). A confirmation says
+   what it does; it then flushes unsaved paint and pending LOD writes and posts `{op: "clean_hems", set}` to `/api/v2/queue`.
+2. **Server** (`clean_hems.py`, `actions.queue_op`). Synchronous (about a second per unit, numpy only, no lane): every unit (body_armor,
+   right_gauntlet_boot, outfit) at its SELECTED LOD (`unit.lod`), `hem_rules.apply` on the current labels (GLB + saved edits) with the edited
+   faces frozen (they still count as neighbours), parameters = `hem_rules.DEFAULTS` + `config.json hem_rules` (variant A+B of the analysis; the
+   optional S variant is not implemented). The faces it turns to base are added to the edits and saved through `paint_labels.save`, so every
+   check of the painter applies (GLB sha256, job, set lock, `base_updated_at`, history copy). A unit whose edits changed meanwhile, has knife cuts,
+   stale edits, or no evidence arrays in its `_colors.npz` is skipped with the reason; one broken unit never stops the others.
+3. **Record.** `.codex_jobs/clean_hems/<set>/clean_hems_run.json` (and a copy per run under `runs/`): version, parameters, totals, per unit the
+   LOD, job, status / reason, counts per rule (`anchor_foot`, `orphans`, `offbody_vetoed`, `riser_vetoed`), every face `{from, to, why}` and the
+   edits stamps before / after. `GET /api/v2/clean_hems?id=set:<S>` returns it with the status; `item.clean_hems` = {can_run, blocked, can_undo,
+   last: {at, totals, undone, units}, summary}.
+4. **Undo.** The toast after a run and the dialog's note ("Clean hems 5 min ago: 42 faces set to base in 6 units · details · Undo") offer Undo
+   (`{op: "clean_hems_undo", set}`): the faces of the last run are taken out of the edits where they still have the role the pass gave them;
+   paint made since stays; the record gets `undone`. The painter's own undo (Ctrl+Z) does not reach these faces (they were not painted in that
+   session); the edits history keeps the file before the run.
+5. **Effects.** Only label edits change (never a LOD pick, the Mirror choice or an approval). A changed unit is stale like after a repaint
+   (`builds.py`). **Agents never run Clean hems or its Undo on the user's behalf.**
+6. **Validation** (2026-12-04): on the 35 painted units with their edits ignored the pass makes exactly the prototype's changes (238 faces the
+   user also changed / 29 the user kept); with the saved edits frozen it would add 18 faces there (the user had already painted the rest).
+   Tests: `tools/preview/v2/test_clean_hems.py`, `tools/tripo_pipeline/test_hem_rules.py`.
+
+## P. Rebuild status on the Aligned cards and in the modal (user request 2026-12-04)
+
+A stale layer build (code or inputs changed, a repaint, ...) is rebuilt by its queued layers / bare task; the app used to show only "stale n" and a
+generic "Rebuilding." line. Now:
+
+1. **One queue read.** `catalog.layer_queue(root)` reads `taskqueue.open_tasks()` ONCE (priority, id) and returns `{task id: {state: queued |
+   running, position, of, after_bare}}` for the layer pool lanes `bare` + `layers` (`catalog.LAYER_POOL`; both share the orchestrator's pool and
+   start in the order of `taskqueue.next_queued`: priority, then id). `position` is 1-based among the QUEUED tasks (a running one has none and no
+   longer counts), `of` how many are queued, `after_bare` = a layers task whose race still has an open bare task (the orchestrator skips it until
+   that bare build is current, so its position is only an upper bound). The map is cached with the catalog's own TTL (`_cached('layerq')`,
+   dropped by `catalog.invalidate()`, which every task start / finish / enqueue already calls) and `derive_set` reads it once for the units and the
+   bare builds of a set. A `not_before` backoff is ignored (positions are the order, not a time estimate).
+2. **Records.** `catalog.attach_queue` adds `queue` to `item.builds[key]` and `item.bare_builds[race]` when the record's task is open (`builds.task_brief`
+   state queued / running / stalled / orphan); absent otherwise.
+3. **`item.rebuild`** (None when nothing is being rebuilt): over the unit builds of the set (+ its bare builds while they are stale themselves), the STALE ones with an open task:
+   `{total, current (published), waiting (queued), running, position (best queue position of a waiting one)}`.
+4. **Card tag** (`catalog.rebuild_badge`, info tone): `rebuilding: 9 of 12 current, 1 running[, 2 queued]` while one runs, else
+   `rebuild queued: 9 of 12 current, first at #7`. Those builds are no longer counted in the `stale n` badge (it shows stale builds nobody has
+   queued; the Queue tab's Rebuild stale therefore only lights up for those).
+5. **Modal** (`aligned.js`): a set line "Rebuilding stale layers: ...", and per module / bare race "<why>. Rebuild running now." / "Rebuild queued,
+   position N of M[, after the bare layers of its race]." / "Not queued: use Rebuild."; the layer row says `rebuild queued #N/M`.
+6. Tests: `test_back_to_3d.py` `RebuildStatusTests` (none, queued with positions across another set's task, running, mixed + bare, one read per
+   derivation).
+
+## Q. Layer builds on Colab (user request 2026-12-04; `tools/layers/COLAB.md`)
+
+"Can you port this whole algorithm to be able to run on Colab?" The layer pool keeps its rows, attempts, tokens, wrapper, claim / result files,
+Kill & retry, stall rule, retries and publication check; what is new is a second kind of ATTEMPT for a `layers` task:
+
+1. **Settings** (`settings.py`): `layer_location` = `local` (default) | `colab` | `auto`, `colab_layer_instances` (1-32, default 4).
+2. **Dispatch** (`orchestrator._start_queued`): `colab_pool(root, mode)` = `layers_backend.dispatch` (the setting, `services.colab`, a
+   `colab_layers_status.json` younger than 3 min, not `Pause all`) gives {location, limit, ready, why}; limit = runtimes x 8 slots x 1.25. Colab
+   attempts are counted on their own (`task_where(task)` reads `"where"` of the attempt's task file), so they never take a slot of the local
+   pool and the local limits (`layer_workers_present` / `_away`) mean what they meant. `colab`: every layers task is a Colab attempt (it stays
+   queued while Colab is not ready); `auto`: local slots first, then Colab; `bare` tasks are always local. The bare-first rule, the approval
+   recheck and the pinned source digest are checked before either kind of start.
+3. **The attempt** (`_spawn(task, 'colab')`): command `colab_argv(task)` = `tools/pixal3d_colab_pipeline/layers_task.py module <module_dir> --lod
+   <lod> --out <module>/layers --root <root> [--expect-source-sha256 ..]` + `--status-file <logs>/<id>-a<n>.colab.json`; the task file gets
+   `"where": "colab"`. The client does post-select here, hands the build to the colab service's layers manager, waits, and verifies + publishes
+   with build.py's own rules; its last stdout line is the build record, so `_finish` / `classify` / `_publication_problem` are unchanged.
+4. **Queue view**: a Colab attempt has `where: "colab"` and `step` = `colab: <state>` (`colab_step`: the client's status file);
+   `workers.running` counts local attempts only and `workers.colab` = {location, limit, ready, why, running}; `colab.layers` of the Colab
+   section = the manager's status (`colab_status.read_reduce(..., LAYERS_STATUS_FILE)`), drawn by `queue_sections.js` `reduceNodes(.., LAYERS_STAGE)`.
+5. Tests: `test_layers_colab.py` (settings, colab / auto / not ready / pause / bare, the limit, the task file and command, the queue view,
+   done and failed through the usual verdict + publication rules).
+
+## R. Remove in Paint (user request 2026-12-05)
+
+"Add a new color to the 3D paint mode. Call it remove." Faces painted with it are deleted from the unit's mesh and the hole is closed.
+
+1. **Role** (`paint_labels.py`): `REMOVE = 'remove'`, swatch `REMOVE_HEX` #2B2B2B. GET `/api/v2/label_edits` answers `remove_role` and
+   `colors.remove`; `roles` (and the saved file's `roles`) stay the palette's, so every automatic writer that picks from `roles` cannot pick it.
+   POST accepts it on any face (`_faces(..., roles + [REMOVE])`), cut meshes included; nothing else about the file changes (no new schema).
+2. **Painter** (`facepaint.js`): the role is appended to the model's roles when the server names it (`model.removeRole`; an older server: no
+   swatch) and is assignable like any role (click / box / Assign, Mirror X, both sides of a mirrored unit, undo / redo, stash, save). The
+   count line says `N to remove`. **Hide removed** (`paint.hideRemoved`): `gone(i)` faces are left out of the index buffer, the overlays, the
+   pick and the selection (`unseen` / `off`); `repaint` rebuilds what is drawn whenever the painted set changes (`goneKeyOf`). The lips never
+   propose from or to it. The non-paint 3D viewer shows such faces dark grey (its colours come from `colors`). There is no browser preview
+   of the closed hole: it is made by the build (one Python implementation, never a JS copy) and shows in Aligned.
+3. **Build** (`tools/tripo_pipeline/README.md` "Remove paint"): `mesh_remove.py` in the post-select shadow, for the labelled LOD (what the
+   layers are built from) and for the shadow's high-poly preps. Nothing in `tools/layers` changed and the layer fingerprint did not move;
+   a changed `remove` paint is an edits change, so `builds.edits_problem` makes exactly that unit stale.
+4. **Automatic writers:** Clean hems freezes such a face (and counts it as no garment); the label review reads it with its own label and
+   `apply.py` keeps the user's `remove` (user edits win). Agents never paint `remove` on the user's behalf.
+5. Tests: `test_paint_labels.py` (`test_remove_is_paintable_but_never_a_palette_role`), `test_clean_hems.py`
+   (`test_faces_painted_remove_are_kept_and_never_written`), `tools/tripo_pipeline/test_mesh_remove.py`, `test_label_edits.py` (RemovePaint),
+   `tools/layers/test_outfit_mirror.py` (`test_remove_paint_follows_the_kept_half`).
+
+## S. Gloves / Boots Amounts, Slim gloves and Boot tops (user 2026-12-05)
+
+(The Knee size slider of plate sets with knee cops, the same day, is section T.)
+
+User: "Can we make the glove and boots amounts on the aligned modal separate? ... the gloves are huge. It'd be nice to make them smaller even. Or maybe
+it should be a separate slider ... scale them down along the arm and hand bones axis only, because I don't want them to be shorter" and "sometimes when
+the boots go up past the knees there'll be poke throughs of the base mesh above the knee ... an expansion slider for just the parts that are above the
+join point ... a bit of a flare"; then "Turn it on for outfits too, I'll pay the rebuild."
+
+1. **Two Amount groups for the limbs (no rebuild).** `catalog.AMOUNT_GROUPS['armour']` = `('body', 'gloves', 'boots')` (was `('body', 'limbs')`):
+   `gloves` = `lower_arm.*` and the hand-fitted variants, `boots` = `lower_leg.*` and the foot-fitted variants (`SLOT_GROUP`); each has its own
+   automatic value from its own slots' inside curves. A race whose gauntlet build has no boot layers (the gnome; not built yet: a body without legs)
+   has no `boots` group (`catalog._has_boots`, `amount_groups`). The same split is what `GET /api/v2/layers` reports per slot (`amount`), so another
+   set's gloves / boots picked in the dropdowns come with their own values.
+2. **Compatibility.** A `limbs` value saved before the split counts for BOTH groups (`catalog.saved_amount` reads it for `gloves` / `boots` without a
+   value of their own), so nothing moves on screen. The first save or reset of one of the two writes the old value as the OTHER group's value and
+   removes `limbs` (`decisions.set_amount`): the other never jumps. `aligned_approval.amount` / `ready.json` with `limbs` keep loading the same way
+   (`catalog.frozen_amount`, the client's `approvedOf`): approved gloves = boots = that value. Such a set is not "amount changed since approval"
+   by the split itself: while nothing is saved for a limb group, its new automatic value (each limb's own curve; `limbs` was the larger of the
+   two) is not compared with an approval that only has `limbs` (`catalog._approved_before`, the client's `approvedBefore`); a value saved since is.
+   Approve writes the new form (`{body, gloves, boots, ...}` in `aligned_approval.amount` and `ready.json` `races.<race>.amount`) and drops a saved
+   `limbs` for the races it approves (`decisions.approve_aligned`). `POST /api/v2/amount` and Approve no longer accept `limbs` (400). **Readers of
+   `ready.json`** must take `gloves` / `boots` and fall back to `limbs` for both when a file has only that; nothing under `tools/` outside the app
+   reads the amounts yet (the export is manual).
+3. **Radial morph groups** (`catalog.MORPH_GROUPS`; builder: `tools/layers/limb_morphs.py`, README "Glove size" / "Boot tops"): `glove_size` (morph
+   target `glove_size` on the glove slots; label **Slim gloves**; 0 = as built, 100 = as tight on the arm as the body allows; NO automatic value) and
+   `boot_tops` (target `boot_top` on the armour boot slots and on an outfit's knee-join shoes; label **Boot tops**; 0 = as built, 100 = the shaft
+   above the knee clear of the thigh). A race has the group only while a slot it SHOWS has the target (`shown_amount_slots`, build.json
+   `metrics.glove_size[slot]` / `metrics.boot_top[slot]`): the plain or the fitted pair, whichever the Fit checkboxes show; for an outfit only its OWN
+   shoes at the Knee join (the Ankle join and Barefoot have no boot top: no slider; another set's shoes keep that set's own value). A build from
+   before 2026-12-05 has no such metrics: no slider until it is rebuilt.
+   - **Automatic Boot tops value:** the Amount's own rule (`auto_amount.slot_auto`: the smallest weight with at most `AUTO_SHARE` above the curve's
+     floor) on `metrics.boot_top[slot].inside` (the garment above the knee ring along the target's weight, at Amount 0), at depth
+     `auto_amount.BOOT_TOPS_DEPTH_MM` = 2 mm (there the thigh showing at all is the fault). Glove size has none: an unsaved one is 0.
+   - Neither group counts in the fit score or in a race's largest automatic Amount (`auto_amounts`).
+   - **Saved / reset / frozen like Shoulders:** `pipeline_v2.json` `amount.<race>.<group>`, `POST /api/v2/amount` (`value: null` = back to auto /
+     0), Approve needs exactly the groups `item.amount_groups[race]` lists and freezes them into `aligned_approval.amount` and `ready.json`
+     `races.<race>.amount.glove_size` / `.boot_tops`. An approval from before the groups has no value for them: it reads as 0 (the shape as built),
+     and the automatic Boot tops value alone does not make it "amount changed since approval" (`_amount_changed`); a value saved since does.
+   - `GET /api/v2/layers`: a layer with the target carries `amount_glove_size` / `amount_boot_tops` (the owning set's shown value).
+4. **Client** (`web/amount_groups.js`, pure and tested by `test_amount_groups.mjs`; `aligned.js`; `viewer.js`). Rows: Body, [Shoulders], Gloves,
+   [Slim gloves], Boots, [Boot tops]; outfit: Outfit / Amount, [Shoulders], Shoes, [Boot tops]; built from `item.amount_groups[race]` (a server from
+   before the split still lists `limbs` and gets its one "Gloves & boots" row). The viewer drives a layer's extra targets through `compose` layers'
+   `morphs` (`{target: weight}`) and `setLayerMorph(key, fill, shoulders, extra)`; a target without a weight stays at 0, so Mix and every other
+   view show such layers as built. Another set's gloves / boots from the dropdowns follow THIS race's Slim gloves / Boot tops slider when it has
+   one, else their own set's value. Hold Space (Amount 0) leaves the two targets where they are. Completed shows the approved values.
+5. **Agents never save, reset or approve these** (they are Amounts): the automatic Boot tops value is a display default like the automatic Amount.
+6. **Rebuilds.** `limb_morphs.py` is in `build.CODE_DEPS`. Gauntlet and outfit builds are changed by it (stale: rebuilt); body armour and bare
+   builds are not and can be re-stamped with `tools/layers/restamp.py` (README "Re-stamping after a code change") instead of rebuilt.
+7. Tests: `test_phase3.py::LimbAmountTests` (the groups and their own automatic values, a race without boots, a saved `limbs` value, an approval
+   with `limbs` and the new form on approve, the morph groups only with the target, the fitted pair, approve / changed, an outfit's knee shoes) and
+   the updated amount tests; `test_amount_groups.mjs`; `tools/layers/test_limb_morphs.py`, `test_restamp.py`.
+
+### S as changed later on 2026-12-05 (Boot tops reach, shin lean)
+
+User, padded_06_tinker_quilted_coat orc_male: "the whole top part of the boot is quite far back compared to where the leg is" and the Boot tops
+slider "is not controlling the ones at the front of the boot top which is where it's sticking through ... It should be controlling everything above
+the knee slice point and then even some below that a little bit, maybe proportionally less." Builder only, nothing in the app changed:
+
+- **Boot tops** (`limb_morphs.boot_top_flare`): the target now moves everything from the knee ring upwards in full and fades out over
+  `BOOT_BELOW_MM` (60 mm) under the ring (it was 0 at the ring and whole 25 mm above it), with a taper to 0 at the layer's pinned seam vertices
+  over `BOOT_TAPER_MM` (30 mm) along the layer. Still no target (no slider) for a boot with nothing above the ring. The automatic value still
+  reads the garment faces wholly above the ring (`metrics.boot_top[slot].inside`); label, group, save / freeze rules as above.
+- **Shin lean** (`geodiv.centre_limb_pieces`, `CENTRE_SHIN_LEAN`; no control, no saved value): an armour boot generated leaning against the game
+  shin is bent at the ankle onto it, the foot staying exactly where it was, and only where that brings the leg further inside the boot
+  (`tools/layers/README.md` "Limb centring": the guards and the survey). Outfit shoes are not centred and so not leaned.
+- **Rebuilds.** geodiv.py and limb_morphs.py are in `build.CODE_DEPS`: gauntlet and outfit builds are stale and rebuilt; body armour and bare
+  builds were re-stamped (`restamp_baselines/2026-12-05_boot_lean.json`). A saved Boot tops value keeps its number and now moves more of the boot.
+- Tests: `tools/layers/test_limb_morphs.py` (fade below the ring, seam taper), `test_build.py::RealCodeTest::test_centre_limb_pieces_shin_lean`.
+
+## T. Knee size (user 2026-12-05)
+
+User: "for the separated armor, like the plate mail, for those ones, can we have a separate scale control for the knee bits? Because sometimes they
+don't overlap the boots parts properly, like the knee bits on the body."
+
+1. **Builder** (`tools/layers/limb_morphs.py`, README "Knee size"): the torso layer of a `body_armor` build of a plate set with knee cops has the
+   morph target `knee_cop` (each cop 1.4 x its size about its knee joint at weight 1, fading in from the thigh plate it is welded to; nothing
+   else moves). build.json `metrics.knee_cop.torso` = its stats: the presence of that entry is "this torso has the slider".
+2. **Group** `knee_size` in `catalog.MORPH_GROUPS` (`knee_size` -> target `knee_cop`), label **Knee size**. A race has it only while its shown
+   body armour build has `metrics.knee_cop.torso` (`shown_amount_slots`: `({}, ['torso'])`): a set without knee cops, the gnome, and a build from
+   before 2026-12-05 have no slider. NO automatic value (0 = as built; `auto_amount[race].knee_size` is null), not part of the fit score.
+3. **Saved / reset / frozen exactly like Slim gloves** (section S.3): `pipeline_v2.json` `amount.<race>.knee_size`, `POST /api/v2/amount`
+   (`value: null` = back to 0), Approve needs the group where `item.amount_groups[race]` lists it and freezes it into `aligned_approval.amount`
+   and `ready.json` `races.<race>.amount.knee_size`; an approval from before the group reads as 0 and is not "amount changed" by it.
+   `GET /api/v2/layers`: the torso row carries `amount_knee_size`.
+4. **Client:** the row sits under Body (and Shoulders): Body, [Shoulders], [Knee size], Gloves, ... (`amount_groups.js` `groupRows`,
+   `NO_AUTO`); `aligned.js` composes the torso with `morphs: {knee_cop: value / 100}` when the build has the entry, and the viewer drives it like
+   the other extra targets (a target without a weight stays at 0: Mix and the other views show the cops as built).
+5. **Agents never save, reset or approve it.**
+6. **Rebuilds.** The change is in `build.CODE_DEPS` (`limb_morphs.py`, `layers.py`, `shell_slots.py`), together with the hem split of
+   `layers.select_layer` (README "Hems next to a seam"), which changes layers of every kind: every published build is stale and is rebuilt (the
+   user accepted a full rebuild; no re-stamp baseline for this change).
+7. Tests: `test_phase3.py::LimbAmountTests.test_knee_size_exists_only_with_the_knee_cop_target`, `test_amount_groups.mjs`,
+   `tools/layers/test_limb_morphs.py::KneeCopTest`.

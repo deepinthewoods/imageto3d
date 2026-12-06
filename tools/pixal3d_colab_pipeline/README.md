@@ -158,6 +158,7 @@ user-active pause does NOT stop Colab work: it does not load this PC's GPU. The 
 | `sim/sim_worker.py` | runs the real remote scripts on WSL / Linux against a fake Drive, GPU and trellis-cli (used by the tests) |
 | `remote/build.sh` | the build-cache build |
 | `reduce_backend.py`, `reduce_manager.py`, `reduce_code.py`, `reduce_runner.py`, `remote/reduce_worker.py`, `reduce_config.json` | the conversion processing stage on Colab CPU runtimes (Queue setting `reduce_location` = `colab_cpu`): see `REDUCE.md` |
+| `layers_task.py`, `layers_backend.py`, `layers_manager.py`, `layers_code.py`, `layers_runner.py`, `remote/layers_worker.py`, `layers_config.json` | the app's layer builds on Colab CPU runtimes (Queue setting `layer_location` = `colab` / `auto`; runtimes `l3dc-*`, Drive `pixal3d_colab/layers/`, a third manager thread of `colab_manager.py run`, `--no-layers` keeps it out): **`tools/layers/COLAB.md`**; tests `test_colab_layers.py` |
 | `test_colab_pipeline.py` | offline tests (`python -m pytest tools/pixal3d_colab_pipeline/test_colab_pipeline.py`) |
 
 `config.json` keys worth knowing: `gpus`, `gpu_profiles` (`cu_per_hour`, `worker_slots`, `expected_slots` per GPU),

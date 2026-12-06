@@ -12,7 +12,8 @@ value takes its default, except a `services.<name>` flag: it falls back to the l
 service. Each fallback is listed in `health()["problems"]`.
 
 `load` is the ONLY reader of the file (DESIGN_PHASE4.md H): `allowed_hosts` for server.py, `layer_workers_present` / `layer_workers_away` /
-`build_stall_minutes` for orchestrator.py (`read_settings`) and builds.py (`stall_minutes`), the rest for services.py / credits.py. Keys this
+`build_stall_minutes` / `layer_location` / `colab_layer_instances` for orchestrator.py (`read_settings`, `colab_pool`) and builds.py (`stall_minutes`),
+the rest for services.py / credits.py. Keys this
 module does not know are kept in the file by `save` but are not returned by `load` and are refused in a patch.
 """
 from __future__ import annotations
@@ -59,16 +60,23 @@ DEFAULTS = {
     # above 1 = the multi-tab lane, one Firefox window with one tab per module. tools/convert_queue.py reads this file itself, every loop
     'hyper3d_parallel': 1,
     'label_review_judges': 4,           # label review (3D dialog: Queue label review): Sonnet judges running at once (label_review_lane.py)
+    # the layer builds (tools/layers/COLAB.md; orchestrator.py reads both): `local` = this PC as before; `colab` = every layers task is built on
+    # Colab CPU runtimes run by the `colab` service (post-select and the publication stay here); `auto` = the local pool first, the rest on Colab
+    # while the colab service runs
+    'layer_location': 'local',
+    'colab_layer_instances': 4,         # cap on concurrent Colab CPU runtimes for layer builds (l3dc-*, 8 builds each)
 }
 INT_RANGES = {'view_parallel': (1, 16), 'layer_workers_present': (0, 16), 'layer_workers_away': (0, 16),
               'build_stall_minutes': (1, 1440), 'paid_budget_hyper3d': (0, 1000), 'colab_max_instances': (1, 32),
-              'colab_cpu_max_instances': (1, 32), 'colab_cpu_min_batch': (1, 50), 'colab_cpu_max_wait_min': (0, 1440), 'hyper3d_parallel': (1, 10), 'label_review_judges': (1, 16)}
+              'colab_cpu_max_instances': (1, 32), 'colab_cpu_min_batch': (1, 50), 'colab_cpu_max_wait_min': (0, 1440), 'hyper3d_parallel': (1, 10), 'label_review_judges': (1, 16),
+              'colab_layer_instances': (1, 32)}
 BOOL_KEYS = ('colab_downloads',)
 # off = Hyper3D only (`--no-tripo`); auto = Tripo first, Hyper3D when it runs out; pixal3d = Pixal3D only (free, local GPU: `--backend pixal3d`);
 # auto_pixal3d = Tripo first, Pixal3D when it runs out (`--fallback pixal3d`); pixal3d_colab = Pixal3D on Google Colab GPUs (`--backend
 # pixal3d_colab`, prepaid compute units; the `colab` service submits, scales and downloads). The key keeps its name `tripo` (user, 2026-11-26).
 TRIPO_MODES = ('off', 'auto', 'pixal3d', 'auto_pixal3d', 'pixal3d_colab')
 REDUCE_LOCATIONS = ('local', 'colab_cpu')
+LAYER_LOCATIONS = ('local', 'colab', 'auto')
 WINDOW_RE = re.compile(r'^([01]?\d|2[0-3]):[0-5]\d-([01]?\d|2[0-3]):[0-5]\d$')
 BWLIMIT_RE = re.compile(r'^\d+(\.\d+)?[BKMGTbkmgt]?$')
 HOST_RE = re.compile(r'^[A-Za-z0-9._:\[\]-]{1,253}$')
@@ -117,6 +125,8 @@ def _problem(key: str, value) -> str | None:
         return None if value in TRIPO_MODES else f'tripo must be one of {list(TRIPO_MODES)}'
     if key == 'reduce_location':
         return None if value in REDUCE_LOCATIONS else f'reduce_location must be one of {list(REDUCE_LOCATIONS)}'
+    if key == 'layer_location':
+        return None if value in LAYER_LOCATIONS else f'layer_location must be one of {list(LAYER_LOCATIONS)}'
     if key == 'colab_upload_window':
         return None if isinstance(value, str) and (value == '' or WINDOW_RE.match(value)) else \
             'colab_upload_window must be empty (any time) or HH:MM-HH:MM, e.g. 01:00-07:00'

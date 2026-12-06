@@ -134,3 +134,16 @@ python tools/pixal3d_colab_pipeline/reduce_manager.py --root <scratch> --namespa
 On a runtime: `/content/r3d/worker.log`, `/content/r3d/jobs/<rid>/run.log` while a module runs.
 Tests: `python -m pytest tools/pixal3d_colab_pipeline/test_colab_reduce.py` (fake transport, the runner with a fake reduction and colour step,
 and the real worker against a fake rclone).
+
+## Shared with the layer builds, and the kernel start (2026-12-04)
+
+`reduce_manager.ReduceManager` is also the manager of the app's layer builds on Colab (`layers_manager.LayersManager`, `tools/layers/COLAB.md`): what
+a stage is made of are class attributes (`rb` = its backend module, `code` = its snapshot module, `worker_files`, the status / event / state /
+lock file names, `default_prefix`, `remote_base`, `tag`, `label`); the reduction stage's values are the ones it always had (the worker version
+hash is unchanged). `start_thread(root, stop_event, namespace, cls=...)` starts either.
+
+**ssh refused.** On 2026-12-04 `colab ssh` answered `Forbidden (HTTP 403): ... the runtime-proxy token may lack permission` on every fresh runtime
+(CLI 0.8.0, the latest; `colab exec`, the keep-alive and `colab new` / `stop` worked). A start whose two ssh tries fail now sends the same launch
+script through the runtime's Jupyter kernel (`kernel_bash`: one short `colab exec` cell that pipes it to `bash -s`; the worker detaches itself),
+event `START-VIA-KERNEL`; such a runtime's 10-minute touch is a kernel connection too. Only when the kernel refuses as well is the start failed
+as before (the runtime is stopped, `capacity_backoff_s`). Long work still never goes through `colab exec`.

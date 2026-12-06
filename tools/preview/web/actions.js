@@ -5,6 +5,7 @@ import { confirmDialog } from './confirm.js';
 import { optimistic, refresh } from './state.js';
 import { toast } from './toast.js';
 import { pretty } from './util.js';
+import { APPROVE_VIEWS_ONLY, APPROVE_VIEWS_ONLY_LABEL, serverVerb } from './views_only.js';
 
 const PAST = {
   provisional: 'Moved to Provisional',
@@ -22,7 +23,7 @@ const PAST = {
 };
 const inflight = new Set();
 
-export const verbLabel = verb => ({ provisional: 'Provisional', rollback: 'Roll back', complete: 'Complete' }[verb]
+export const verbLabel = verb => ({ provisional: 'Provisional', rollback: 'Roll back', complete: 'Complete', [APPROVE_VIEWS_ONLY]: APPROVE_VIEWS_ONLY_LABEL }[verb]
   || pretty(verb).replace(/^./, c => c.toUpperCase()));
 export const verbClass = verb => (verb === 'approve' || verb === 'provisional' || verb === 'restore' ? 'primary'
   : verb === 'reject' || verb === 'trash' ? 'danger' : '');
@@ -61,6 +62,7 @@ export async function raceVerb(item, race, verb, { onDone } = {}) {
 
 /**
  * runAction(card, 'approve', {tab: 'concepts'})
+ *   'approve_views_only' (user 2026-12-05) = Approve with args.views_only: the same endpoint and checks, but the set is not put on the convert list
  *   removes (default true): the card leaves `tab` at once (set verbs that only edit a decision pass false)
  *   rev, args: forwarded to the server
  *   onError(error): runs first when the server refuses (the caller can handle a 409 itself, e.g. keep its dialog open)
@@ -70,11 +72,12 @@ export async function raceVerb(item, race, verb, { onDone } = {}) {
  */
 export async function runAction(card, verb, { tab, rev, args, removes = true, subject, onError, quiet = false } = {}) {
   if (inflight.has(card.id)) return null;
+  const sent = serverVerb(verb, args);
   inflight.add(card.id);
   const edit = removes ? optimistic.remove(tab, card.id) : null;
   let result;
   try {
-    result = await api.action(card.id, verb, { rev, args, quiet });
+    result = await api.action(card.id, sent.verb, { rev, args: sent.args, quiet });
   } catch (error) {
     edit?.revert();
     onError?.(error);
@@ -87,7 +90,7 @@ export async function runAction(card, verb, { tab, rev, args, removes = true, su
   edit?.commit();
   const warning = result?.warning ? ` · Warning: ${result.warning}` : '';
   const named = typeof subject === 'function' ? subject(result || {}) : subject;     // a function: the text may use the response (phase 5)
-  toast(`${PAST[verb] || verbLabel(verb)} ${named || card.title || pretty(card.name)}${warning}`, {
+  toast(`${sent.viewsOnly ? 'Approved (views only):' : PAST[verb] || verbLabel(verb)} ${named || card.title || pretty(card.name)}${warning}`, {
     undo: result?.undo ? () => undoAction(result.undo) : null,
   });
   return result || {};

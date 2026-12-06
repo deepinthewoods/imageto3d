@@ -68,8 +68,9 @@ PLACEHOLDER = ('<!doctype html><html><head><meta charset="utf-8"><title>Preview 
                '<p>Preview v2 backend is running. The web app (tools/preview/web/index.html) has not been written yet.</p></body></html>')
 META = re.compile(r'<meta\s+name="v2-token"[^>]*>', re.I)
 BAD_PATH_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')       # drive letters / alternate streams / wildcards: none belongs in a served path
-POST_PATHS = ('/api/v2/action', '/api/v2/lod', '/api/v2/thumbnail', '/api/v2/amount', '/api/v2/shoes', '/api/v2/hand_fit', '/api/v2/foot_fit', '/api/v2/queue',
-              '/api/v2/label_edits', '/api/v2/mirror')
+POST_PATHS = ('/api/v2/action', '/api/v2/lod', '/api/v2/thumbnail', '/api/v2/amount', '/api/v2/shoes', '/api/v2/hands', '/api/v2/hand_fit', '/api/v2/foot_fit', '/api/v2/queue',
+              '/api/v2/label_edits', '/api/v2/mirror', '/api/v2/cut_mesh')
+COMPUTE_POSTS = ('/api/v2/cut_mesh',)   # POSTs that only compute an answer and write nothing: answered by a read-only server too (the knife's effective mesh)
 SERVICES_OFF = 'service management is off (start the server with --manage-services)'
 CREDITS_TTL = 20.0               # seconds a credits snapshot (Hyper3D submission scan) is reused by GET /api/v2/queue
 
@@ -410,6 +411,14 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                     self.fail(404, str(exc))
                 except (ValueError, OSError) as exc:
                     self.fail(400, str(exc))
+            elif path == '/api/v2/clean_hems':           # the set's last Clean hems run (clean_hems.py; the 3D dialog's Clean hems)
+                try:
+                    import clean_hems
+                    self.send_json(200, clean_hems.view(root, (query.get('id') or [''])[0]))
+                except catalog.NotFound as exc:
+                    self.fail(404, str(exc))
+                except (ValueError, OSError) as exc:
+                    self.fail(400, str(exc))
             elif path == '/api/v2/label_edits':          # face label edits of a reduced LOD (paint_labels.py; the 3D modal's paint mode)
                 try:
                     self.send_json(200, paint_labels.get(root, query))
@@ -461,7 +470,7 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
             if split.path not in POST_PATHS:
                 self.send_error(404)
                 return
-            if ctx.get('read_only'):
+            if ctx.get('read_only') and split.path not in COMPUTE_POSTS:
                 self.fail(503, ctx.get('message') or 'This server is read-only', code='read_only')
                 return
             body = None
@@ -472,10 +481,10 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                     catalog.invalidate()
                     self.send_json(200, result)
                     return
-                body = json.loads(self.read_body(paint_labels.POST_LIMIT if split.path == '/api/v2/label_edits' else BODY_LIMIT))
-                handler = {'/api/v2/action': actions.perform, '/api/v2/lod': actions.set_lod, '/api/v2/amount': actions.set_amount, '/api/v2/shoes': actions.set_shoes,
+                body = json.loads(self.read_body(paint_labels.POST_LIMIT if split.path in ('/api/v2/label_edits', '/api/v2/cut_mesh') else BODY_LIMIT))
+                handler = {'/api/v2/action': actions.perform, '/api/v2/lod': actions.set_lod, '/api/v2/amount': actions.set_amount, '/api/v2/shoes': actions.set_shoes, '/api/v2/hands': actions.set_hands,
                            '/api/v2/hand_fit': actions.set_hand_fit, '/api/v2/foot_fit': actions.set_foot_fit, '/api/v2/queue': lambda r, b: actions.queue_op(r, b, ctx), '/api/v2/label_edits': paint_labels.save,
-                           '/api/v2/mirror': actions.set_mirror}[split.path]
+                           '/api/v2/mirror': actions.set_mirror, '/api/v2/cut_mesh': paint_labels.cut_mesh}[split.path]
                 result = handler(root, body)
                 if split.path == '/api/v2/queue' and isinstance(body, dict) and body.get('op') == 'settings' and ctx.get('hosts') is not None:
                     # newly allowed host names are accepted at once (a removed one only after a restart)

@@ -360,6 +360,27 @@ class FullPassTests(FullPassCase):
         self.assertEqual(args_after(self.world.calls[0], '--race'), ['orc_female'])
         self.assertEqual(list(self.lods_file()['units']), ['orc_female/right_gauntlet_boot'])
 
+    def test_a_unit_with_knife_cuts_is_not_reviewed(self):
+        """Knife cuts (3D Paint, user 2026-12-04): the saved faces of a cut LOD are numbered on its cut mesh, the review works on the GLB's
+        own faces. Such a unit is left out (log + summary); a run with nothing else to review is refused."""
+        cut = next(u for u in self.world.item['units'] if u['race'] == 'orc_female' and u['module'] == 'right_gauntlet_boot')
+        cut['label_edits'] = {cut['lod']: {'faces': 3, 'marks': 0, 'cuts': 2}}
+        said = []
+        job = full_pass.FullPass('s', root=self.root, item=self.world.get_item, out=said.append, run=self.world.run, judge=self.world.judge)
+        self.assertEqual(job.run()['status'], 'ok')
+        self.assertTrue(any('knife cuts' in line and 'orc_female/right_gauntlet_boot' in line for line in said), said)
+        prepared = [args_after(a, '--race') for a in self.world.calls if Path(a[3]).name == 'cuff_review.py' and a[4] == 'prepare']
+        self.assertTrue(prepared and all('orc_female' not in races for races in prepared), prepared)
+        self.assertEqual(self.summary()['cut_units_skipped'], [f"orc_female/right_gauntlet_boot {cut['lod']}"])
+        self.assertNotIn('orc_female/right_gauntlet_boot', self.summary()['units'])
+        self.world.calls.clear()
+        with self.assertRaises(full_pass.Refused) as ctx:
+            self.world.make(only=[('orc_female', 'right_gauntlet_boot', None)]).run()
+        self.assertIn('knife cuts', str(ctx.exception))
+        self.assertEqual(self.world.calls, [])
+        cut['label_edits'] = {cut['lod']: {'faces': 3, 'marks': 0, 'cuts': 0}, '0p1' if cut['lod'] != '0p1' else '0p4': {'faces': 1, 'cuts': 5}}
+        self.assertFalse(full_pass.has_cuts(cut))                                     # cuts of another LOD do not count
+
     def test_a_units_run_naming_units_the_set_does_not_have_is_refused(self):
         with self.assertRaises(full_pass.Refused) as ctx:
             self.world.make(only=[('elf_male', 'body_armor', None)]).run()

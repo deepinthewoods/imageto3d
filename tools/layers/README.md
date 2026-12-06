@@ -11,10 +11,10 @@ original) with the geometry code unchanged; see `PIPELINE_V2_PLAN.md` section 6 
 
 | Module | Slots it builds (all REQUIRED) |
 | --- | --- |
-| `outfit` | `outfit` (everything below the neck); on a body with legs also `outfit_above_knee` and `outfit_above_ankle` (required) and the shoes `lower_leg.l/.r`, `foot.l/.r` (OPTIONAL: see "Outfit shoes") |
+| `outfit` | `outfit` (everything below the neck); on a body with legs also `outfit_above_knee` and `outfit_above_ankle` (required) and the shoes `lower_leg.l/.r`, `foot.l/.r` (OPTIONAL: see "Outfit shoes"); since 2026-12-03 (contract 3) the outfit layers of an unmirrored unit end at the elbows and its arm ends `forearm_gen.r/.l`, `hand_gen.r/.l` are OPTIONAL slots of their own (see "Outfit hand joins") |
 | `body_armor` | `torso` |
 | `right_gauntlet_boot` | `lower_arm.l`, `lower_arm.r`, `lower_leg.l`, `lower_leg.r` (the `.l` ones mirrored from the right, JSON `mirrored_from_right: true`); a race whose game body has no leg slots (gnome, decided by `layers.slots()`, not by name) needs only `lower_arm.l/.r` |
-| bare (per race) | `head`, `torso`, `lower_arm.l/.r`, `lower_leg.l/.r`, `foot.l/.r` (legs / feet only where the body has them): the game body's own faces (no `fill` morph) |
+| bare (per race) | `head`, `torso`, `lower_arm.l/.r`, `lower_leg.l/.r`, `foot.l/.r` (legs / feet only where the body has them), `hand.l/.r` (contract 3): the game body's own faces (no `fill` morph) |
 
 **A required slot with no garment fails the build** (`no garment found for lower_leg.r (boot)`): a one-glove or one-boot publish, or a module whose boots
 were labelled as skin, never reaches Aligned. The contract is checked twice: on the layer code's result (`build._check_result`) and again, from
@@ -67,7 +67,7 @@ the shin in 10 slices from the ankle to the knee (skin share + colour shares), p
   ends at a real top (skin or another colour above it), or reaches the knee with something else above the knee. A shoe colour that runs on above the
   knee is leggings / a one-piece: ankle.
 
-**Contract** (`build.CONTRACT = 2`, build.json `contract`, `required`, `optional`): see `build.py`'s module doc. A build.json without `contract` is
+**Contract** (`build.CONTRACT = 2` then; 3 since the hand joins, below; build.json `contract`, `required`, `optional`): see `build.py`'s module doc. A build.json without `contract` is
 contract 1 (before this change: `outfit` only, bare without feet); it is validated against the contract-1 lists and stays a valid publication, so
 approved / completed sets keep loading. It is stale (the code changed), and its rebuild publishes contract 2.
 
@@ -76,12 +76,119 @@ approved / completed sets keep loading. It is stale (the code changed), and its 
 plus the four shoe layers (about 2 s each). The full `outfit` layer is still built (the gnome's only layer, and what a contract-1 consumer expects);
 no page shows it any more for a body with legs, so dropping it there would save about a third.
 
+## Outfit arm fit (user 2026-12-03; `geodiv.fit_outfit_arms`, `geodiv.ARM_FIT`)
+
+An outfit's arms and hands are the GENERATOR's, placed only by the body alignment (`align_body.py`: a similarity + small per-bone rotations, no
+bone lengths). Measured on the published builds: the generated hand 110 / 61 mm from the game hand (peasant_outfit_09 gnome_female: the arm posed
+differently), 54 / 51 mm (ragged_outfit_17 gnome_female: the arm too short), 30 / 42 mm (ragged_outfit_17 human_female: too long), 36-46 mm
+(orc_male). Every outfit module (mirrored or not) now has its arms retargeted onto the game arms **before anything is cut** (`layers.module_layers`,
+right after `prep`), so every outfit layer, the arm ends below, the shoes' evidence and a mirrored unit's hand join see the fitted arms.
+
+- **Game joints** (`_arm_game_joints`): shoulder = the rig's `arm_stretch` head (else the centre of the upper arm's border with the torso); elbow and
+  wrist = the centres of the game body's part borders (`_joint`: the rings the layers are cut on); hand = the area-weighted centre of the game hand.
+- **Generated arm** per side: the faces labelled with that arm's parts (the module's per-face body parts, transferred from the base fit), its largest
+  connected piece plus pieces within `ARM_FIT_NEAR` (8 % of the height) of it; hand = the area centre of its `hand` faces (bare skin: reliable).
+- **Generated elbow**: the elbow the game arm's own bend predicts (the game arm turned and scaled about the shoulder so its hand centre is on the
+  generated one), unless the section of the arm through the centre of its `arm_stretch | forearm_stretch` label border is reliable: at least
+  `ARM_FIT_ELBOW_SKIN` (50 %) bare skin around the border and within `ARM_FIT_ELBOW_TRUST` (3 % of the height) of the prediction. (A sleeve's section
+  centre is not the arm's: on wide gnome sleeves it lay 60-110 mm off while the hand fitted within 10 mm, and bending the arm to it turned up to 61
+  faces over.) `elbow_from` / `elbow_why` say which.
+- **Two-bone retarget**: the upper arm turns about the shoulder (a swing: the shortest rotation, no twist) and stretches along itself so the
+  generated elbow lands on the game elbow; the forearm turns about the elbow and stretches so the generated hand centre lands on the game hand's; the
+  hand beyond the wrist follows rigidly (turned, never stretched: the stretch is applied only to the part of each point along the bone, clipped to the
+  bone's length). Caps: `ARM_FIT_MAX_DEG` 35 degrees per bone, stretch `ARM_FIT_STRETCH` 0.8 to 1.25 (`capped` lists what hit them; a capped elbow
+  is carried along and the forearm aims from where it went).
+- **Weights** (linear blend of the two bone maps): the arm against the rest of the module by distance along the mesh from either side of the
+  arm's label border (`ARM_FIT_SHOULDER_BLEND` = 4 % of the height half width), so the shoulder and armpit of a garment bend instead of tearing;
+  the forearm against the upper arm across the elbow plane (bisector of the two bones, `ARM_FIT_ELBOW_BLEND` = 3 %). Vertices outside the blend keep
+  their exact coordinates; a side whose fit moves nothing by `ARM_FIT_MIN_MOVE_MM` is left alone (`skipped`, 'the arm already fits'); a side without
+  a generated hand (`ARM_FIT_MIN_HAND_FACES`) or with a forearm under 40 % of the game's is skipped with the reason.
+- **Record**: build.json `metrics.arm_fit` = `{status, sides: {r, l: {status, reason?, elbow_from, elbow_why?, shoulder_from, joints_mm {before {elbow,
+  hand}, after {hand}} (generated minus game), upper / fore {angle_deg, stretch}, capped, hand_offset_mm {before, after} (area centres),
+  moved_vertices, moved_mm_max, faces_turned}}, faces_turned}`. An exception skips the fit with a build warning (`arms not fitted: ...`).
+
+**Evaluation** (2026-12-03, the module itself before / after the fit; `hand` = the vertex-mean measure of the hand-labelled faces against the game
+hand's, as the survey that found the problem; `chamfer` = the mean two-way surface distance between the game hand and the generated hand faces):
+24 gnome_female outfits (48 arms): hand median 33 -> 22 mm, p90 58 -> 34, max 111 -> 42; chamfer median 14 -> 11, p90 33 -> 26 (26 arms better by
+more than 2 mm, 1 worse: goth_32 right 32 -> 36); turns median 2 degrees, max 15; 34 faces turned over in all (max 9 on one arm). Both test sets on
+the ten other races (40 arms): hand median 14 -> 12, p90 37 -> 25, max 46 -> 30; chamfer median 6 -> 5 (3 better, none worse); 0 faces turned.
+Ten other outfits of other races: hand 5-43 -> 3-38 mm, 0-1 faces turned. The area centres land within 1 mm wherever no cap hit (by
+construction); the vertex-mean measure keeps 10-30 mm on low-poly hands (it weighs where the vertices are, the game hand's are on its fingers), and
+the gnome hands keep a chamfer of 10-30 mm (the generated gnome hand is a different shape: the fit moves it, it does not reshape it).
+
+## Outfit hand joins (user 2026-12-03; `layers.HAND_JOINS`, `ARM_END_SLOTS`, `arm_garment`, `hand_evidence`, `pick_hands`)
+
+The arm ends of an outfit are layers of their own, like its shoes, so the app can show the game's hands (the user: "do both, with a checkbox to
+switch the hand stitching off"). **Slot scheme** (chosen so the hand joins combine with the two shoe joins without another outfit layer): every
+outfit layer of an UNMIRRORED unit on a body with whole arms (`arm_parts`: upper arm, forearm and hand on both sides; every race, the gnome too)
+ends at the game body's **ELBOW** rings (`arm_stretch | forearm_stretch`), and the generated arm ends, after the arm fit, are two OPTIONAL slots per
+side, cut with the ordinary layer code (whole faces, seam vertices moved onto the game body's rings, body strip, end caps where garment runs past a
+ring, the Amount morph):
+
+| Slot | Game parts | Rings |
+| --- | --- | --- |
+| `forearm_gen.r` / `.l` | `forearm_stretch.<s>` | elbow ring and wrist ring (`forearm_stretch | hand`) |
+| `hand_gen.r` / `.l` | `hand.<s>` | wrist ring |
+
+The app composes (`tools/preview/v2/catalog.py hand_pieces`, the Hands box; DESIGN_PHASE3.md section M):
+
+| Hands choice | Arm ends shown with the outfit layer |
+| --- | --- |
+| Game hands, Wrist (default) | own `forearm_gen.r/.l` + the bare `hand.r/.l` |
+| Game hands, Elbow | the bare `lower_arm.r/.l` (the game forearm + hand) |
+| own hands (Game hands off) | own `forearm_gen.r/.l` + own `hand_gen.r/.l` (the join does not matter) |
+
+so a combination of a shoe join and a hand join never needs an outfit layer of its own (3 outfit layers on a body with legs, as before, plus 4
+small arm-end layers; the bare layers gain `hand.r/.l`, like `foot.r/.l` for Barefoot). Each side is cut from its own side (an outfit keeps both
+hands bare: nothing is mirrored); a slot without faces (a long sleeve covering the whole forearm: the sleeve stays with the outfit) is simply
+skipped, so there is **no pair rule** for these slots (`build.ARM_END_LIMBS`). A slot the layer code cannot build is dropped with a warning (the app
+then shows the game piece). The seams meet exactly: the outfit's elbow seam, both seams of `forearm_gen` and the bare pieces share the game ring's
+vertices at both Amount ends (checked on the scratch builds below: 5/5, 10/10, 11/11, 17/17 ring vertices wherever skin reaches the ring).
+
+**Which garment goes with an arm end** (`arm_garment`; colour pieces, as `join_garment` for the shoes): a piece with at least `JOIN_WHOLE`
+(50 %) of its area on one side's forearm + hand goes with that side, whole (with `hand_gen` when at least half of it is on the hand); every other
+piece stays with the outfit, whole (a bodice, a skirt, a sleeve in the colour of the dress that is mostly body). Cuffs, bands and bracelets mostly
+on the forearm go with `forearm_gen` (shown with the Wrist join and with own hands; the Elbow join shows the game forearm instead, without them).
+
+**Sleeves are divided** (user report 2026-12-05, `SLEEVE_SPLIT`, `SLEEVE_SPLIT_MIN` = 0.10; `notes.sleeves_split` = `{r, l}`): a piece with at
+least `JOIN_WHOLE` of its area on one side's arm (upper arm + forearm + hand) AND at least `SLEEVE_SPLIT_MIN` on the upper arm AND at least
+`SLEEVE_SPLIT_MIN` on forearm + hand is a SLEEVE and is cut per face by the body part each face carries: forearm faces go to `forearm_gen.<s>`,
+hand faces to `hand_gen.<s>`, everything else (upper arm, stray parts) stays with the outfit. The whole-piece rule above left a full-length sleeve
+on whichever side of the 50 % threshold it happened to fall (noble_outfit_01_norman_bliaut_lord orc_female, two identical blue sleeves: right
+46 % forearm + hand / 51 % upper arm stayed whole in the outfit, with `forearm_gen.r` empty, so the sleeve was end-capped where the generated cuff
+ended and the game hand sat detached and at an angle; left 50.3 % / 48.1 % went whole to `forearm_gen.l`, which then spanned the elbow up to the
+shoulder and took the upper sleeve with it). Now both sleeves end in the outfit at the elbow ring and `forearm_gen` carries the forearm sleeve cut
+on the elbow and wrist rings (scratch build 2026-12-05: `forearm_gen.r/.l` z 0.80-1.22, both arms built, 0 boundary edges, no warnings). A cuff
+or band that does not cross the elbow (under 10 % upper arm) keeps the whole-piece rule.
+
+**The default join** (`hand_evidence` -> `pick_hands`, build.json `metrics.hands = {active, join, reason, evidence, pieces}`; the app's Join Auto shows
+it, `reason` is its tooltip): **Elbow** when BOTH generated forearms are at least `HAND_ELBOW_SKIN` (75 %) bare skin (short sleeves: the game forearm
+replaces a bare one whole), else **Wrist** (sleeves, cuffs and bands on the forearm stay). `evidence` per side: the forearm's skin share, five slices
+from the elbow to the wrist (`{skin, roles}`), the hand's garment share. `pieces` = what was built (`built` or the skip reason).
+
+**Mirrored units** keep their own hand join (`hand_layers` / `join_hands`, "Mirrored outfits" below): no arm-end slots, the outfit layers keep their
+welded hands, `metrics.hands = {active: false, reason}`; the app shows no Hands box for them. `HAND_JOINS = False` builds every outfit as before
+(its layers with their own arms and hands, no arm-end slots).
+
+**Contract 3** (`build.CONTRACT`): `optional_slots('outfit', race)` adds `forearm_gen.r/.l` and `hand_gen.r/.l` on a body with both whole arms
+(`build.body_arm_sides`); `required_slots('bare', race)` adds `hand.l/.r` where the body has hands. A contract-2 build (outfit layers with their
+own hands, bare layers without `hand.*`) stays a valid publication; the app shows it as before ("rebuild for hand joins").
+
+**Scratch builds** (2026-12-03, `--cpu`, the published LOD, both switches on against both off; renders before / after: the scratchpad's
+`arms/renders/sheet_*.png`): peasant_outfit_09 (0p2) and ragged_outfit_17 (0p4) for gnome_female, human_female and orc_male: every build ok, no warning, 0 boundary edges in every layer, every arm end built. Default joins: peasant_09 wrist on all three (sleeves on the forearms), ragged_17 elbow on all three (bare forearms). Arm fit (area centres) peasant_09 gnome 110 / 60 -> 0 mm, ragged_17 gnome 48 / 41 -> 0, orc_male 12-30 -> 0.2. Ring vertices shared at Amount 0 and 100: ragged_17 gnome 5/5 on every elbow and wrist seam of the outfit, both forearm_gen and both hand_gen; ragged_17 orc 17/17 (elbow) and 11/11 (wrist); ragged_17 human_female outfit 10/10 at the elbows, hand_gen 8/8, forearm_gen 5/10 (its skin does not reach the elbow ring all round: the sleeve end), peasant_09 gnome forearm_gen.l 5/5 at Amount 0, 4/5 at Amount 100 (one wrist vertex of the generated forearm moves: only seen with own hands). Build time (s, both switches off -> on): peasant_09 gnome 51 -> 50, human_female 40 -> 34, orc_male 240 -> 168; ragged_17 gnome 44 -> 68 (the gnome outfit layer had no ring before; its new elbow seams try the body strip), human_female 60 -> 47, orc_male 185 -> 173. Armour (studded_leather_09 orc_female, gauntlets with both fitted pairs and the body armour): every GLB byte-identical to the published build.
+
+**Known limits**: on the gnome (5 vertices per elbow / wrist ring, a coarse game forearm) the seam snap moves generated forearm skin by up to
+~100 mm (humans 10-30 mm) and the generated forearm piece can crumple at the elbow; its default is the Elbow join where the forearms are bare (the
+game forearm is shown) and its sleeves are garment (not snapped). The body strip of the new elbow seams costs a gnome outfit layer up to 2.5 x its
+time (ragged_17 gnome: 44 s -> 68 s for the build; the layer had no ring at all before); human / orc builds cost the same or less (the outfit layers lose the forearms; the arm ends take under 1 s each).
+
 ## Limb centring of gloves and boots (default `shift` since 2026-12-02; `geodiv.centre_limb_pieces`, `CENTRE_MODE`)
 
 Before the slots of a `right_gauntlet_boot` module are cut, every garment piece on the right forearm / shin is moved across the game limb so its
 section centres (7 stations over the middle 60 % of the game limb, joint to joint) match the game limb's. `CENTRE_MODE` says how:
 
-- `shift` (default since 2026-12-02, user): the piece is moved as a whole by the fitted offset at the middle station. Nothing is tilted or sheared.
+- `shift` (default since 2026-12-02, user): the piece is moved as a whole by the fitted offset at the middle station. Nothing is tilted or sheared
+  (the shin lean below aside).
 - `shear` (the default before): the offset was fitted as o0 + o1 s along the limb and applied per vertex, so the two ends of a limb moved opposite
   ways and the hand / foot took the offset of the clipped end (hide_04_scrap_fur_jerkin dwarf_female boot: knee end 18 mm back, ankle + foot
   19 mm forward, game heel bare and thigh through the front of the boot top; gnome_female glove: elbow end 40 mm back, hand 24 mm forward).
@@ -93,6 +200,33 @@ samples, shear -> shift, units better / worse than shear by > 3 mm): foot 18.1 -
 everywhere (the swing carries the hand / foot on a long lever: hand 4 / 48, foot 6 / 43); `none` was best at the hands and feet (boots 31 / 7,
 gloves 27 / 11) but left shins (31 worse) and forearms (15 worse) off the limb. The hands and feet themselves are fitted by the optional
 hand / foot fits below (per race checkboxes in the Aligned tab).
+
+**Shin lean (user 2026-12-05; `CENTRE_SHIN_LEAN`, `geodiv._shin_lean`; mode `shift`, the SHIN only, gloves are not leaned).** User, padded_06 orc_male:
+"the whole top part of the boot is quite far back compared to where the leg is". `shift` moves the whole boot by the offset at the middle station, so
+a boot generated leaning against the game shin fits at the ankle and its top stays off the leg (there: 9.5 degrees, the boot top ~35 mm behind the
+knee, the knee through the front of the boot top). The boot is now bent at the ankle onto the shin:
+
+- straight lines are fitted through the module's and the game shin's section centres (the 7 stations); R = the swing of the module line's direction
+  onto the game line's, at most `CENTRE_LEAN_MAX_DEG` (15); Pm = the module line at the middle station;
+- a vertex moves by `t + w (R - I)(x - Pm)` (t = the plain shift): w = 1 from the middle station up, the boot top above the knee included (that part
+  ends up coaxial with the game shin), a smoothstep down to 0 at the last, ankle-side station, and 0 beyond it and on every vertex nearest the game
+  foot. **The foot is exactly where the plain shift puts it** (same floats), so the 2026-12-02 survey and the foot fit's input stay as they were;
+- guards (no lean, `shin.lean.reason` says which): fewer than `CENTRE_LEAN_MIN_STATIONS` (5) stations; the module line fits its centres worse than
+  `CENTRE_LEAN_FIT_MM` (20 mm RMS: a flap or a wide cuff in the sections, an ankle boot; of the 150 published boots the real shafts are under 17 mm
+  and the four wrong "leans" at 29-35 mm, chain_mail_05 dwarf_male's 43 degrees among them); a lean under `CENTRE_LEAN_MIN_DEG` (2); and **the bend
+  must bring the leg further inside the boot**: the mean depth inside the game body of the vertices it moves must drop by `CENTRE_LEAN_MIN_GAIN_MM`
+  (0.25 mm) against the plain shift. The last one matters most: the line through a leg's section centres is not its surface, and on the stubby dwarf
+  legs (the calf bulges backwards) aligning the lines turned a well-fitting boot top BACK off the knee (hide_04_scrap_fur_jerkin dwarf_female: 15 degrees,
+  mean depth 1.7 -> 6.8 mm, looked at in renders: clearly worse; the very case that made `shear` go), while on orc_male legs it is what was asked for.
+- notes: `load.centred_on_game_limbs.shin.lean` = `{status, reason, deg, applied_deg, capped, stations, fit_rms_mm [module, game, offset],
+  inside_mm [shift, lean], blend_stations, pivot, vertices {full, blend, foot}, top_moved_mm}`.
+
+Survey of the 150 published armour boots (2026-12-05, `prep` + `centre_limb_pieces` only): median lean 2.5 degrees; 59 under 2 degrees, 4 bad fits, 87 at 2 degrees or more
+with a straight shaft, of which 20 pass the gain guard and are bent (9 orc_male: padded_06 2.2 -> 1.3 mm, magic_plate_mail_15 1.3 -> 0.2,
+magic_leather_03 0.5 -> 0.1; 6 dwarf_male: studded_leather_09 6.8 -> 5.5, magic_plate_mail_19 1.4 -> 0.2; 5 others) and 67 are not; every foot
+vertex identical in all 150. Scratch builds: padded_06 orc_male (the user's case): bent 9.5 degrees, top moved 38.6 mm, foot and foot fit identical; padded_06 dwarf_male
+(7.8 degrees) and hide_04 dwarf_female (15.5) not bent (no gain): geometry as before; chain_mail_05 dwarf_male (43 degrees) not bent (fit 29 mm).
+The left boot is the mirror of the bent right one, and the foot-fitted pair is fitted after the bend (its notes were identical in all four).
 
 ## Glove hand fit (2026-12-01; `geodiv.fit_glove_hand`)
 
@@ -170,7 +304,7 @@ toe_cover_mm {before, after}, boot_len_mm, foot_len_mm, moved_mm_max}`.
 bare in 24 units before, 5 after; the foot better in 86 units, worse in 0.
 
 **Known limits:** boots much shorter than the foot (the stretch is capped at 1.25); toes up to about 50 mm long; lifting a sunk boot can show the game
-sole through open-bottomed boots; a thigh poking through over the boot top is not addressed.
+sole through open-bottomed boots. (A thigh poking through over the boot top: the Boot tops morph, below, since 2026-12-05.)
 
 **App:** the Aligned tab's per-race **Fit boot feet** checkbox picks which pair is used (default ON since 2026-12-02 whenever the build has the pair);
 nothing in the builder looks at it.
@@ -205,6 +339,19 @@ out while the guards held the panels under them back, so riders came off their p
 - **Guards:** `INFLATE_LAYERS` = False, `FACE_PUSH_ITERS` = 0. `average_fold_guard` (a turned garment face's corners take the mean move of their turned
   faces: nothing is pulled back alone) runs before every `fold_guard` (90 deg) and before `slider_fold_guard` (89 deg); the strict guards still run
   after it. The back-face fix runs last of all (next section).
+- **No stuck vertices from the fold guards (2026-12-04; `PATCH_FOLD_GUARD`, `patch_fold_guard`):** the strict guards (`fold_guard`,
+  `slider_fold_guard`) halved the corners of a face that still turned and, in their last round, set their move to 0; on the chain_mail_05
+  gnome torso the halving cascaded from slivers and seam faces at the neck to the chest and left vertices at their Amount 0 place while their
+  neighbours moved up to 10 cm (a dent the sliders did not move). Now `patch_fold_guard`: the corners of the turned faces + `PATCH_RINGS` rings
+  take the harmonic interpolation of the move at the patch's border (`PATCH_SMOOTH` Jacobi rounds), kept only when fewer faces turn (a
+  rejected round widens the patch, up to `PATCH_MAX_RINGS`); then a smooth bump scales the move around what still turns by 0.25 / 0.5 / 0.75
+  (kept only when it helps); a fold still left is reported (notes `patch.left`), never zeroed away. Pinned (their move set back to none after
+  the averaging guard): in `fold_guard` the vertices with no move before it (seam rings, garment the fill does not move), in the final
+  `slider_fold_guard` the seam vertices (rings, seam band, ring caps) with no move; faces thinner than `PATCH_SLIVER_MM` = 0.2 mm are
+  not checked (invisible; `patch.slivers` counts them). It acts before the final `D`, so the Shoulders split and the backing faces follow.
+  `FILL_MODE = 'legacy'` and `PATCH_FOLD_GUARD = False` keep the halving guards. Traced and left as they are: `wall_clearance` (it only takes
+  back its own inward step of a round, never the fill's move) and `keep_hidden` (garment out of the slot buried at Amount 0 keeps its place:
+  the other, larger source of such vertices in outfits, but by design; smoothing its weight removed them and pushed buried faces out again).
 - **Fallback:** `layers.FILL_MODE = 'legacy'` restores the whole old fill (`inflate_to_body` + `fill_grouped` + 12 face-push rounds, no averaging
   guards); `inflate_to_body`, `fill_grouped`, `face_push` and `shell_slots.fill` are kept for it.
 - **Record** (slot JSON `notes.amount`): `fill_mode`; `fill` = `{passes, field_mm_max, constraint_points, field_vertices, riders, seconds,
@@ -276,6 +423,176 @@ and the back-face pass: what `fill` held) is written as two morph targets:
   torso_parts, arm_parts, full_parts, folds, w_min, w_max, w_mean, garment_share (area-weighted mean w of the garment), vertices_full (w > 0.99),
   vertices_none (w < 0.01), vertices, max_step_per_cm (the largest w change per cm along an edge), move_mm {region_max, rest_max}, seconds}`; the
   scene npz files carry `gW` = w (`__a100` stays base + D). The app reads `metrics.shoulders[slot]` as "this layer has the Shoulders slider".
+
+## Glove size (user 2026-12-05; `limb_morphs.py`, `GLOVE_MORPH`, `radial_slim`)
+
+User: "one of the gloves is huge, the padded 06 on elf male ... ideally we could scale them down along the arm and hand bones axis only, because I don't
+want them to be shorter, but I do want them to be closer to the arm". The gloves of a `right_gauntlet_boot` build (`lower_arm.l/.r` and the hand-fitted
+`lower_arm_handfit.r/.l`) get one more morph target, **`glove_size`**, after `fill`: at weight 1 every glove vertex has moved straight towards the nearest
+point of the arm's bone chain (the rig's `forearm.<s>` then `hand.<s>`, from `bases/<race>_rig.npz`; both ends of the chain go on as straight lines, so a
+finger tip past the hand bone's tail and a cuff past the elbow still move ACROSS a bone, never along it: the glove gets slimmer, not shorter). 0 = as built.
+
+1. **The stop of a vertex:** a sphere trace along its line (each step = the signed distance to the game body minus the clearance, so the line never
+   crosses the body's offset surface) until it is `GLOVE_CLEAR_MM` (2.5 mm) off the game body, never more than `GLOVE_CAP` (95 %) of the way to the bone.
+   Traced from the vertex's Amount 0 place AND from its Amount 100 place (the engine adds `fill` and `glove_size` linearly); the smaller move wins, so
+   size 100 % with any Amount stays out of the arm. A vertex inside the body, or nearer than the clearance, at either end does not move.
+2. **No stop of its own:** a vertex whose line reaches the cap without meeting the body (the end of a glove that is longer than the hand, a vertex
+   nearly on the bone) takes its neighbours' share (a harmonic fill from the stopped vertices), so no wide disc is left at the finger end.
+3. **Faces:** a low-poly glove (93 vertices on the example) cannot be skin tight: a face between corners that are all just off a round arm cuts through
+   it. No face sample (centre, edge midpoints) that starts at least `GLOVE_FACE_FROM_MM` (5 mm) off the body may end nearer to it than `GLOVE_FACE_MM`
+   (0.5 mm): the corners of the faces that cannot take their corners' own stops grow from 0 towards them in `GLOVE_FACE_STEPS` (12) steps, and a step
+   that breaks the rule for a face is taken back for its corners. (A sample next to where the glove as built already cuts into the body is not
+   guarded: that is the Amount's business, and guarding it froze every face around a poking hand.)
+4. **Seam:** the share fades to 0 at the elbow ring (the ring vertices, the seam band, ring caps) over `GLOVE_TAPER_MM` (40 mm) ALONG THE LAYER, like
+   the Amount's `RING_TAPER_MM`, so the glove's own skin stays on the ring and both sides of the elbow still meet; garment that only overlaps the
+   seam (a cuff over the elbow, end-capped) is not connected to it and slims in full. End-cap fan centres stay.
+5. **Smoothing:** the share (the fraction of the vertex's distance to the bone) is averaged over the welded vertex graph, `GLOVE_SMOOTH` (2) rounds,
+   never above a vertex's own stop; what the smoothing breaks is scaled back (`GLOVE_FACE_ROUNDS`), and faces the move turns over take their corners'
+   smallest share (one share over a face is a plain scaling across the bone).
+
+`build.json` `metrics.glove_size[slot]` = `{vertices, stopped, free, pinned, faces_limiting, taper_vertices, face_guard {rounds, left}, folds {first,
+left}, clear_mm, moved, move_mm_max, move_mm_mean, share_max, share_mean, min_clear_mm [at Amount 0, at Amount 100], seconds}`; its presence is what the
+app reads as "this glove has the slider". A slot that should have the target and has none (no `forearm` / `hand` bone, nothing stopped by the body,
+an error) is in `metrics.limb_morphs_skipped.glove_size[slot]` with the reason; the layer itself is never the worse for it.
+**Example** (padded_06_tinker_quilted_coat elf_male, LOD 0.4, scratch build): the right glove's vertices could move 28 mm on average by their own
+stops; the faces limit that to 17 mm on average (48 mm at most), i.e. about a quarter off the glove's radius, with the length and the hand end kept
+(0.5 s per glove layer; renders at Glove size 0 / 50 / 100 with Amount 0 / 100 were checked).
+**App:** the per-race **Slim gloves** slider of an armour set (amount group `glove_size`, 0 = as built, no automatic value); DESIGN_PHASE3.md S.
+**Boots** have no size morph (`BOOT_SIZE` False): `limb_morphs.slot_morphs` is where one would be added (`radial_slim` with the chain `leg.<s>` +
+`foot.<s>`), with its own target name and amount group.
+
+## Boot tops (user 2026-12-05; `limb_morphs.py`, `BOOT_TOP_MORPH`, `boot_top_flare`)
+
+User: "sometimes when the boots go up past the join point like the knees, there'll be poke throughs of the base mesh above the knee from the boots ...
+some kind of expansion slider for just the parts that are above the join point ... a bit of a flare above the knee". The Amount push fades to nothing
+at the rings, so a tall boot's shaft above the knee ring stayed where the generator put it. The boots of a `right_gauntlet_boot` build
+(`lower_leg.l/.r`, `lower_leg_footfit.r/.l`) and an outfit's knee-join shoes (`lower_leg.r/.l` of an `outfit` build: `BOOT_TOP_OUTFITS`, on since
+the user's "turn it on for outfits too") get the morph target **`boot_top`**:
+
+- the vertices from `BOOT_BELOW_MM` (60 mm) under the knee ring upwards move (heights from the ring's centre along the thigh bone, the rig's
+  `thigh.<s>`), straight away from the thigh bone's line: never along it, and nothing lower than that;
+- each needs the smallest move that puts it `BOOT_CLEAR_MM` (4 mm) outside the game body, traced from its Amount 0 and its Amount 100 place (the
+  larger wins), at most `BOOT_MAX_MM` (35 mm; a vertex that cannot get out by then does not move); a vertex more than `BOOT_DEEP_MM` (20 mm) inside
+  the body is hidden lining, not a boot top, and stays (it came out through the far side of the thigh);
+- the need is smoothed over the layer (`BOOT_SMOOTH` rounds, never below a vertex's own need), faces in the full zone whose samples are still less
+  than `BOOT_FACE_MM` outside lift their corners, and the whole move is multiplied by a ramp along the leg, **all of it at the ring and everywhere
+  above, smoothstep down to 0 at `BOOT_BELOW_MM` under the ring**, and by a seam taper: 0 at the pinned seam vertices (the layer's own skin on the
+  ring, the seam band, ring caps), whole `BOOT_TAPER_MM` (30 mm) away along the layer, so a welded seam stays shut (garment that only overlaps the seam
+  is not connected to it and moves in full). End-cap fan centres stay. A layer with no movable vertex above the ring has no target.
+
+**Reach below the ring (user 2026-12-05, the same day):** "it is not controlling the ones at the front of the boot top which is where it's sticking
+through ... It should be controlling everything above the knee slice point and then even some below that a little bit, maybe proportionally less."
+Until then the ramp was 0 AT the ring and whole 25 mm above it (`BOOT_RAMP_MM`, gone), and nothing under the ring moved; the front of a boot top
+sits at the ring (the knee), so it hardly moved. padded_06 orc_male before: 120 vertices, 21 above the ring, 18 candidates, 2 deep, 15 moved, some
+at the `BOOT_MAX_MM` cap (the boot top stood 35 mm behind the leg: the shin lean, "Limb centring"), 16 % of the top still inside at weight 1. After
+both changes: 32 candidates (14 under the ring), 0 deep, 0 unreachable, 30 moved (12 under the ring), largest move 25 mm, 0 % inside at weight 1.
+`BOOT_DEEP_MM` and `BOOT_MAX_MM` were looked at and left alone: with the lean nothing on that boot is deep or out of reach any more.
+
+The base thigh is what is cleared. Another set's body armour over the thigh is not looked at (its own Amount moves it out; the slider can simply be
+turned up further). `metrics.boot_top[slot]` = `{vertices, above_ring, below_ring, candidates, deep, unreachable, taper_vertices, face_guard, clear_mm, below_mm,
+taper_mm, moved, moved_below_ring, move_mm_max, move_mm_mean, inside_before, deepest_before_mm, min_clear_mm [Amount 0, Amount 100], folds, seconds, inside}`; `inside` is the inside
+curve (`weight_curve`: the format of "Inside curve") of the garment faces wholly above the ring along the WEIGHT of the target, at Amount 0, which
+gives the slider's automatic value. A boot with nothing above the ring to move has no target (`limb_morphs_skipped`).
+**Examples** (scratch builds, the share of the shaft above the knee that is inside the thigh, as built -> weight 1): breastplate_07 dwarf_female
+25 % -> 4 %, hide_04 dwarf_female 24 % -> 7 %, noble_outfit_01 elf_male (outfit) 56 % -> 11 %; what is left is the ramp next to the ring and lining.
+With the reach below the ring (share more than 2 mm inside at weight 1, before -> after): padded_06 orc_male 16 % -> 0 %, hide_04 dwarf_female
+6 % -> 0.2 % (76 vertices move, 40 of them under the ring), padded_06 dwarf_male 2.8 % -> 2.5 %, european_goth_outfit_32 elf_male (outfit) 6 % -> 0 %.
+**App:** the per-race **Boot tops** slider (amount group `boot_tops`) for an armour race with legs and for an outfit race whose own knee-join shoes
+are shown; DESIGN_PHASE3.md S.
+
+## Knee size (user 2026-12-05; `limb_morphs.py`, `KNEE_MORPH`, `knee_cop_faces`, `knee_cop_scale`)
+
+User: "for the separated armor, like the plate mail, for those ones, can we have a separate scale control for the knee bits? Because sometimes they
+don't overlap the boots parts properly, like the knee bits on the body." Plate sets with knee cops (AGENTS.md "Plate sets with knee cops";
+`"knee_cops": true`) are reduced with the base's knee band as the body part `knee_cop.l/.r`. The torso layer of such a `body_armor` build gets the
+morph target **`knee_cop`**.
+
+**How the cop sits in the layer** (looked at on magic_plate_mail_10 and plate_basic_05, 0p2): the layers are cut from the labelled LOD
+(`reduced/lod_error_<lod>.glb`), not from the rigid pieces, so the cop is in the `torso` slot and is ONE surface with the thigh plate: the same
+garment component (2,492 faces on magic_plate_mail_10 human_male), welded along the cop's top edge. It is its own colour piece (the blue `secondary`
+of the prompt, about 130 faces a side), starts about 85 mm above the knee ring and hangs about 135 mm below it over the boot's slot (garment is kept
+whole, never cut at a ring), with an open lower rim that the layer end-caps. `lay.part` does not carry `knee_cop.*` (the game body has no such part:
+`load_shell` maps it to the nearest game part), so `load_shell` now keeps the raw label as `m.knee_cop` (1 / 2 per face = `knee_cop.r` / `.l`).
+
+- **Which faces** (`knee_cop_faces`, on the module after the leg centring): per side the colour role with the most area among the garment faces of
+  the band, and the connected piece of that role the band's faces belong to (it runs a little past the band at both ends), no further from the knee
+  joint than `KNEE_REACH` (1.6) x the band's own reach (a set whose cop was painted the thigh's colour then gets the knee region, not the whole
+  thigh). The finished layer's faces are matched to the module's by their centres (`KNEE_MATCH_MM` 10; the cut moves a few vertices by
+  millimetres); the end-cap fan that closes the cop's lower rim goes with the cop, backing faces follow their vertices.
+- **The move** (`knee_cop_scale`): at weight 1 every cop vertex is `KNEE_SCALE` (1.4) x as far from the knee joint (the tail of the rig's
+  `thigh.<s>`), the same in every direction: wider all round and longer over the boot top, which is what closes the overlap (a plain widening
+  left the boot top showing under a short cop). The scale fades in from the vertices the cop shares with anything else (the thigh plate, skin,
+  seam vertices) over one taper length along the cop: `KNEE_TAPER_MM` (40) or 1.5 x the border's own full move, whichever is more (so the part
+  that grows cannot run over the part that stays), at most `KNEE_TAPER` (0.5) of the cop's length. A cop that shares no vertex would be scaled
+  whole. Nothing else moves (`others_moved` is recorded and is 0): no skin, no other garment. A face the move would turn over (checked at Amount 0
+  and 100, at half and full weight) takes its corners' smallest share.
+- **With the Amount:** the targets add up (the engine adds morph deltas), so at Amount 100 the cop is the pushed-out cop plus the same scale
+  move; the fold check covers both ends. 0 = as built. No automatic value.
+- `metrics.knee_cop.torso` = `{scale, sides: {r|l: {faces, end_cap_faces, vertices, shared_vertices, welded, taper_mm, full_vertices, moved,
+  move_mm_max, folds}}, others_moved, moved, module_faces}`; a module whose cop cannot be found has `limb_morphs_skipped.knee_cop`.
+- A set without the `knee_cop` label (every non-plate set, plate sets without knee cops), the gnome (no knee section) and every other module have
+  no target; their layers are what they were. Switch: `limb_morphs.KNEE_SIZE`.
+
+**Examples** (scratch builds): magic_plate_mail_10 human_male 64 + 61 vertices moved, at most 65 mm, taper 94 / 86 mm, no folds; halfling_female
+67 + 66, at most 70 mm; plate_basic_05 dwarf_male 116 + 117, at most 107 mm (1 and 3 faces held back by the fold rule). On the halfling the
+boot top that stands out behind the cop at 0 is inside it at 100.
+**App:** the per-race **Knee size** slider under Body (amount group `knee_size`); DESIGN_PHASE3.md T.
+
+## Hems next to a seam (2026-12-05; `layers.HEM_SPLIT`, `select_layer`)
+
+User report: armour sets (scale_mail_15 halfling_female and others) showed a see-through gap all round the knee, between the body armour's hem
+and the boot top. `select_layer` counts a vertex within `SEAM_SNAP_MM` (25 mm) of a seam as ON it (it is moved onto the ring instead of cutting
+its faces). A hem, boot top or cuff that ends that close to the ring made its own vertices count as on the seam, so every skin face hanging from it
+across the ring had only on-seam and outside corners and was dropped whole; garment edges are never moved onto a ring, so the layer ended at the
+hem with an end cap and the neighbour's layer did the same on its side. Now a vertex of the garment THE LAYER KEEPS that lies on the slot's side
+of the seam is never on it: those skin faces have a corner inside and are split at the ring like any other, and the new vertices are snapped onto
+the ring's. Skin that ends at garment another layer takes (an open edge there) is still moved onto the ring as before.
+
+Scratch builds with the rule off / on (the same code otherwise; see-through area round the knee ring from 4 sides, the worse of Amount 0 / 100,
+and the ring edges joined): scale_mail_15 halfling_female 35.0 -> 2.5 cm2 (torso knee rings 0/9 and 4/9 -> 9/9, boots 1/9 -> 9/9),
+magic_leather_08 halfling_female 32.4 -> 3.3 (boots 1/9 -> 9/9), studded_leather_09 orc_female 26.4 -> 5.3 (boots 6/18 -> 18/18), padded_06
+human_female 13.3 -> 2.4 and orc_female 13.3 -> 4.6, breastplate_07 elf_female 3.2 -> 1.6 (and its elbows 13.6 -> 0.1 cm2, gloves 6/11 -> 11/11).
+Not changed by it (another cause: the garment itself crosses the ring, there is no skin to join): magic_leather_03 orc_male boots (0/16),
+magic_chain_mail_03 dwarf_female boots (2/21 -> 5/21), the knee-cop plate sets' knees (see "Knee size"). Six outfits (knee / ankle shoes, arm
+ends) were built both ways too: over all 17 units (164 slots) no ring lost a joined edge and 86 rings gained some (all six outfits among them).
+Cost: the narrow skin strips between a hem and the ring are snapped sideways onto the ring's vertices, and a few of their triangles turn over
+(1 to 6 more `faces_folded` in 16 of the 164 slots, fewer in 5; specks of a few mm2 in the renders); no new open, duplicate or non-manifold
+edges in any slot; one outfit's ankle shoe pair (african_ceremonial_outfit_23 halfling_male `foot.l/.r`) gained 5 faces each that turn over
+along the Amount slider, 4 of them left by the fold guard. A mirrored outfit with the Wrist hand join (sahel_indigo_farmer elf_male, a
+wide cuff over a very small generated hand) closes its cuffs with the new strips instead of two end caps, but the strips come out turned over
+there (back faces of about 1 cm2 at each wrist where the caps were; outfit wrist rings 1/8 -> 0/8 open edges, +2 edges with three faces).
+`layers.HEM_SPLIT = False` is the old behaviour.
+
+## Re-stamping after a code change (`restamp.py`, user 2026-12-05)
+
+Every file of `CODE_DEPS` is in every build's fingerprint, so an edit to one of them makes every published build stale, also the kinds it does not
+touch. `restamp.py` gives those builds the fingerprint of the code as it is, after proving on a sample that the code still builds them as published:
+
+    python tools/layers/restamp.py snapshot <baseline.json> [--note TEXT]      BEFORE editing: record the hashes of CODE_DEPS
+    python tools/layers/restamp.py run <baseline.json> --kinds body_armor,bare [--sample 3] [--scratch DIR] [--report FILE] [--apply]
+                                       [--tol METRES] [--only FILE]
+
+`run` is a dry run unless `--apply`. Per kind of `--kinds` it rebuilds `--sample` builds that were current under the baseline code (different races
+first) into a scratch folder with the code as it is and compares every slot with the published one (GLB bytes, else positions / every morph target /
+materials within 1e-6) and the metrics (timings aside). Only when every sample matches are that kind's builds whose recorded fingerprint is exactly
+the BASELINE code's fingerprint re-stamped: `fingerprint` in `build.json` and in the pointer becomes the new one, both get an audit entry in
+`restamped` (`{from, to, time, baseline, note, verified}`), under the publish lock. The build id (it keeps the old fingerprint's 12 digits), the slot
+files and their digests do not change, so approvals and `ready.json` stay valid; a build that was stale before, or built in between, is left alone.
+Kinds not named are only counted (they are stale and the app rebuilds them). The 2026-12-05 change (`limb_morphs.py`) touches gauntlet and outfit
+builds only; its baseline is `tools/layers/restamp_baselines/2026-12-05_limb_morphs.json` and the kinds to re-stamp are `body_armor,bare`. The shin lean and the
+Boot tops reach of the same day (geodiv.py, limb_morphs.py) have `restamp_baselines/2026-12-05_boot_lean.json`, the same two kinds.
+**A kind may only be named when the change provably cannot reach it; the sample is the check, not the argument.**
+
+`--tol METRES` (default 1e-6, a micron; the layer GLBs are in metres) is the limit of the sample comparison (positions, every morph target, colours,
+the metrics' floats); builds that came from another platform (the Colab Linux runtimes) differ from this PC's by float noise of a few 1e-6, so
+`--tol 1e-5` is the way to prove them the same. It is recorded in the report (`tol`) and in each audit entry's `verified.tol`; a sample that
+differs by more than the tolerance still blocks the kind. `--only FILE` (text file, one module dir or `.../layers/current_<lod>.json` pointer path per
+line, repo-relative or absolute, `#` lines ignored) limits both the sample and the re-stamp of the named kinds to the builds of those modules, for a
+kind where only some builds can be unaffected (outfits after a change to `arm_garment`); the other `old` builds are only counted (`not_listed`) and
+the file name and entry count go into the report (`only`) and the audit entries (`verified.only`).
+Use of 2026-12-05 (baseline `restamp_baselines/2026-12-05_sleeve_split.json`, the `arm_garment` sleeve split in `layers.py`): `body_armor,bare` by
+kind, the gauntlet / boot builds with `--tol 1e-5`, and the outfits with `--only` the list of the survey's 'same' + 'mirrored' builds (the 50 builds whose
+arm garment really changes stay stale and are rebuilt by the app).
 
 ## Back faces (user 2026-12-02; `backfaces.py`, `layers.BACKFACE_FIX`)
 
@@ -464,6 +781,18 @@ The v2 layer lane does not call this CLI directly any more: it runs `tools/tripo
 BUILD SOURCE: the module folder, or, when the user painted label edits for that LOD, the edited shadow module
 `<imageto3d>/post_select/lod_<lod>/<set>/<job>/<race>/<module>` (same last four path parts, so identity and race are unchanged; its `lod_error_<lod>.glb`
 carries the edited roles). The pointers stay in `<module_dir>/layers`. Nothing in this folder changed for it (code and fingerprints as before).
+**Knife cuts (3D Paint, user 2026-12-04):** when the edits have cuts, the shadow's `lod_error_<lod>.glb` is the cut (effective) mesh of
+`tools/tripo_pipeline/mesh_cuts.py` and its `_colors.npz` has `body_part_glb_order` expanded to those faces, so `shell_slots.load_shell` (and the
+Mirror, `outfit_mirror.py`) read a mesh that already has the user's edges; nothing here changed for that either (README there, "Knife cuts").
+
+## Building on Colab (2026-12-04)
+
+With the app's Queue setting **Layer builds** = `colab` / `auto` the build step of a layers task runs on a Colab CPU runtime from a byte-exact
+snapshot of this folder (+ the files of `CODE_DEPS` and the body caches), CPU path, and is verified and published here with this file's own
+publish rules (`tools/pixal3d_colab_pipeline/layers_task.py`). Design, measurements and operation: **`COLAB.md`** in this folder. Two rules follow
+for this code: a file the build imports must be in `CODE_DEPS` (the snapshot and the remote fingerprint rely on that closure, checked by
+`test_build.test_fingerprint_dependency_closure`), and the build must stay a pure function of the fingerprinted files (it reads nothing else of
+the module folder or the checkout: traced 2026-12-04 for all three module kinds).
 
 ## CLI
 
@@ -545,7 +874,7 @@ build. A hard crash between the rename and the pointer write leaves a valid fold
 ## Fingerprint
 
 sha256 over (key=value lines): the schema number, the module identity `<set>/<job>/<race>/<module>` and kind (the same bytes under another pinned job or
-module are another build), every repo-local file the build imports (`build.CODE_DEPS`: `tools/layers/{layers,geodiv,shell_slots,pieces,build,outfit_mirror}.py`,
+module are another build), every repo-local file the build imports (`build.CODE_DEPS`: `tools/layers/{layers,geodiv,shell_slots,pieces,build,outfit_mirror,backfaces,visibility,limb_morphs}.py`,
 `tools/tripo_pipeline/{body_fit,align_body,fit_lab,gpu_geometry,rewear,portable}.py`, `tools/outfit_studio/core/transform.py`,
 `experiments/body_mask_20261104/bm_core.py`), `tools/preview/cache/bases/<race>.npz` and `<race>_rig.npz`, `<module>/fit/align.json`,
 `reduced/lod_error_<lod>.glb`, its `_colors.npz` (or `absent`), `reduced/manifest.json`, the lod string, and for an outfit unit with a Mirror choice
@@ -590,13 +919,27 @@ scratch output; eight modules + two bare races): every compared slot has the sam
   monotone, skin not counted), the back-face fix (`RealCodeTest.test_backfaces_on_synthetic_meshes`: an inside-out cube turned over, one wrongly
   wound face flipped back, an open tube's backing faces with the morph delta copied and a valid GLB, a closed outward mesh untouched), the Amount fill
   (`RealCodeTest.test_coherent_fill_on_a_sphere_body`: a garment sphere inside a sphere body clears the margin at every vertex and face sample, a
-  rider keeps its offset to its panel, pinned ring vertices stay, no string values in the notes, `amount_morph` in both `FILL_MODE`s), damaged-build recovery under a fresh id (missing JSON /
+  rider keeps its offset to its panel, pinned ring vertices stay, no string values in the notes, `amount_morph` in both `FILL_MODE`s; `RealCodeTest.test_patch_fold_guard_leaves_no_stuck_vertex`: the old zeroing fallback leaves a stuck vertex, the patch fallback none, rings pinned, a fold that never untwists only scaled down), damaged-build recovery under a fresh id (missing JSON /
   GLB / `build.json`, empty slot map, truncated GLB), concurrent publishers in separate processes (different LODs, same LOD, older worker superseded),
   inputs changed during a build, invalid bare races writing nothing, the CLI's JSON on every failure path, in-process cache reset, parity (reversed
   winding, changed colours, missing slots / inputs, tie-break), role tie-break under `PYTHONHASHSEED` 0-5, pickle-free loads.
+- `python tools/layers/test_limb_morphs.py` (about 30 s, the real distance code on synthetic limbs): the Glove size morph on an arm cylinder
+  (across the bone only, the same length, never nearer than the clearance, faces clear, a vertex inside / too near stays, the sum with the Amount
+  morph stays out, the seam ring fixed and the taper, the share smooth, a glove longer than the hand, a 5-sided glove) and the Boot tops morph on a
+  leg cylinder (only above the ring, away from the bone only, clear of the thigh above the ramp, the ramp, pinned / deep vertices, the sum with the
+  Amount, a short boot has none, the weight curve), which layers get which target, and the GLB with the extra target; the Knee size morph
+  (`KneeCopTest`: the cop is the band's colour piece, a welded cop fades in from the thigh plate and nothing else moves, a separate cop is scaled
+  whole, the end cap goes with it and pinned vertices stay, matching by face centres, Amount 100, the hooks never raise, the GLB target).
+  `test_build.py::RealCodeTest.test_a_hem_next_to_a_seam_is_split_at_the_ring`: `HEM_SPLIT` on a synthetic thigh (off: the gap; on: joined all round).
+  `python tools/layers/test_restamp.py` (under a second, the stub layer code): the baseline gives the old fingerprint, a dry run writes nothing,
+  `--apply` re-stamps with the audit entry and the builder then answers `current`, a differing sample blocks the kind, stale-before builds stay.
 - `python tools/layers/test_outfit_mirror.py` (numpy only, under a second): the Mirror choice and its spec, the model plane, the split, and the
   mirrored mesh on synthetic closed meshes (welded seam, no open edges added, parts swapped, hand from the right, the centre snap, a surface near
   the plane that is not welded). `test_build.py::MirrorTest`: the choice in the fingerprint / build id / record, None unchanged.
+- `test_build.py::HandJoinsTest` (contract 3: the arm-end slots optional and without a pair rule, never `mirrored_from_right`, `metrics.hands` /
+  `metrics.arm_fit` recorded, bare `hand.l/.r` required, contract-2 records still valid), `RealCodeTest.test_arm_fit_on_a_synthetic_arm` (a T-posed
+  tube body, the generated right arm turned 15 degrees and 10 % short: the hand centre lands within 2 mm, the elbow within 6 mm, the torso away
+  from the shoulder and the left arm keep their exact coordinates, no face turns) and `test_arm_garment_and_the_hand_pick`.
 - `checks/` (see its README): audit / render / rebuild tools. Run them on scratch builds (`build.py ... --out <scratch>`); never write into a module's own
   `layers/` folder or into the prototype's `out/`. `rebuild_match.py` writes only to a scratch folder (default `<system temp>/layers_rebuild_match`);
   **production rebuilds go through the app** (its layer lane builds the pinned job at the approved LOD). `checks/rebuild_open.py` was removed (it rewrote the

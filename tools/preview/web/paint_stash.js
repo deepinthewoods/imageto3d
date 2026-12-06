@@ -38,7 +38,10 @@ export async function saveStashedPaint() {
         continue;
       }
       const body = { id: t.itemId, race: t.race, module: t.module, lod: t.lod, job: t.job, source_sha256: stash.sha,
-        face_count: info.faces, base_updated_at: info.edits?.updated_at ?? null,
+        base_updated_at: info.edits?.updated_at ?? null,
+        // knife cuts (2026-12-04): a stash made since carries its cut ops, and its faces are numbered on that cut mesh (the server checks
+        // them against it); an older stash has no `cuts` key and is refused by the server when the saved file has cuts
+        ...(Array.isArray(stash.cuts) ? { cuts: stash.cuts } : { face_count: info.faces }),
         faces: stash.faces || {}, marks: stash.marks || [], ...(stash.lips ? { lips: stash.lips } : {}) };
       await api.saveLabelEdits(body);
       storage.set('paint.unsaved.' + key, null);

@@ -35,12 +35,23 @@ only where the race has legs, lower_leg_footfit.r/.l (the boots with the boot fo
 CONTRACT: build.json `contract` (CONTRACT = 2 since the shoe joins). A build without the key is contract 1, from before 2026-11-28 (an outfit
 is the single `outfit` layer, bare layers have no foot.l/.r): it is validated against the contract-1 lists and stays a valid publication, so
 the sets approved before the change keep loading; a rebuild publishes contract 2.
+CONTRACT 3 (2026-12-03, the outfit hand joins; README "Outfit hand joins"): an outfit's OPTIONAL slots add its generated arm ends forearm_gen.r/.l and
+hand_gen.r/.l on a body with both whole arms (body_arm_sides; each on its own: no left / right pair rule, ARM_END_LIMBS, never mirrored_from_right),
+and the bare layers require hand.l/.r where the body has hands. Contract-2 records (outfit layers with their own hands, bare without hand.*) stay
+valid. build.json `metrics.hands` (layers.pick_hands + pieces) and `metrics.arm_fit` (geodiv.fit_outfit_arms) record what the outfit build did.
 
 MIRROR (user 2026-11-29; outfit_mirror.py): `--mirror none | left[:snap[:hand_join]] | right[:snap]` (build_module `mirror` = the same spec, or a choice
 dict) builds an OUTFIT unit as its anatomical-left / right half plus the reflection (the shoes always from the right; snap = the centre
 snap in % of the model's height; with Left the hand join `wrist` (default, no suffix: 'left:1.0'), `elbow` or `mirrored`: 'left:1.0:elbow' = the
 right forearm + hand at the elbow ring, 'left:1.0:mirrored' = the left half's own hand; Right has none). The choice is part of the fingerprint ('mirror=left:1.0'; nothing is added without one, so an unmirrored
 unit keeps the fingerprint and build id it would have had) and is recorded as build.json `mirror` (the spec) and `metrics.mirror`.
+
+RADIAL MORPHS (user 2026-12-05; limb_morphs.py): the gloves of a right_gauntlet_boot build (lower_arm.*, lower_arm_handfit.*) have one more morph
+target 'glove_size' (slimmer across the arm's bones, never shorter) and its boots (lower_leg.*, lower_leg_footfit.*) 'boot_top' (the shaft above the
+knee ring flared out of the thigh). build.json `metrics.glove_size[slot]` / `metrics.boot_top[slot]` = the stats of a slot that has the target
+(what the app reads for its Glove size / Boot tops sliders), `metrics.limb_morphs_skipped` = why a slot has none. No other kind is changed.
+KNEE SIZE (user 2026-12-05; limb_morphs.py): the torso of a body_armor build of a plate set with knee cops has the morph target 'knee_cop' (each
+knee cop scaled about its knee joint); `metrics.knee_cop.torso` = its stats (the app's Knee size slider), a module without knee cops has no key.
 
 SHOULDER SPLIT (user 2026-12-03; layers.SHOULDER_SPLIT_RACES = gnome_female): the outfit layers and the body armour's torso of those races have a
 SECOND morph target 'fill_shoulders' after 'fill' (fill = (1 - w) D, fill_shoulders = w D: the shoulder + neck region's share of the Amount move);
@@ -95,7 +106,7 @@ MORPH = 'fill'
 FP_SCHEMA = 3                                                       # bump with a change of what the fingerprint covers
 # Every repo-local file the build path loads (checked by test_build.test_fingerprint_dependency_closure against sys.modules + spec_from_file_location).
 CODE_DEPS = ('tools/layers/layers.py', 'tools/layers/geodiv.py', 'tools/layers/shell_slots.py', 'tools/layers/pieces.py', 'tools/layers/build.py',
-             'tools/layers/outfit_mirror.py', 'tools/layers/backfaces.py', 'tools/layers/visibility.py',
+             'tools/layers/outfit_mirror.py', 'tools/layers/backfaces.py', 'tools/layers/visibility.py', 'tools/layers/limb_morphs.py',
              'tools/tripo_pipeline/body_fit.py', 'tools/tripo_pipeline/align_body.py', 'tools/tripo_pipeline/fit_lab.py',
              'tools/tripo_pipeline/gpu_geometry.py', 'tools/tripo_pipeline/rewear.py', 'tools/tripo_pipeline/portable.py',
              'tools/outfit_studio/core/transform.py', 'experiments/body_mask_20261104/bm_core.py')
@@ -103,23 +114,28 @@ MODULE_KINDS = ('outfit', 'body_armor', 'right_gauntlet_boot')
 LEG_SLOTS = ('lower_leg.l', 'lower_leg.r')
 FOOT_SLOTS = ('foot.l', 'foot.r')
 ABOVE_KNEE, ABOVE_ANKLE = 'outfit_above_knee', 'outfit_above_ankle'   # the outfit above each shoe join (layers.ABOVE)
-CONTRACT = 2                                                        # what a build written now holds (see CONTRACT in the module doc)
-CONTRACTS = (1, 2)
+CONTRACT = 3                                                        # what a build written now holds (see CONTRACT in the module doc)
+CONTRACTS = (1, 2, 3)
 SLOT_MIN = {'outfit': ('outfit',), 'body_armor': ('torso',), 'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r'),
             'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r')}
 HANDFIT_SLOTS = ('lower_arm_handfit.r', 'lower_arm_handfit.l')       # a gauntlet module's optional hand-fitted gloves (layers.HANDFIT, geodiv.fit_glove_hand)
 FOOTFIT_SLOTS = ('lower_leg_footfit.r', 'lower_leg_footfit.l')       # ... and foot-fitted boots, only where the race has legs (layers.FOOTFIT, geodiv.fit_boot_foot)
+HAND_SLOTS = ('hand.l', 'hand.r')                                    # the bare game hands (contract 3: the outfit hand joins' Game hands at the wrist)
+ARM_END_SLOTS = ('forearm_gen.r', 'forearm_gen.l', 'hand_gen.r', 'hand_gen.l')   # an outfit's generated arm ends (layers.ARM_END_SLOTS, contract 3), each on its own
+ARM_END_LIMBS = ('forearm_gen', 'hand_gen')                          # (no left / right pair rule: a long sleeve can leave one forearm with nothing of its own)
 SLOT_ALLOWED = {'outfit': ('outfit', ABOVE_KNEE, ABOVE_ANKLE), 'body_armor': ('torso',),
                 'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r') + LEG_SLOTS + HANDFIT_SLOTS + FOOTFIT_SLOTS,
-                'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r') + LEG_SLOTS + FOOT_SLOTS}
+                'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r') + LEG_SLOTS + FOOT_SLOTS + HAND_SLOTS}
 SLOT_PROTOTYPE = {'outfit': ('outfit',), 'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r') + LEG_SLOTS, 'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r') + LEG_SLOTS}   # what the prototype built (parity)
 SLOT_LABEL = {'outfit': 'outfit', 'torso': 'armour', 'lower_arm': 'glove', 'lower_leg': 'boot', 'head': 'head', 'foot': 'shoe',
-              'lower_arm_handfit': 'glove (hand fitted)', 'lower_leg_footfit': 'boot (foot fitted)', ABOVE_KNEE: 'outfit above the knee', ABOVE_ANKLE: 'outfit above the ankle'}
+              'lower_arm_handfit': 'glove (hand fitted)', 'lower_leg_footfit': 'boot (foot fitted)', ABOVE_KNEE: 'outfit above the knee', ABOVE_ANKLE: 'outfit above the ankle',
+              'hand': 'hand', 'forearm_gen': 'outfit forearm', 'hand_gen': 'outfit hand'}
 RACE_RE = re.compile(r'[a-z][a-z0-9_]*')
 BUILD_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')               # a build id (a single folder name)
 SHA256_RE = re.compile(r'[0-9a-f]{64}')
 LEG_PARTS = {'l': ('leg_stretch.l', 'foot.l'), 'r': ('leg_stretch.r', 'foot.r')}     # geodiv.lower_leg: the parts of a lower_leg slot
 FOOT_PARTS = {'l': ('foot.l',), 'r': ('foot.r',)}                                    # layers.slots(): the part of a foot slot
+ARM_PARTS = {s: (f'arm_stretch.{s}', f'forearm_stretch.{s}', f'hand.{s}') for s in 'lr'}   # layers.arm_parts: an arm with hand (ALL three parts)
 ATTEMPT_STALE_S = 3600.0                                            # an '.attempt-*' older than this with no live owner process is abandoned
 ATTEMPT_MAX_S = 24 * 3600.0                                         # ... and one older than this is abandoned whoever owns the pid (a reused pid)
 LOCK_TIMEOUT_S = 300.0
@@ -150,6 +166,12 @@ def code_parts():
     return [(f'code/{rel}', _file_hash(ROOT / rel)) for rel in CODE_DEPS]
 
 
+def _code(code):
+    """The code part of a fingerprint: `code_parts()` now, or the recorded list `code` ([[key, hash], ...]) of an EARLIER state of the code
+    (tools/layers/restamp.py: what a build's fingerprint was before a code change that cannot have changed its output)."""
+    return code_parts() if code is None else [(str(k), str(v)) for k, v in code]
+
+
 def module_race(module_dir):
     return Path(module_dir).resolve().parts[-2]
 
@@ -174,14 +196,14 @@ def mirror_choice(module_dir):
     return outfit_mirror.read_choice(module_dir) if Path(module_dir).name == 'outfit' else None
 
 
-def fingerprint_module(module_dir, lod, mirror=None):
+def fingerprint_module(module_dir, lod, mirror=None, code=None):
     """sha256 over the code (CODE_DEPS), the module identity and kind, the race's game body caches, the module's fit/align.json, the LOD GLB
     (+ colours npz), reduced/manifest.json and the LOD; with a Mirror choice (`mirror` = its spec, user 2026-11-29) also that spec. Without one
-    nothing is added: the fingerprint of an unmirrored unit is what it was."""
+    nothing is added: the fingerprint of an unmirrored unit is what it was. `code`: see `_code` (restamp.py only)."""
     module_dir = Path(module_dir).resolve()
     race = module_race(module_dir)
     red = module_dir / 'reduced'
-    parts = [('schema', FP_SCHEMA), ('identity', module_identity(module_dir)), ('kind', module_dir.name)] + code_parts() + [
+    parts = [('schema', FP_SCHEMA), ('identity', module_identity(module_dir)), ('kind', module_dir.name)] + _code(code) + [
         (f'bases/{race}.npz', _file_hash(BASE_CACHE / f'{race}.npz')),
         (f'bases/{race}_rig.npz', _file_hash(BASE_CACHE / f'{race}_rig.npz')),
         ('fit/align.json', _file_hash(module_dir / 'fit' / 'align.json')),
@@ -195,8 +217,8 @@ def fingerprint_module(module_dir, lod, mirror=None):
     return _combine(parts)
 
 
-def fingerprint_bare(race):
-    return _combine([('schema', FP_SCHEMA), ('kind', 'bare'), ('race', race)] + code_parts() +
+def fingerprint_bare(race, code=None):
+    return _combine([('schema', FP_SCHEMA), ('kind', 'bare'), ('race', race)] + _code(code) +
                     [(f'bases/{race}.npz', _file_hash(BASE_CACHE / f'{race}.npz')), (f'bases/{race}_rig.npz', _file_hash(BASE_CACHE / f'{race}_rig.npz'))])
 
 
@@ -442,8 +464,8 @@ _LEGS = {}
 
 
 def _body_sides(race):
-    """(leg sides, foot sides) of the race's game body, from the faces of <BASE_CACHE>/<race>.npz. Cached by the file's size and mtime.
-    ValueError when the cache is missing or unreadable."""
+    """(leg sides, foot sides, hand sides, arm-with-hand sides) of the race's game body, from the faces of <BASE_CACHE>/<race>.npz (an arm side
+    needs faces of all three of ARM_PARTS). Cached by the file's size and mtime. ValueError when the cache is missing or unreadable."""
     path = Path(BASE_CACHE) / f'{race}.npz'
     try:
         st = path.stat()
@@ -459,6 +481,8 @@ def _body_sides(race):
         raise ValueError(f'cannot read the game body cache {path}: {type(error).__name__}: {error}') from None
     used = set(part)
     sides = tuple(tuple(s for s in 'lr' if any(i in used for i, n in enumerate(names) if n in parts[s])) for parts in (LEG_PARTS, FOOT_PARTS))
+    has = lambda want: any(i in used for i, n in enumerate(names) if n == want)   # noqa: E731
+    sides += (tuple(s for s in 'lr' if has(f'hand.{s}')), tuple(s for s in 'lr' if all(has(want) for want in ARM_PARTS[s])))
     _LEGS[key] = sides
     return sides
 
@@ -473,6 +497,11 @@ def body_foot_sides(race):
     return _body_sides(race)[1]
 
 
+def body_arm_sides(race):
+    """The sides whose arm (upper arm, forearm and hand) the race's game body has: the outfit hand joins and the bare hands (contract 3)."""
+    return _body_sides(race)[3]
+
+
 def _race_checked(race):
     if not isinstance(race, str) or not RACE_RE.fullmatch(race):
         raise ValueError(f'invalid race {race!r}')
@@ -482,22 +511,25 @@ def _race_checked(race):
 def required_slots(kind, race, contract=CONTRACT):
     """The EXACT list of slots a build of `kind` ('outfit' | 'body_armor' | 'right_gauntlet_boot' | 'bare') must have on `race` (layers.slots():
     the leg / foot slots only where the race's game body has them). `contract` 1 = the lists of builds made before the shoe joins
-    (2026-11-28): outfit -> outfit only, bare without foot.l/.r. ValueError for an unknown kind / contract or an unreadable body cache."""
+    (2026-11-28): outfit -> outfit only, bare without foot.l/.r; contract 2 = before the hand joins (2026-12-03): bare without hand.l/.r.
+    ValueError for an unknown kind / contract or an unreadable body cache."""
     if kind not in SLOT_MIN:
         raise ValueError(f'unknown kind {kind!r}')
     if contract not in CONTRACTS:
         raise ValueError(f'unknown contract {contract!r}')
     if kind == 'body_armor' or (kind == 'outfit' and contract == 1):
         return list(SLOT_MIN[kind])
-    legs, feet = _body_sides(_race_checked(race))
+    legs, feet, hands, _arms = _body_sides(_race_checked(race))
     if kind == 'outfit':
         return list(SLOT_MIN[kind]) + ([ABOVE_KNEE] if legs else []) + ([ABOVE_ANKLE] if feet else [])
-    return list(SLOT_MIN[kind]) + [f'lower_leg.{s}' for s in legs] + ([f'foot.{s}' for s in feet] if kind == 'bare' and contract >= 2 else [])
+    return list(SLOT_MIN[kind]) + [f'lower_leg.{s}' for s in legs] + ([f'foot.{s}' for s in feet] if kind == 'bare' and contract >= 2 else []) + \
+        ([f'hand.{s}' for s in hands] if kind == 'bare' and contract >= 3 else [])
 
 
 def optional_slots(kind, race, contract=CONTRACT):
     """The slots a build of `kind` MAY have besides the required ones: an outfit's shoes (lower_leg.l/.r at the knee join, foot.l/.r at the
-    ankle join, where the body has them), built only when the right leg has footwear there; a gauntlet module's hand-fitted gloves
+    ankle join, where the body has them), built only when the right leg has footwear there, and (contract 3, a body with both arms) its
+    generated arm ends forearm_gen.r/.l and hand_gen.r/.l (each on its own, no pair rule); a gauntlet module's hand-fitted gloves
     (lower_arm_handfit.r/.l, built when the hand fit worked, as a pair) and, where the race has legs, foot-fitted boots (lower_leg_footfit.r/.l,
     the same). Empty for every other kind and for contract 1."""
     if contract < 2:
@@ -507,8 +539,8 @@ def optional_slots(kind, race, contract=CONTRACT):
         return list(HANDFIT_SLOTS) + (list(FOOTFIT_SLOTS) if 'l' in legs and 'r' in legs else [])
     if kind != 'outfit':
         return []
-    legs, feet = _body_sides(_race_checked(race))
-    return [f'lower_leg.{s}' for s in legs] + [f'foot.{s}' for s in feet]
+    legs, feet, _hands, arms = _body_sides(_race_checked(race))
+    return [f'lower_leg.{s}' for s in legs] + [f'foot.{s}' for s in feet] + (list(ARM_END_SLOTS) if contract >= 3 and len(arms) == 2 else [])
 
 
 def contract_problems(rec):
@@ -533,7 +565,7 @@ def contract_problems(rec):
     extra = sorted(set(optional) - set(may))
     if extra or len(set(optional)) != len(optional) or set(optional) & set(required):
         problems.append(f'optional slots not allowed for {kind}: {", ".join(extra) or ", ".join(sorted(optional))}')
-    for limb in sorted({k.rsplit('.', 1)[0] for k in optional}):
+    for limb in sorted({k.rsplit('.', 1)[0] for k in optional} - set(ARM_END_LIMBS)):
         if sum(f'{limb}.{s}' in optional for s in 'lr') == 1:
             problems.append(f'only one {limb} slot (a shoe / glove pair is both or neither)')
     slots = rec.get('slots') if isinstance(rec.get('slots'), dict) else {}
@@ -780,7 +812,7 @@ def _record(res, build_id, job, seconds, gpu_used, folder):
     wc = {k: st['wall_crossings_left'] for k, st in sorted(res['slots'].items()) if st.get('wall_crossings_left') is not None}
     flat = [x for v in wc.values() for x in v]
     optional = sorted(k for k in res.get('optional') or [] if k in res['slots'] and k not in res['expected'])      # an outfit's built shoes
-    mirrored = sorted(k for k in res['slots'] if k.endswith('.l') and (res['module'] == 'right_gauntlet_boot' or k in optional))
+    mirrored = sorted(k for k in res['slots'] if k.endswith('.l') and (res['module'] == 'right_gauntlet_boot' or k in optional) and k not in ARM_END_SLOTS)
     metrics = {'wall_crossings_left': max(flat) if flat else (None if not job.bare else 0), 'wall_crossings_left_by_slot': wc,
                'boundary_edges': {k: st['boundary_edges'] for k, st in sorted(res['slots'].items())},
                'ring_vertices_merged': {k: st['ring_original_merged'] for k, st in sorted(res['slots'].items()) if st.get('ring_original_merged')},
@@ -797,6 +829,17 @@ def _record(res, build_id, job, seconds, gpu_used, folder):
         metrics['shoulders'] = shoulders
         metrics['inside_shoulders'] = {k: st['inside_shoulders'] for k, st in sorted(res['slots'].items())
                                        if k in shoulders and isinstance(st.get('inside_shoulders'), dict)}
+    # the radial morphs of the armour gloves / boots (limb_morphs.py, user 2026-12-05): the slots whose GLB has the target 'glove_size' /
+    # 'boot_top' with their stats (the presence of a slot is what the app reads as "this slot has the slider"; a boot's entry carries the
+    # `inside` curve of its Boot tops auto value), and why a slot that should have one has none
+    # ('knee_cop': the Knee size morph of a knee-cop plate set's torso, the same record)
+    for name in ('glove_size', 'boot_top', 'knee_cop'):
+        made = {k: st[name] for k, st in sorted(res['slots'].items()) if isinstance(st.get(name), dict) and st[name].get('status') == 'ok'}
+        if made:
+            metrics[name] = made
+        missed = {k: st[name].get('reason') for k, st in sorted(res['slots'].items()) if isinstance(st.get(name), dict) and st[name].get('status') != 'ok'}
+        if missed:
+            metrics.setdefault('limb_morphs_skipped', {})[name] = missed
     # the back-face fix of every slot (layers.BACKFACE_FIX, backfaces.py, user 2026-12-02): flips, backing faces, back pixels before / after
     backs = {k: st['backfaces'] for k, st in sorted(res['slots'].items()) if isinstance(st.get('backfaces'), dict)}
     if backs:
@@ -807,6 +850,10 @@ def _record(res, build_id, job, seconds, gpu_used, folder):
         metrics['foot_fit'] = res['foot_fit']
     if res.get('shoes'):                                             # an outfit's default shoe choice and what it was measured from (layers.pick_shoes)
         metrics['shoes'] = res['shoes']
+    if res.get('hands'):                                             # an outfit's hand joins (user 2026-12-03): active, the default join (layers.pick_hands), evidence, pieces
+        metrics['hands'] = res['hands']
+    if res.get('arm_fit'):                                           # an outfit's arm fit (geodiv.fit_outfit_arms): per side angles, stretches, hand offsets
+        metrics['arm_fit'] = res['arm_fit']
     extra = {}
     if res.get('mirror'):                                            # the unit's Mirror choice (user 2026-11-29) and what the cut did
         metrics['mirror'] = res['mirror']
@@ -835,7 +882,7 @@ def _check_result(res, job):
     optional = [k for k in res.get('optional') or [] if k not in required]
     for k in optional:
         twin = k[:-1] + ('l' if k.endswith('r') else 'r')
-        if k in res['slots'] and twin in optional and twin not in res['slots']:
+        if k in res['slots'] and twin in optional and twin not in res['slots'] and k.rsplit('.', 1)[0] not in ARM_END_LIMBS:
             problems.append(f"{SLOT_LABEL.get(k.split('.')[0], k)} {k} built without its pair {twin}")
     stray = sorted(set(res['slots']) - set(required) - set(optional))
     if stray:

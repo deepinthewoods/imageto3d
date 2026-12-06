@@ -68,9 +68,17 @@ class Lod:
         self.n = len(self.f)
         self.orig = orig.astype(object)
         self.final = self.orig.copy()
-        self.edits_valid = self.edits is not None and self.edits.get('face_count', self.n) == self.n
+        # (a file with knife cuts, 3D Paint 2026-12-04, numbers its faces on the cut mesh of mesh_cuts.py: its edits are not valid for the GLB's own faces)
+        self.edits_valid = (self.edits is not None and self.edits.get('face_count', self.n) == self.n
+                            and not (self.edits.get('cuts') or {}).get('ops'))
+        # faces the user painted `remove` (3D Paint 2026-12-05: deleted from the built mesh; never a palette role, never proposed here) keep
+        # their own label in `final`, so every script still sees palette roles only; apply.py keeps the user's `remove` (user edits win)
+        self.removed = set()
         if self.edits_valid:
             for k, r in self.edits.get('faces', {}).items():
+                if r == 'remove':
+                    self.removed.add(int(k))
+                    continue
                 self.final[int(k)] = r
         self.P, self.S, self.L, self.area, self.h = lr.prep(self.v, self.f)
         self.vw, self.fw = weld(self.v, self.f, self.h)

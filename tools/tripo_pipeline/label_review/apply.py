@@ -152,7 +152,7 @@ def build(review_dir: Path, decisions: Path | None, app: str = APP, mark_below: 
         final[i] = r
     changes = [c for c in changes if c['face'] not in user_faces]
     roles = cur.get('roles') or []
-    bad = sorted({str(final[i]) for i in range(len(final)) if final[i] != orig[i] and final[i] not in roles})
+    bad = sorted({str(final[i]) for i in range(len(final)) if final[i] != orig[i] and final[i] not in roles and i not in user_faces})   # (the user's own faces go back as they are, `remove` included)
     if bad:
         raise SystemExit(f'refusing: roles {bad} are not assignable here (roles: {roles})')
     faces = {str(i): str(final[i]) for i in range(len(final)) if final[i] != orig[i]}

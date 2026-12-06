@@ -163,7 +163,7 @@ export function createViewer(container, { background = '#323944' } = {}) {
   // Line overlay of other meshes (the Aligned modal's "Base outline"): its own group, so it never counts for framing or picking.
   const outline = new THREE.Group();
   scene.add(outline);
-  const outlineMaterial = new THREE.LineBasicMaterial({ color: 0x8fd3ff, transparent: true, opacity: 0.5, depthTest: false });
+  const outlineMaterial = new THREE.LineBasicMaterial({ color: 0xff2a2a, transparent: true, opacity: 0.6, depthTest: false });   // red (user 2026-12-05)
   let outlineKey = '';
   let outlineLoads = 0;
 
@@ -179,6 +179,8 @@ export function createViewer(container, { background = '#323944' } = {}) {
   const layers = new Map();         // compose(): key -> {url, root, tint, faces}
   const layerMorph = new Map();     // compose(): key -> weight 0..1
   const layerShoulders = new Map(); // compose(): key -> the `fill_shoulders` weight 0..1 (the Shoulders slider; absent = the `fill` weight)
+  const layerExtra = new Map();     // compose(): key -> {target name: weight 0..1} of a layer's other morph targets (`glove_size`, `boot_top`, `knee_cop`:
+                                    // tools/layers/limb_morphs.py; a target with no weight here stays at 0, the shape as built)
   let running = true;
   let observer = null;
 
@@ -278,6 +280,12 @@ export function createViewer(container, { background = '#323944' } = {}) {
         // the shoulder split (a gnome's outfit / torso, DESIGN_PHASE3.md L): its own weight, else the same as `fill` (the single-target shape)
         if ('fill_shoulders' in node.morphTargetDictionary) {
           node.morphTargetInfluences[node.morphTargetDictionary.fill_shoulders] = hold ?? layerShoulders.get(key) ?? fill;
+        }
+        // the radial morphs of the armour gloves / boots (Glove size, Boot tops) and a torso's knee cops (Knee size): their own weights; holding Space (Amount 0) leaves them
+        const extra = layerExtra.get(key);
+        for (const name of Object.keys(node.morphTargetDictionary)) {
+          if (name === 'fill' || name === 'fill_shoulders') continue;
+          node.morphTargetInfluences[node.morphTargetDictionary[name]] = extra?.[name] ?? 0;
         }
         return;
       }
@@ -418,6 +426,8 @@ export function createViewer(container, { background = '#323944' } = {}) {
       if (typeof layer.morph === 'number') layerMorph.set(layer.key, layer.morph);
       if (typeof layer.morphShoulders === 'number') layerShoulders.set(layer.key, layer.morphShoulders);
       else layerShoulders.delete(layer.key);
+      if (layer.morphs && typeof layer.morphs === 'object') layerExtra.set(layer.key, { ...layer.morphs });
+      else layerExtra.delete(layer.key);
     }
     applyMorphs();
     applyTint();
@@ -453,11 +463,16 @@ export function createViewer(container, { background = '#323944' } = {}) {
       applyMorphs();
     },
     /** The `fill` weight (0..1) of one composed layer (the Amount) and, when given as a number, its `fill_shoulders` weight (the Shoulders
-     *  slider; null / omitted = the same as `fill`, the shape of a single target); remembered across compose() calls. */
-    setLayerMorph(key, value, shoulders = null) {
+     *  slider; null / omitted = the same as `fill`, the shape of a single target); remembered across compose() calls. `extra` = {target name:
+     *  weight} of the layer's other morph targets (`glove_size`, `boot_top`); omitted = they keep the weights they have. */
+    setLayerMorph(key, value, shoulders = null, extra = undefined) {
       layerMorph.set(key, value);
       if (typeof shoulders === 'number') layerShoulders.set(key, shoulders);
       else layerShoulders.delete(key);
+      if (extra !== undefined) {
+        if (extra && typeof extra === 'object') layerExtra.set(key, { ...extra });
+        else layerExtra.delete(key);
+      }
       applyMorphs();
     },
     /** A number forces every composed layer's `fill` (and `fill_shoulders`) weight (hold to compare with Amount 0); null releases it. */

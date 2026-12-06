@@ -1,7 +1,8 @@
 // Mix tab: a free try-on over every published layer build (GET /api/v2/layers?race=R), like the prototype's mix.html.
 // Pick a race, then an outfit or an armour body, gloves and boots from any set of that race (or bare); an outfit is the whole body
 // below the neck, so gloves and boots are off with one. An outfit built with the shoe joins (user 2026-11-28) is shown as its set shows
-// it in Aligned: the outfit above the set's join with the set's shoes (own, another set's, or barefoot; the `shoes` of its layer rows).
+// it in Aligned: the outfit above the set's join with the set's shoes (own, another set's, or barefoot; the `shoes` of its layer rows) and, built
+// with the hand joins (user 2026-12-03), the arm ends of the set's shown hands choice (the `hands.pieces` of its layer rows: own or the bare game ones).
 // One Amount slider moves every layer's `fill` morph (and a gnome layer's `fill_shoulders` with it: the viewer's default, the single-target shape);
 // it is a preview and is never saved. Toggles: red backs, wireframe, colour by layer. Nothing here writes to the server.
 import { api } from './api.js';
@@ -88,13 +89,17 @@ export function mountMix(container) {
       const set = pick.body.slice(7);
       const choice = find(set, 'outfit')?.shoes;                    // the set's shown shoe choice of this race: {join, source}
       const join = choice ? SHOE_JOINS[choice.join] : null;
+      // the set's shown hands choice (user 2026-12-03): the arm ends of an outfit that ends at the elbows, own ones or the bare game pieces
+      const arms = () => { for (const [slot, source] of find(set, 'outfit')?.hands?.pieces || []) add(slot, source === 'own' ? find(set, slot) : null); };
       if (!join || !find(set, join.above)) {                        // a gnome, or a build from before the shoe joins: the single layer
         add('outfit', find(set, 'outfit'));
+        arms();
         return out;
       }
       add(join.above, find(set, join.above));
       const from = choice.source === 'own' ? set : choice.source.startsWith('set:') ? choice.source.slice(4) : null;
       for (const side of ['l', 'r']) add(`${join.low}.${side}`, from ? find(from, `${join.low}.${side}`) : null);
+      arms();
       return out;
     }
     add('torso', pick.body.startsWith('torso|') ? find(pick.body.slice(6), 'torso') : null);

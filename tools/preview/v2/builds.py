@@ -241,6 +241,55 @@ def build_source(module: Path, lod: str) -> Path:
     return resolved.parents[4] / 'post_select' / f'lod_{lod}' / Path(*resolved.parts[-4:])
 
 
+POST_SELECT_OK = ('done', 'done_with_warnings', 'existing')        # tools/tripo_pipeline/post_select.py OK_STATES
+
+
+def edits_file(module: Path, lod: str) -> Path:
+    return Path(module) / 'reduced' / 'label_edits' / f'lod_{lod}.json'
+
+
+def edits_sha256(module: Path, lod: str) -> str | None:
+    """The sha256 of the label edits file of (module, lod) while edits are active (`edits_active`), None without: the same value the post-select
+    step keys its record with (`key.edits_sha256`, label_edits.load: the file's bytes)."""
+    if not edits_active(module, lod):
+        return None
+    return cached_sha256(edits_file(module, lod))
+
+
+def edits_problem(module: Path, lod: str) -> str | None:
+    """Why the published layers of (module, lod) do not carry the CURRENT label edits (user 2026-12-04: a repaint after Back to 3D must rebuild
+    that unit, and only that one); None = they do, or no edits are active (the build source is then the module folder itself: module_expect and
+    the fingerprint cover it). The build source while edits are active is the edited shadow, which only the post-select step of a layer task
+    rewrites, so the fingerprint of the shadow does NOT see a repaint: the post-select record `<module>/post_select/lod_<lod>.json` must be a
+    finished run keyed with the sha256 of the edits file as it is now. (A run that finished but whose build failed rewrote the shadow: the
+    fingerprint then differs from the published build's, so that build is stale anyway.)
+    KNIFE CUTS (user 2026-12-04) are stored in the same edits file (`cuts`, tools/tripo_pipeline/label_edits.py), so a new, changed or undone
+    cut changes this sha256 like a repaint and makes exactly that unit stale; no second file to compare."""
+    want = edits_sha256(module, lod)
+    if want is None:
+        return None
+    record = read_json(Path(module) / 'post_select' / f'lod_{lod}.json')
+    if not record:
+        return 'label edits not applied yet (repainted since the build)'
+    key = record.get('key') if isinstance(record.get('key'), dict) else {}
+    if key.get('edits_sha256') != want:
+        return 'label edits changed since the build (repainted)'
+    if record.get('status') not in POST_SELECT_OK:
+        return f'label edits not applied yet (post-select step {record.get("status") or "unknown"})'
+    return None
+
+
+def build_problem(module: Path, lod: str, ptr: dict | None = None) -> str | None:
+    """Why the published build of (module, lod) is not current (None = it is): no publication, a changed fingerprint (code, game body, align, LOD
+    file, manifest, Mirror choice) or label edits it does not carry (`edits_problem`). `ptr` = an already read valid pointer."""
+    ptr = ptr if ptr is not None else pointer_at(module, lod)
+    if not ptr:
+        return 'not built'
+    if ptr.get('fingerprint') != fingerprint_module(module, lod):
+        return STALE_INPUTS
+    return edits_problem(module, lod)
+
+
 def mirror_choice(module: Path) -> dict | None:
     """The saved Mirror choice of an outfit unit's module folder ({'side', 'snap'}; None = unmirrored): `<module>/mirror_choice.json`, written by
     the 3D tab (user 2026-11-29; tools/layers/outfit_mirror.py). Always read from the MODULE folder, never from its edited shadow."""
@@ -454,6 +503,8 @@ BUILT = ('published', 'stale')
 SOURCE_CHANGED = 'source_changed'
 NEEDS_REVIEW = 'needs_review'          # a 3D pin without glb_sha256 (approved before digests were recorded): Back to 3D (re-check R10)
 OTHER_MIRROR = 'other mirror'          # pointer_problem of a build made with another Mirror choice than the unit has now (module_expect)
+OTHER_SOURCE = 'other module'          # ... of a build made from the other build source (label edits added / cleared since: module_expect)
+STALE_INPUTS = 'code or inputs changed since the build'
 DAMAGED = 'damaged'                    # a pointer exists but does not name a valid publication (bytes changed, invalid GLB ...; re-check R3)
 CANCELLED = 'cancelled'                # the user cancelled this approval generation's task (re-check R8): not re-queued until Retry / Rebuild
 ACTIVE_STATES = ('starting', 'running', 'orphan')
@@ -585,7 +636,7 @@ def unit_build(root: Path, set_name: str, key: str, unit: dict, approved: dict, 
     newest = mine[0] if mine else None
     out_root = mod / 'layers'
     record = {'status': 'none', 'build_id': None, 'lod': lod, 'slots': {}, 'warnings': [], 'metrics': {}, 'error': None, 'task': None,
-              'post_select': post_select_brief(mod, lod)}
+              'stale_reason': None, 'post_select': post_select_brief(mod, lod)}
     if lod and not pinned:
         # an older pin without the source digest: nothing can be built or certified for it (re-check R10)
         record |= {'status': NEEDS_REVIEW, 'error': 'approved before source digests were recorded; send the set back to 3D and approve it again'}
@@ -597,15 +648,20 @@ def unit_build(root: Path, set_name: str, key: str, unit: dict, approved: dict, 
             record |= {'build_id': ptr['build_id'], 'slots': {s: file_url(root, out_root / e['glb']) for s, e in ptr['slots'].items()},
                        'warnings': [str(w) for w in ptr.get('warnings') or []], 'metrics': ptr.get('metrics') if isinstance(ptr.get('metrics'), dict) else {}}
     elif ptr:
+        # stale: the stale scan's mark (code / inputs), or, checked live (cheap: one small file hash and one record read), label edits the
+        # build does not carry (a repaint after Back to 3D, user 2026-12-04; edits_problem)
         marked = stale.get(f'{set_name}/{key}')
-        record |= {'status': 'stale' if isinstance(marked, dict) and marked.get('build_id') == ptr['build_id'] else 'published',
+        why = edits_problem(mod, lod)
+        if not why and isinstance(marked, dict) and marked.get('build_id') == ptr['build_id'] and marked.get('kind') != 'edits':   # (edits: live)
+            why = str(marked.get('reason') or STALE_INPUTS)
+        record |= {'status': 'stale' if why else 'published', 'stale_reason': why,
                    'build_id': ptr['build_id'], 'slots': slot_urls(root, out_root, ptr),
                    'warnings': [str(w) for w in ptr.get('warnings') or []], 'metrics': ptr.get('metrics') if isinstance(ptr.get('metrics'), dict) else {}}
     elif active:
         record['status'] = 'queued' if active['state'] == 'queued' else 'building'
-    elif problem == OTHER_MIRROR and not (newest and newest['state'] in ('failed', 'cancelled')):
-        pass                                                   # built with another Mirror choice: not built for this one yet (queued by reconcile)
-    elif problem and problem not in (NO_POINTER, OTHER_MIRROR):
+    elif problem in (OTHER_MIRROR, OTHER_SOURCE) and not (newest and newest['state'] in ('failed', 'cancelled')):
+        pass               # built with another Mirror choice / from the other build source (edits added or cleared): not built for this one yet
+    elif problem and problem not in (NO_POINTER, OTHER_MIRROR, OTHER_SOURCE):
         record |= {'status': DAMAGED, 'error': f'the published build is not valid: {problem}'[:600]}
     elif newest and newest['state'] == 'failed':
         record['status'] = 'failed'

@@ -158,6 +158,8 @@ def lip_pass(lab, P, S, L, area, h, crease=30., theta=25., maxw=0.02, contact=0.
 
 def proposals_for(edits_file: Path, strength: float = 50) -> dict[str, str]:
     ed = json.loads(Path(edits_file).read_text(encoding='utf-8'))
+    if (ed.get('cuts') or {}).get('ops'):
+        raise SystemExit(f"{edits_file}: the LOD has knife cuts (its faces are numbered on the cut mesh); the reference works on the GLB's own faces")
     v, f, orig = read_glb(Path(edits_file).parent.parent / Path(ed['source_glb']).name)
     P, S, L, area, h = prep(v, f)
     lab = lip_pass(orig, P, S, L, area, h, **strength_params(strength))

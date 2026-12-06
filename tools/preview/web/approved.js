@@ -2,6 +2,8 @@
 // the unit's status and error, and Drop race / Undrop race (set verbs that write pipeline_v2.json with the rev seen).
 // Phase 4: each unit shows its `progress` ({views_done, views_total, held_reason, converting_step, error}) and, when units are held because the
 // set is not in the convert list, a Release button (POST /api/v2/queue {op: 'release', set}: appends the set to convert_sets.txt).
+// A set approved with "Approve (views only)" (user 2026-12-05; `progress.views_only`, held_kind `views_only`) says "views only - Release to convert"
+// once its jobs are staged and has the same Release button; Release also ends the views-only state.
 // View choices (user request 2026-11-28; `progress.convert_with` / `convert_with_blocked` / `view_actions` say what is allowed and why not):
 // a unit whose views are incomplete gets "Convert with 3 views" / "Convert with 2 views" (op convert_with_views), and every view image
 // gets hover buttons "Don't use" (op view_exclude, never on front) and "Regenerate" (op view_regenerate). Each asks first (confirm.js).
@@ -96,7 +98,8 @@ function progressLine(unit, ops) {
   if (failedTask && ops?.retryTask) {
     nodes.push(button('Retry', () => ops.retryTask(unit, failedTask), 'retry-task', `Run ${failedTask} again (attempts start from 0; a new Codex job)`));
   }
-  if (p.held_reason) nodes.push(badge(`held: ${p.held_reason}`, 'warn'));
+  if (p.views_only && p.held_kind !== 'views_only') nodes.push(badge('views only', 'info'));      // views still being made: nothing to release yet
+  if (p.held_reason) nodes.push(badge(p.held_kind === 'views_only' ? p.held_reason : `held: ${p.held_reason}`, p.held_kind === 'views_only' ? 'info' : 'warn'));
   // a module on Colab shows its own state (`colab: queued` ...) even without a module lock; the converting badge says the same for a locked one
   if (p.converting_step) nodes.push(badge(String(p.converting_step).startsWith('colab:') ? p.converting_step : `converting: ${p.converting_step}`,
     String(p.converting_step).startsWith('colab: failed') ? 'error' : 'info'));
@@ -154,7 +157,7 @@ export async function showApproved(modal, host) {
       const excluded = Object.keys(result?.excluded || {}).length;
       const added = (result?.added || []).length;
       toast(excluded ? `${pretty(set)} is added, but a ! line in convert_sets.txt still excludes it`
-        : added ? `Released ${pretty(set)}: it will be converted` : `${pretty(set)} was already in the convert list`, { ms: 5000 });
+        : added || (result?.views_only_cleared || []).length ? `Released ${pretty(set)}: it will be converted` : `${pretty(set)} was already in the convert list`, { ms: 5000 });
     } catch (error) {
       toast(`Release failed: ${error.message}`);
     } finally {
@@ -230,6 +233,18 @@ export async function showApproved(modal, host) {
     const unlisted = live.filter(unit => unit.progress?.held_reason === NOT_LISTED);
     const excluded = live.filter(unit => unit.progress?.held_reason === 'excluded');
     const nodes = [];
+    const viewsOnly = live.filter(unit => unit.progress?.views_only);
+    if (viewsOnly.length) {
+      const waiting = viewsOnly.filter(unit => unit.progress?.held_kind === 'views_only').length;
+      const release = button(releasing ? 'Releasing...' : 'Release', releaseSet, 'primary', 'Add the set to the convert list: it is then converted to 3D');
+      release.disabled = releasing;
+      release.dataset.action = 'release';
+      nodes.push(h('div', { class: 'held-block views-only', dataset: { held: 'views_only' } },
+        h('span', { text: waiting === viewsOnly.length
+          ? 'Views only: the views are made and this set is not converted (approved with "Approve (views only)"). Release converts it.'
+          : `Views only: approved without converting. ${waiting} of ${viewsOnly.length} unit${viewsOnly.length === 1 ? '' : 's'} wait${waiting === 1 ? 's' : ''} for a Release; the rest is still making views.` }),
+        release));
+    }
     if (unlisted.length) {
       const release = button(releasing ? 'Releasing...' : 'Release', releaseSet, 'primary', 'Add the set to the convert list (convert_sets.txt)');
       release.disabled = releasing;

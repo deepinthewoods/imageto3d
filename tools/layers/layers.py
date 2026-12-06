@@ -29,12 +29,22 @@ model has garment across the seam (a cuff over the elbow) there is no skin to jo
                   every outfit layer on the ring's vertices (`hand_layers`, `join_hands`); Elbow = the same with the right forearm + hand cut at
                   the elbow rings (arm_stretch | forearm_stretch, the gloves' lower_arm seam); Mirrored = the left half's own hand, no cut.
                   None = nothing changes.
-  bare layers     the game body's own faces of a slot (no gloves / no boots / no shoes / no armour)
+                  Arm fit + hand joins (user 2026-12-03): before anything is cut the generated arms are retargeted onto the game arms
+                  (geodiv.fit_outfit_arms); an UNMIRRORED outfit's layers then end at the game body's ELBOW rings and its arm ends are slots of
+                  their own (forearm_gen.r/l: elbow to wrist, hand_gen.r/l: below the wrist). The app shows them, or the game's hand.r/l (wrist
+                  join) / lower_arm.r/l (elbow join) from the bare layers (the Hands box; `arm_garment`, `pick_hands`, README "Outfit hand joins").
+  bare layers     the game body's own faces of a slot (no gloves / no boots / no shoes / no armour; + hand.r/l since the hand joins)
 
 The Amount morph ('fill'): generated skin inside the game body goes out onto it, then the garment is moved out of the body by one smooth field on
 the game body (geodiv.coherent_fill, since 2026-12-02; README "The Amount fill"; FILL_MODE 'legacy' = the old per-vertex geodiv.fill_grouped) and
 folds undone (fold guards). Ring vertices never move. For the gnome (SHOULDER_SPLIT_RACES, user 2026-12-03) the outfit layers and the armour torso
 write that move as two targets, 'fill' (the rest) and 'fill_shoulders' (the shoulder + neck region), for the app's separate Shoulders slider.
+
+Radial morphs (user 2026-12-05, limb_morphs.py): an armour glove has one more morph target 'glove_size' (slimmer across the arm's bones, never
+shorter; the app's Slim gloves slider) and an armour boot / an outfit's knee-join shoe 'boot_top' (the shaft above the knee ring flared out
+of the thigh; the Boot tops slider). `module_layers` asks limb_morphs for them after the inside curve; every other layer is unchanged.
+Knee size (user 2026-12-05, limb_morphs.py): the torso of a body armour WITH KNEE COPS has the morph target 'knee_cop' (each cop scaled about
+its knee joint; the Knee size slider). A module without the knee_cop body part has none.
 
 Production tool (pipeline v2, tools/layers/): moved here from experiments/shell_slots_20261122/ unchanged in what it builds. The per-module API
 is `module_layers(module_dir, lod, out_dir)` and `bare_layers(race, out_dir)` below; `build.py` wraps them (fingerprint, atomic publish, CLI).
@@ -57,6 +67,7 @@ if str(HERE) not in sys.path:                                         # `import 
 OUT_DIR = None                                                        # where write_layer puts its files (set per build by module_layers / bare_layers)
 SEAM_SNAP_MM = 25.0         # an existing vertex this close to a seam (along the body) is MOVED onto it; an edge crossing the seam with no
                             # such vertex at either end is split where it crosses (sparse generated meshes: a 75 cm skin edge must not be dragged)
+HEM_SPLIT = True            # select_layer: the layer's own garment vertices on the slot's side of a seam do not count as on it (see there)
 SEAM_BAND = 0.8             # a removed/kept skin edge counts as the seam edge of a ring if it lies within this x the ring radius (+ 30 mm)
 FOLD_RELAX_ITERS = 30       # after the seam snap: a free vertex of a turned-over triangle goes to the mean of its neighbours, repeated
 LIMB_REPLANE_MM = 60.0      # a knee / elbow border straying more than this from flat is re-drawn by the joint plane from the rig
@@ -71,6 +82,21 @@ FILL_MODE = 'coherent'      # the Amount fill (2026-12-02, user "New for all"; R
 AVERAGE_FOLD_GUARD = True   # coherent mode: before every fold_guard and before slider_fold_guard, a turned garment face's corners take the mean
 AVERAGE_FOLD_ROUNDS = 30    # move of their turned faces (average_fold_guard), so a face is not pulled back alone and the pieces on it go along
 SLIDER_AVERAGE_DEG = 89.0   # ... the angle of the one before slider_fold_guard
+PATCH_FOLD_GUARD = True     # coherent mode (2026-12-04, user report: a vertex on the chain_mail_05 gnome chest the Amount slider did not move): the
+                            # strict guards (fold_guard, slider_fold_guard) no longer halve a turned face's corners and finally zero them (the
+                            # halving cascaded from a few faces at the neck to the chest and left vertices at their Amount 0 place while their
+                            # neighbours moved up to 10 cm). Instead (`patch_fold_guard`) the corners + rings around them take the smooth
+                            # (harmonic) move of the patch's border, kept only when fewer faces turn (the patch widens up to PATCH_MAX_RINGS);
+                            # then a smooth bump scales the move around what still turns by at most max(PATCH_SHRINK), kept only when it helps.
+                            # What turns after that is left and reported: a small fold rather than a stuck vertex. Vertices that had no move
+                            # before the guard (seam rings, the seam band, garment the fill does not move) stay pinned. False: as before
+PATCH_ROUNDS = 8
+PATCH_RINGS = 1             # rings around the turned faces' corners in the first round; one more after a rejected round, up to PATCH_MAX_RINGS
+PATCH_MAX_RINGS = 3
+PATCH_SMOOTH = 40           # Jacobi rounds of the harmonic fill per round
+PATCH_SHRINK = (0.25, 0.5, 0.75)   # last resort: the move x (1 - a bump), the bump 1 at the still-turned corners, about 0 two rings out
+PATCH_SLIVER_MM = 0.2       # faces thinner than this at Amount 0 (height on their longest edge) are not checked by the patch guards: they cannot
+                            # be seen, and their turning (two corners 0.0x mm apart) drove the old cascades
 LEGACY_FACE_PUSH_ITERS = 12  # FILL_MODE 'legacy': the face push's rounds
 FACE_PUSH_ITERS = 0         # (0 since 2026-12-02: the coherent fill's face samples do it; 12 before) Amount 100: garment FACES are pushed clear of
                             # the base body (low-poly garments: a body point - the sharp knee - can pierce the middle of a big flat face whose
@@ -193,6 +219,16 @@ def select_layer(m, slot, rings, body, gd, field_body=None, garment=None, reach_
     sv = (w * sb[fbody.F[tri]]).sum(1)
     rv = rb[fbody.F[tri][np.arange(nV), np.argmax(w, axis=1)]]
     on = (np.abs(sv) < SEAM_SNAP_MM / 1000) if reach_mm is None else ((sv > -SEAM_SNAP_MM / 1000) & (sv < reach_mm / 1000))
+    if HEM_SPLIT:
+        # a vertex of the layer's OWN garment on the slot's side of the seam is never ON it (2026-12-05, user report: a see-through gap all
+        # round the knee between a body armour's hem and the boot top, scale_mail_15 halfling_female). A hem / boot top / cuff that ends within
+        # SEAM_SNAP_MM of the ring made its vertices count as on the seam; the skin faces hanging from it across the ring then had only
+        # on-seam and outside corners and were DROPPED whole, and nothing moves a garment edge onto the ring: the layer ended at the hem
+        # with an end cap, short of the ring. Now those faces have a corner inside and are split at the ring like any other. Only the
+        # garment the layer keeps: skin that ends at garment another layer takes (open there) is still moved onto the ring.
+        gv = np.zeros(nV, bool)
+        gv[m.F[garm & keepG].ravel()] = True
+        on &= ~(gv & (sv > 0))
     s2 = np.where(on, 0., sv)
     V = [*m.V]
     on_l, ring_l = [*on], [*rv]
@@ -1171,17 +1207,29 @@ def wall_clearance(lay, X, side, fixed):
             'max_move_mm': round(float(disp.max()) * 1000, 1) if len(disp) else 0., 'moves_taken_back': int(refused), 'faces_turned_over': turned}
 
 
-def slider_fold_guard(m, U1, rounds=12):
+def slider_fold_guard(m, U1, rounds=12, pinned=None):
     """No face may turn over ANYWHERE along the Amount slider: per face, its area along its ORIGINAL normal is a quadratic in the slider t
     (n0 . (e1 + t d1) x (e2 + t d2)); its minimum over [0, 1] (both ends and an interior minimum) must stay above 0.1 % of the start. Offending
     faces get their vertices' moves halved, every face re-checked each round; after `rounds` halvings the moves are removed (the face is then
-    exactly as at Amount 0, which is fine). Faces with no area to start with (on a ring edge) are skipped. In place on U1."""
+    exactly as at Amount 0, which is fine). Faces with no area to start with (on a ring edge) are skipped. In place on U1.
+    Coherent mode (PATCH_FOLD_GUARD): `patch_fold_guard` instead of halving / zeroing, with `pinned` (default: the vertices with no move)."""
     V, F = m.V, m.F
     e1, e2 = V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]
     n0 = np.cross(e1, e2)
     a0 = (n0 * n0).sum(1)
     live = a0 > 1e-16
     D = U1 - V
+    if _patch_guards():                                               # (2026-12-04) the patch fallback instead of halving / zeroing
+
+        def turning(Dx):
+            d1, d2 = Dx[F[:, 1]] - Dx[F[:, 0]], Dx[F[:, 2]] - Dx[F[:, 0]]
+            b_ = (n0 * (np.cross(e1, d2) + np.cross(d1, e2))).sum(1)
+            c_ = (n0 * np.cross(d1, d2)).sum(1)
+            tm = np.clip(np.where(c_ > 0, -b_ / np.where(c_ > 0, 2 * c_, 1.), 1.), 0, 1)
+            return live & (np.minimum(a0 + b_ + c_, a0 + b_ * tm + c_ * tm * tm) <= 1e-3 * a0)
+        pn = patch_fold_guard(V, F, D, turning, pinned)
+        U1[:] = V + D
+        return {'faces_turning_over': pn['faces'], 'rounds': pn['rounds'], 'left': pn['left'], 'patch': pn}
     first, it, bad = None, 0, np.zeros(len(F), bool)
     for it in range(rounds + 60):
         d1, d2 = D[F[:, 1]] - D[F[:, 0]], D[F[:, 2]] - D[F[:, 0]]
@@ -1207,6 +1255,96 @@ def _legacy_fill():
 
 def _average_guards():
     return AVERAGE_FOLD_GUARD and not _legacy_fill()
+
+
+def _patch_guards():
+    return PATCH_FOLD_GUARD and not _legacy_fill()
+
+
+def _vertex_adjacency(F, n):
+    """(csr adjacency of the vertex graph of faces F over n vertices, degree per vertex)."""
+    from scipy import sparse
+    E = np.unique(np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1), axis=0)
+    E = E[E[:, 0] != E[:, 1]]
+    A = sparse.coo_matrix((np.ones(2 * len(E)), (np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]])), shape=(n, n)).tocsr()
+    return A, np.asarray(A.sum(1)).ravel()
+
+
+def patch_fold_guard(V, F, D, turning, pinned=None, rounds=None):
+    """The strict fold guards' fallback in coherent mode (PATCH_FOLD_GUARD, 2026-12-04), in place on the displacement D (n, 3). `turning(D)` -> bool
+    per face; faces thinner than PATCH_SLIVER_MM at Amount 0 are not checked. While faces turn: their corners + k rings around them (k from
+    PATCH_RINGS) take the harmonic interpolation of the move at the patch's border (PATCH_SMOOTH Jacobi rounds of 'the mean of the neighbours',
+    every vertex outside the patch fixed), so the patch moves WITH its surroundings and no single vertex is held back. A round is kept only when
+    fewer faces turn; a rejected one widens the patch (k + 1, up to PATCH_MAX_RINGS, then stop). Faces still turning: a bump (1 at their corners,
+    about 1/2 and 1/4 one and two rings out) scales the move by 1 - a, a in PATCH_SHRINK, the a with the fewest turned faces kept (none if no a
+    helps). What then still turns is left (a small fold rather than a stuck vertex). Pinned vertices (`pinned`, default: those with no move at
+    all: seam rings, the seam band, garment kept hidden) are set to no move and stay. Returns notes {faces (first), left, rounds, rejected,
+    vertices (moved by a kept round), shrink (the a kept, 0 = none), slivers (sliver faces turned, not checked)}."""
+    n = len(V)
+    pinned = np.linalg.norm(D, axis=1) <= 1e-9 if pinned is None else np.asarray(pinned, bool)
+    D[pinned] = 0.
+    rounds = PATCH_ROUNDS if rounds is None else rounds
+    T = V[F]
+    longest = np.linalg.norm(T - np.roll(T, -1, axis=1), axis=2).max(1)
+    height = np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1) / np.maximum(longest, 1e-12)
+    thick = height >= PATCH_SLIVER_MM / 1000
+
+    def check(Dx):
+        return turning(Dx) & thick
+    bad = check(D)
+    nb = first = int(bad.sum())
+    notes = {'faces': first, 'left': first, 'rounds': 0, 'rejected': 0, 'vertices': 0, 'shrink': 0.}
+    if first:
+        A, deg = _vertex_adjacency(F, n)
+        inv = 1. / np.maximum(deg, 1)
+
+        def grow(mask, k):
+            for _ in range(k):
+                mask = mask | (A @ mask.astype(np.float64) > 0)
+            return mask
+        k, it, moved = PATCH_RINGS, 0, np.zeros(n, bool)
+        for it in range(rounds):
+            if not nb:
+                break
+            core = np.zeros(n, bool)
+            core[F[bad].ravel()] = True
+            free = np.flatnonzero(grow(core, k) & ~pinned & (deg > 0))
+            Dt = D.copy()
+            for _ in range(PATCH_SMOOTH):
+                Dt[free] = (A @ Dt)[free] * inv[free, None]
+            bt = check(Dt)
+            if int(bt.sum()) < nb:                                    # kept: fewer faces turn
+                D[:] = Dt
+                bad, nb = bt, int(bt.sum())
+                moved[free] = True
+            else:                                                     # rejected: a wider patch, or stop
+                notes['rejected'] += 1
+                if k >= PATCH_MAX_RINGS:
+                    break
+                k += 1
+        notes['rounds'] = it + 1
+        notes['vertices'] = int(moved.sum())
+        if nb and PATCH_SHRINK:
+            core = np.zeros(n, bool)
+            core[F[bad].ravel()] = True
+            P = grow(core, 2)
+            bump = core.astype(np.float64)
+            for _ in range(2):                                        # 1 at the corners, about 1/2 and 1/4 one and two rings out, 0 beyond
+                bump = np.where(P, np.maximum(bump, 0.5 * (A @ bump) * inv), 0.)
+            bump[pinned] = 0.
+            D0 = D.copy()
+            for a in PATCH_SHRINK:
+                Dt = D0 * (1. - a * bump)[:, None]
+                bt = check(Dt)
+                if int(bt.sum()) < nb:
+                    D[:] = Dt
+                    bad, nb = bt, int(bt.sum())
+                    notes['shrink'] = float(a)
+                if not nb:
+                    break
+    notes['left'] = nb
+    notes['slivers'] = int((turning(D) & ~thick).sum())
+    return notes
 
 
 def average_fold_guard(m, U1, rounds=AVERAGE_FOLD_ROUNDS, deg=90.):
@@ -1249,17 +1387,30 @@ def average_fold_guard(m, U1, rounds=AVERAGE_FOLD_ROUNDS, deg=90.):
 
 def fold_guard(m, U1, rounds=10, deg=90.):
     """Any face (skin or garment) the Amount morph turns further than `deg` has its vertices' moves halved until none is (in place). In coherent
-    mode average_fold_guard runs first (its notes under 'average')."""
+    mode average_fold_guard runs first (its notes under 'average'); with PATCH_FOLD_GUARD the vertices with no move before it stay pinned."""
+    pinned = np.linalg.norm(U1 - m.V, axis=1) <= 1e-9 if _patch_guards() else None
     pre = average_fold_guard(m, U1, AVERAGE_FOLD_ROUNDS, deg) if _average_guards() else None
-    res = _fold_guard_halve(m, U1, rounds, deg)
+    res = _fold_guard_halve(m, U1, rounds, deg, pinned)
     if pre is not None:
         res['average'] = pre
     return res
 
 
-def _fold_guard_halve(m, U1, rounds=10, deg=90.):
+def _fold_guard_halve(m, U1, rounds=10, deg=90., pinned=None):
     n0 = np.cross(m.V[m.F[:, 1]] - m.V[m.F[:, 0]], m.V[m.F[:, 2]] - m.V[m.F[:, 0]])
     D = U1 - m.V
+    if _patch_guards():                                               # (2026-12-04) the patch fallback instead of halving / zeroing
+        nn0 = np.linalg.norm(n0, axis=1)
+        live = nn0 > 1e-10
+        lim = np.cos(np.radians(deg))
+
+        def turning(Dx):
+            X = m.V + Dx
+            n1 = np.cross(X[m.F[:, 1]] - X[m.F[:, 0]], X[m.F[:, 2]] - X[m.F[:, 0]])
+            return live & ((n0 * n1).sum(1) / np.maximum(nn0 * np.linalg.norm(n1, axis=1), 1e-18) < lim)
+        pn = patch_fold_guard(m.V, m.F, D, turning, pinned)
+        U1[:] = m.V + D
+        return {'faces_folded': pn['faces'], 'left_folded': pn['left'], 'patch': pn}
     first = None
     bad = np.zeros(len(m.F), bool)
     for it in range(rounds):
@@ -1520,8 +1671,14 @@ def _build_layer(m, slot, body, gd, rings0, use, garment=None, skin_only=False, 
             Pk = [tuple(x) for x in np.round(R['P'] * 1e7).astype(np.int64)]
             seam_keys |= {frozenset((Pk[i], Pk[(i + 1) % len(Pk)])) for i in range(len(Pk))}
         lay, U1, enotes = add_end_caps(lay, U1, seam_keys, gd)
+    pinned = None
+    if _patch_guards():                                               # the slider guard's pins: seam vertices (rings, the seam band, ring caps) with no move
+        pinned = np.zeros(len(lay.V), bool)                           # (garment kept hidden is not pinned: the averaging may move it along)
+        pinned[ring_v] = True
+        pinned[np.unique(lay.F[np.isin(lay.prov, ['seamband', 'cap'])])] = True
+        pinned &= np.linalg.norm(U1 - lay.V, axis=1) <= 1e-9
     pre = average_fold_guard(lay, U1, AVERAGE_FOLD_ROUNDS, SLIDER_AVERAGE_DEG) if _average_guards() else None
-    gnotes = slider_fold_guard(lay, U1)                               # last: nothing may turn over anywhere along the slider
+    gnotes = slider_fold_guard(lay, U1, pinned=pinned)                               # last: nothing may turn over anywhere along the slider
     if pre is not None:
         gnotes['average'] = pre
     if WALL_CLEAR:                                                    # (the guard can pull Amount 100 back towards Amount 0: re-counted)
@@ -1534,16 +1691,18 @@ def _build_layer(m, slot, body, gd, rings0, use, garment=None, skin_only=False, 
                      'ring_line_vertices': max(int(len(ring_v)) - ring_orig_present, 0)}          # other vertices ON a ring line / inner ring (inserted by the snap)
 
 
-def write_layer(race, slot_key, set_name, lay, U1, rec, gd, split=None):
+def write_layer(race, slot_key, set_name, lay, U1, rec, gd, split=None, extra=None):
     """<OUT_DIR>/<slot>.glb (+ morph 'fill'), <slot>.json (the notes) and scenes/<slot>__a0.npz / __a100.npz (the arrays the check tools read:
     gV positions, gF faces, gC role colours, gRole / gProv the role and provenance NAME of every face). `split` (the shoulder weight per vertex,
     SHOULDER_SPLIT_RACES): the GLB has the two targets 'fill' = (1 - w) D and 'fill_shoulders' = w D, and both npz files carry gW = w (the
-    __a100 positions stay base + D: Amount 100 with Shoulders 100)."""
+    __a100 positions stay base + D: Amount 100 with Shoulders 100). `extra` ({morph name: positions at weight 1}; limb_morphs.py: an armour
+    glove's 'glove_size', an armour boot's 'boot_top', a knee-cop torso's 'knee_cop'): more morph targets after those; none = the bytes are what they were."""
     from shell_slots import face_colours, glb_bytes
     d = Path(OUT_DIR)
     (d / 'scenes').mkdir(parents=True, exist_ok=True)
     stem = slot_key
-    (d / f'{stem}.glb').write_bytes(glb_bytes(lay, U1) if split is None or U1 is None else glb_bytes(lay, U1, split=(SHOULDER_MORPH, split)))
+    more = {'extra': extra} if extra else {}
+    (d / f'{stem}.glb').write_bytes(glb_bytes(lay, U1, **more) if split is None or U1 is None else glb_bytes(lay, U1, split=(SHOULDER_MORPH, split), **more))
     extra = {} if split is None else {'gW': np.asarray(split, np.float32)}
     for tag, X in (('a0', lay.V), ('a100', U1 if U1 is not None else lay.V)):
         np.savez_compressed(d / 'scenes' / f'{stem}__{tag}.npz', gV=X.astype(np.float32), gF=lay.F.astype(np.int32),
@@ -1688,6 +1847,10 @@ def slots(body, gd, tidy=True):
     feet = S['foot.l'] + S['foot.r']
     S[ABOVE['knee']] = [p for p in S['outfit'] if p not in legs] if legs else []
     S[ABOVE['ankle']] = [p for p in S['outfit'] if p not in feet] if feet else []
+    # the game hands (user 2026-12-03, the outfit hand joins): the bare `hand.r/.l` layers are the Game hands at the wrist join (the bare
+    # lower_arm.r/.l at the elbow join), like the bare feet are Barefoot at the ankle join
+    for s in 'lr':
+        S[f'hand.{s}'] = P(f'hand.{s}')
     return {k: v for k, v in S.items() if v}
 
 
@@ -1997,6 +2160,152 @@ def pick_shoes(ev):
     return out | {'join': 'knee', 'reason': f"a boot: its colour ({shoe}) rises {pct(shaft)} of the way up the shin, {what(ev['shin'][n])} above its top"}
 
 
+# ----------------------------------------------------------------------------------------------- outfit hand joins (user 2026-12-03)
+# The outfit's arm ends are layers of their own, like its shoes: every outfit layer (outfit / outfit_above_knee / outfit_above_ankle) of an
+# unmirrored outfit unit ends at the game body's ELBOW rings (arm_stretch | forearm_stretch), and the generated arm ends (after the arm fit,
+# geodiv.fit_outfit_arms) are two more optional slots per side, cut with the same layer code (whole faces, seam vertices moved onto the game
+# body's rings, end caps where garment runs past a ring):
+#   forearm_gen.r / .l   the generated forearm, between the elbow ring and the WRIST ring (forearm_stretch | hand)
+#   hand_gen.r / .l      the generated hand, below the wrist ring
+# The app composes one of (README "Outfit hand joins"):
+#   Game hands, wrist   outfit + forearm_gen.r/.l + the bare hand.r/.l        (the default)
+#   Game hands, elbow   outfit + the bare lower_arm.r/.l (the game forearm + hand)
+#   own hands           outfit + forearm_gen.r/.l + hand_gen.r/.l             (the outfit's own fitted arm ends; the join does not matter)
+# so every combination with the two shoe joins needs no other outfit layer. Each side is cut from its own side (an outfit's hands are bare
+# skin on both sides: nothing is mirrored). Which garment goes with an arm end (`arm_garment`): whole colour pieces, as at the shoe joins; a
+# piece with at least JOIN_WHOLE of its area on one side's forearm + hand goes with that side's pieces (with hand_gen when at least half of it is
+# on the hand); any other piece (a bodice, a skirt) stays with the outfit; a SLEEVE (a piece mostly on one arm that crosses the elbow) is divided
+# by the body part of each face (SLEEVE_SPLIT) so that it is cut on the elbow and wrist rings. A MIRRORED unit (Left / Right) keeps its own hand join (`hand_layers`,
+# `join_hands`; README "Mirrored outfits"): the arm ends are not cut there and its outfit layers keep their hands as before.
+HAND_JOINS = True                # False: the outfit layers keep their arms and hands as before (no arm-end slots)
+FOREARM_GEN = ('forearm_gen.r', 'forearm_gen.l')
+HAND_GEN = ('hand_gen.r', 'hand_gen.l')
+ARM_END_SLOTS = FOREARM_GEN + HAND_GEN
+HAND_ELBOW_SKIN = 0.75           # the automatic join is the elbow when both generated forearms are at least this share bare skin (short sleeves:
+                                 # the game forearm replaces a bare one whole), else the wrist
+FOREARM_SLICES = 5               # the forearm is measured in this many slices from the elbow to the wrist
+SLEEVE_SPLIT = True              # a sleeve (a colour piece mostly on one arm that crosses the elbow) is divided at the elbow and the wrist by the body part
+                                 # of each face instead of going whole to either side of JOIN_WHOLE (user report 2026-12-05: noble_outfit_01 orc_female, the
+                                 # same full sleeve at 46 % / 50.3 % forearm + hand sent the right one whole to the outfit and the left one whole to forearm_gen)
+SLEEVE_SPLIT_MIN = 0.10          # a sleeve has at least this share of its area on the upper arm AND on the forearm + hand
+
+
+def arm_parts(body, gd):
+    """{'r': (forearm part ids, hand part ids), 'l': ...} of a body that has both arms with an upper arm, a forearm and a hand (faces of each), else {}."""
+    out = {}
+    for s in 'rl':
+        ids = [gd.parts(body, f'{n}.{s}') for n in ('arm_stretch', 'forearm_stretch', 'hand')]
+        if not all(ids):
+            return {}
+        out[s] = (ids[1], ids[2])
+    return out
+
+
+def arm_garment(m, body, gd):
+    """Which garment of an outfit module goes with the generated arm ends: per face 0 = the outfit, 1 / 2 = forearm_gen.r / .l, 3 / 4 = hand_gen.r /
+    .l, -1 = skin. Whole colour pieces (`_role_pieces`): a piece with at least JOIN_WHOLE of its area on one side's forearm + hand (by the body part
+    each face carries) goes with that side's arm end, with the hand when at least half of the piece is on the hand. EXCEPT a SLEEVE (SLEEVE_SPLIT: a
+    piece with at least JOIN_WHOLE of its area on one side's arm = upper arm + forearm + hand, and at least SLEEVE_SPLIT_MIN on the upper arm and on the
+    forearm + hand): it is divided per face by the body part, forearm faces -> forearm_gen, hand faces -> hand_gen, the rest -> the outfit, so it is
+    cut on the elbow and wrist rings whichever side of JOIN_WHOLE its share falls. Returns (code per face, notes)."""
+    A = arm_parts(body, gd)
+    garm = m.role != gd.SKIN
+    code = np.where(garm, 0, -1)
+    notes = {'pieces': 0, 'forearm_gen.r': 0, 'forearm_gen.l': 0, 'hand_gen.r': 0, 'hand_gen.l': 0, 'sleeves_split': {'r': 0, 'l': 0}}
+    if not A or not garm.any():
+        return code, notes
+    lab, _pairs = _role_pieces(m, gd)
+    n = int(lab.max()) + 1
+    notes['pieces'] = n
+    area = m.tri_area()
+    tot = np.maximum(np.bincount(lab[garm], area[garm], n), 1e-18)
+    pl = np.maximum(lab, 0)
+    for k, s in enumerate('rl'):
+        fore, hand = A[s]
+        low = np.bincount(lab[garm & np.isin(m.part, fore + hand)], area[garm & np.isin(m.part, fore + hand)], n) / tot
+        on_hand = np.bincount(lab[garm & np.isin(m.part, hand)], area[garm & np.isin(m.part, hand)], n) / tot
+        go = low >= JOIN_WHOLE
+        if SLEEVE_SPLIT:
+            up = np.isin(m.part, gd.parts(body, f'arm_stretch.{s}'))
+            on_up = np.bincount(lab[garm & up], area[garm & up], n) / tot
+            sleeve = (on_up + low >= JOIN_WHOLE) & (on_up >= SLEEVE_SPLIT_MIN) & (low >= SLEEVE_SPLIT_MIN)
+            fa = garm & (code == 0) & sleeve[pl]
+            code[fa & np.isin(m.part, fore)] = 1 + k
+            code[fa & np.isin(m.part, hand)] = 3 + k
+            notes['sleeves_split'][s] = int(sleeve.sum())
+            go &= ~sleeve
+        to_hand = go & (on_hand >= 0.5 * low)
+        code[garm & (code == 0) & go[pl] & ~to_hand[pl]] = 1 + k
+        code[garm & (code == 0) & to_hand[pl]] = 3 + k
+        notes[FOREARM_GEN[k]] = int((go & ~to_hand).sum())
+        notes[HAND_GEN[k]] = int(to_hand.sum())
+    notes['garment_cm2'] = {key: round(float(area[code == c].sum()) * 1e4, 1) for c, key in ((1, FOREARM_GEN[0]), (2, FOREARM_GEN[1]), (3, HAND_GEN[0]), (4, HAND_GEN[1]))}
+    return code, notes
+
+
+def hand_evidence(m, body, gd):
+    """What the module shows on each generated forearm (by the body part each face carries; the labels the build reads): per side the share of
+    the forearm that is bare skin, FOREARM_SLICES slices from the elbow to the wrist ({skin, roles} as `shoe_evidence`), and the share of the
+    hand that is garment. None when the body has no arms with hands."""
+    A = arm_parts(body, gd)
+    if not A:
+        return None
+    area = m.tri_area()
+    garm = m.role != gd.SKIN
+    out = {}
+
+    def vs(ids):
+        return set(body.F[np.isin(body.part, ids)].ravel().tolist())
+    for s in 'rl':
+        fore, hand = A[s]
+        up = gd.parts(body, f'arm_stretch.{s}')
+        elbow, wrist = gd._joint(body, vs(up), vs(fore)), gd._joint(body, vs(fore), vs(hand))
+        L = float(np.linalg.norm(wrist - elbow))
+        f = np.isin(m.part, fore)
+        hf = np.isin(m.part, hand)
+        fa, ha = float(area[f].sum()), float(area[hf].sum())
+        t = np.clip((m.V[m.F].mean(1) - elbow) @ ((wrist - elbow) / max(L, 1e-9)) / max(L, 1e-9), 0., 1. - 1e-9)
+        edges = np.linspace(0., 1., FOREARM_SLICES + 1)
+
+        def shares(sel):
+            tot = float(area[sel].sum())
+            if tot <= 0:
+                return None
+            roles = {str(r): round(float(area[sel & (m.role == r)].sum()) / tot, 3) for r in np.unique(m.role[sel & garm])}
+            return {'skin': round(float(area[sel & ~garm].sum()) / tot, 3), 'roles': dict(sorted(roles.items(), key=lambda kv: (-kv[1], kv[0])))}
+        out[s] = {'forearm_skin': round(float(area[f & ~garm].sum()) / fa, 3) if fa > 0 else None,
+                  'hand_garment': round(float(area[hf & garm].sum()) / ha, 3) if ha > 0 else None,
+                  'forearm': [shares(f & (t >= edges[i]) & (t < edges[i + 1])) for i in range(FOREARM_SLICES)],
+                  'forearm_mm': round(L * 1000, 1)}
+    return out
+
+
+def pick_hands(ev):
+    """The default hand join of an outfit unit from `hand_evidence` (the user can change it in the Aligned tab): {'join': 'wrist' | 'elbow',
+    'reason': text (the UI's tooltip)}. The elbow when BOTH generated forearms are at least HAND_ELBOW_SKIN bare skin (short sleeves: the game
+    forearm then replaces a bare one whole); otherwise the wrist, so sleeves, cuffs and bands on the forearm stay with the outfit. None without
+    evidence."""
+    if not ev:
+        return None
+    pct = lambda x: f'{round(100 * x)} %'                             # noqa: E731
+    skin = {s: ev[s]['forearm_skin'] for s in 'rl'}
+    if any(v is None for v in skin.values()):
+        return {'join': 'wrist', 'reason': 'a generated forearm has no labelled faces: joined at the wrist'}
+    text = f"right {pct(skin['r'])}, left {pct(skin['l'])}"
+    if min(skin.values()) >= HAND_ELBOW_SKIN:
+        return {'join': 'elbow', 'reason': f'the forearms are bare skin ({text}; elbow from {pct(HAND_ELBOW_SKIN)}): the game forearms replace them from the elbow'}
+    return {'join': 'wrist', 'reason': f'garment on the forearms (bare skin {text}; the elbow needs {pct(HAND_ELBOW_SKIN)} on both): joined at the wrist'}
+
+
+def rig_heads(race, gd):
+    """{bone name: head position} of the race's rig cache (the shoulder joints of the arm fit), or None without it."""
+    rp = gd.bf.BASE_CACHE / f'{race}_rig.npz'
+    if not rp.is_file():
+        return None
+    z = gd.load_npz(rp, {'bone_names': 'US', 'bone_head': 'f'})
+    return {str(n): np.asarray(h, np.float64) for n, h in zip(z['bone_names'], z['bone_head'])}
+
+
 def prep(mod, body, race, gd, lod):
     """The aligned generated module at reduction level `lod` (white-anchor alignment as before) with its skin labels cleaned; no rim snapping onto the game body."""
     rig = gd.ab.Rig.from_npz(gd.bf.BASE_CACHE / f'{race}_rig.npz')
@@ -2027,10 +2336,12 @@ FOOTFIT = ('lower_leg_footfit.r', 'lower_leg_footfit.l')          # the foot-fit
 def _optional_slots(module):
     """Slots a module kind builds only when it has the garment for them: an outfit's shoes at both joins (a barefoot outfit has none); a gauntlet
     module's hand-fitted gloves (`HANDFIT`, only when the hand fit worked) and foot-fitted boots (`FOOTFIT`, only when the foot fit worked and the
-    race has legs: `module_layers` drops that pair from its `optional` list on a body without them)."""
+    race has legs: `module_layers` drops that pair from its `optional` list on a body without them); an outfit's generated arm ends
+    (`ARM_END_SLOTS`, each on its own: a long sleeve can leave a forearm with nothing of its own; only on a body with arms and hands, and not for
+    a mirrored unit)."""
     if module == 'right_gauntlet_boot':
         return list(HANDFIT) + list(FOOTFIT)
-    return [f'{BELOW[j]}.{s}' for j in JOINS for s in 'rl'] if module == 'outfit' else []
+    return [f'{BELOW[j]}.{s}' for j in JOINS for s in 'rl'] + list(ARM_END_SLOTS) if module == 'outfit' else []
 
 
 def _boundary_edges(F):
@@ -2336,7 +2647,8 @@ def _slot_metrics(lay, notes):
             'ring_vertices_expected': notes['ring_vertices_expected'],
             'ring_original_merged': notes['ring_original_merged'], 'ring_line_vertices': notes['ring_line_vertices'],
             'inside': notes.get('inside'), 'backfaces': notes.get('backfaces'),
-            **({'inside_shoulders': notes.get('inside_shoulders'), 'shoulders': notes['shoulders']} if notes.get('shoulders') else {})}
+            **({'inside_shoulders': notes.get('inside_shoulders'), 'shoulders': notes['shoulders']} if notes.get('shoulders') else {}),
+            **{k: notes[k] for k in ('glove_size', 'boot_top', 'knee_cop') if isinstance(notes.get(k), dict)}}
 
 
 def bare_layers(race, out_dir):
@@ -2530,7 +2842,12 @@ def module_layers(mod, lod, out_dir, mirror=None):
     the right). The HANDS follow the choice's hand join (Left only, user 2026-11-29): 'wrist' (default) the outfit layers end at the game body's
     wrist rings and the right hand + its mirror, cut at those rings, are welded in (`hand_layers`, `join_hands`); 'elbow' the same at the elbow
     rings with the right forearm + hand; 'mirrored' the left half's own hand, nothing cut. Right has no join: the plain half + reflection (its
-    hand and forearm are the kept half's already). The result carries `mirror` = {side, snap, hand_join, notes, hands}."""
+    hand and forearm are the kept half's already). The result carries `mirror` = {side, snap, hand_join, notes, hands}.
+    Every outfit (user 2026-12-03): the generated arms are first fitted onto the game arms (geodiv.fit_outfit_arms, ARM_FIT; result `arm_fit`).
+    An UNMIRRORED outfit on a body with whole arms (HAND_JOINS, `arm_parts`) then has its outfit layers end at the game body's elbow rings
+    (without the arm-end garment pieces, `arm_garment`) and builds the optional arm ends forearm_gen.r/.l and hand_gen.r/.l (each side its
+    own, each slot on its own); result `hands` = {active, join, reason (`pick_hands`), evidence (`hand_evidence`), pieces}. A mirrored unit
+    records `hands` = {active: False, reason} and keeps its own hand join."""
     import geodiv as gd
     global OUT_DIR
     OUT_DIR = Path(out_dir)
@@ -2549,20 +2866,23 @@ def module_layers(mod, lod, out_dir, mirror=None):
         rel = mod.relative_to(gd.ROOT).as_posix()
     except ValueError:
         rel = mod.as_posix()
+    arms = arm_parts(body, gd) if module == 'outfit' and HAND_JOINS and not mirror else {}
     res = {'race': race, 'set': s, 'job': j, 'module': module, 'module_path': rel, 'lod': lod, 'slots': {}, 'skipped': {},
-           'expected': [k for k in _module_slots(module) if k in S], 'optional': [k for k in _optional_slots(module) if k in S or k in HANDFIT or (k in FOOTFIT and 'lower_leg.r' in S and 'lower_leg.l' in S)],
+           'expected': [k for k in _module_slots(module) if k in S],
+           'optional': [k for k in _optional_slots(module) if k in S or k in HANDFIT or (k in FOOTFIT and 'lower_leg.r' in S and 'lower_leg.l' in S)
+                        or (k in ARM_END_SLOTS and arms)],
            'load': info}
 
-    def one(slot_key, mm, extra, garment=None, hands=None, geom=None):
+    def one(slot_key, mm, extra, garment=None, hands=None, geom=None, parts=None, skin_only=False, knee=None):
         """Build the layer `slot_key` of `mm` on the game parts of slot `geom` (default: the same key; the hand-fitted gloves use lower_arm's, the
-        foot-fitted boots lower_leg's)."""
+        foot-fitted boots lower_leg's), or on exactly `parts` (an outfit layer without the arm ends, a generated arm end)."""
         t1 = time.monotonic()
         geom = geom or slot_key
-        slot = S[geom] if not hands else [p for p in S[geom] if p not in hand_parts]   # a mirrored outfit ends at the wrist / elbow rings
-        lay, U1, notes = build_layer(mm, slot, body, gd, garment)
-        if lay is None:
-            res['skipped'][slot_key] = notes['skipped']
-            return False
+        slot = parts if parts is not None else S[geom] if not hands else [p for p in S[geom] if p not in hand_parts]   # a mirrored outfit ends at the wrist / elbow rings
+        lay, U1, notes = build_layer(mm, slot, body, gd, garment, skin_only=skin_only)
+        if lay is None or not len(lay.F):                             # nothing in the slot (a generated arm end under a long sleeve that went
+            res['skipped'][slot_key] = notes.get('skipped') or 'no faces'   # with the outfit, 2026-12-03): skipped like any empty slot, never an
+            return False                                              # empty GLB (build check: 'glb buffer length 0')
         if hands:
             lay, U1, notes['hands'] = join_hands(lay, U1, hands, gd)
             res['mirror']['hands'][slot_key] = notes['hands']
@@ -2574,6 +2894,16 @@ def module_layers(mod, lod, out_dir, mirror=None):
         else:                                                         # the Amount's curve over the rest (1 - w), the Shoulders' over the region (w);
             notes['inside'] = inside_curve(lay, U1, body, gd, weight=1 - split)            # both along a = b (base + t D), see DESIGN_PHASE3 L
             notes['inside_shoulders'] = inside_curve(lay, U1, body, gd, weight=split)
+        # the radial morphs of the armour gloves / boots (user 2026-12-05, limb_morphs.py): {} for every other layer
+        import limb_morphs
+        morphs = {}
+        if limb_morphs.wants(module, slot_key):
+            morphs, mnotes = limb_morphs.slot_morphs(module, slot_key, lay, U1, body, gd, race, rings_of(out_body(body, gd), slot, gd))
+            notes.update(mnotes)
+        if knee:                                                      # the Knee size morph of a plate set with knee cops (`knee` = knee_cop_prepare)
+            kmorph, mnotes = limb_morphs.knee_cop_morph(lay, U1, gd, rings_of(out_body(body, gd), slot, gd), knee)
+            morphs = {**morphs, **kmorph}
+            notes.update(mnotes)
         if BACKFACE_FIX:                                              # last (after the inside curve: backing faces are not garment to count there)
             import backfaces
             try:
@@ -2591,10 +2921,21 @@ def module_layers(mod, lod, out_dir, mirror=None):
                 D = np.asarray(U1, np.float64) - lay.V
                 notes['shoulders']['folds']['final_extremes'] = {tag: int(_split_turned_at(lay.V, lay.F, D, split, a, b).sum())
                                                                  for tag, (a, b) in (('a1_b0', (1., 0.)), ('a0_b1', (0., 1.)))}
+        if not len(lay.F):                                            # emptied by a later step: same rule
+            res['skipped'][slot_key] = 'no faces'
+            return False
+        targets = {}
+        for name, G in morphs.items():                                # a backing vertex moves with the vertex it backs
+            if len(G) != len(lay.V):
+                src = getattr(lay, 'vsrc', None)
+                if src is None or len(src) != len(lay.V):
+                    raise RuntimeError(f'{slot_key}: the {name} morph does not match the layer after the back-face pass')
+                G = G[src]
+            targets[name] = np.asarray(lay.V, np.float64) + G
         write_layer(race, slot_key, s, lay, U1, {'kind': module, 'module': rel, 'notes': notes, 'load': info, **extra,
                                                  'warnings': notes['amount'].get('warnings', []),
                                                  'seconds': round(time.monotonic() - t0, 1), 'slot_seconds': round(time.monotonic() - t1, 1)}, gd,
-                    split=split)
+                    split=split, **({'extra': targets} if targets else {}))
         res['slots'][slot_key] = _slot_metrics(lay, notes)
         return True
 
@@ -2624,9 +2965,27 @@ def module_layers(mod, lod, out_dir, mirror=None):
                     (OUT_DIR / f).unlink(missing_ok=True)
 
     if module == 'outfit':
+        if gd.ARM_FIT:
+            # the generated arms onto the game arms (user 2026-12-03; geodiv.fit_outfit_arms): before anything is cut, so every outfit layer, the arm
+            # ends, the shoes' evidence and a mirrored unit's hands all see the fitted arms
+            try:
+                res['arm_fit'] = gd.fit_outfit_arms(m, body, rig_heads(race, gd))
+            except Exception as error:  # noqa: BLE001  (the outfit is still built, with the arms as aligned)
+                res['arm_fit'] = {'status': 'skipped', 'reason': f'{type(error).__name__}: {error}'[:300]}
+                res.setdefault('warnings', []).append(f"arms not fitted: {res['arm_fit']['reason']}")
+            info['arm_fit'] = res['arm_fit']
         mo = m                                                        # what the outfit layers are cut from
         ml = None                                                     # the module reflected: the left shoe and the left hand come from it
         hands, hand_garment, hand_parts = None, None, set()
+        arm_code, body_parts = None, None                             # the hand joins (user 2026-12-03): the arm-end garment, the outfit's parts without the arm ends
+        if arms:
+            arm_code, info['arm_garment'] = arm_garment(m, body, gd)
+            cut = {p for s_ in arms.values() for ids in s_ for p in ids}
+            body_parts = {k: [p for p in S[k] if p not in cut] for k in ('outfit', ABOVE['knee'], ABOVE['ankle']) if k in S}
+            pick = pick_hands(ev_h := hand_evidence(m, body, gd))
+            res['hands'] = {'active': True, **(pick or {'join': 'wrist', 'reason': 'no evidence'}), 'evidence': ev_h}
+        elif module == 'outfit' and HAND_JOINS:
+            res['hands'] = {'active': False, 'reason': 'a mirrored unit: its Mirror hand join applies' if mirror else 'the game body has no arms with hands'}
         if mirror:
             mo, notes = mirror_module(m, body, race, gd, mirror)
             join = outfit_mirror.hand_join_of(mirror)                 # Left: wrist | elbow | mirrored; Right: None (the plain half + reflection)
@@ -2646,7 +3005,10 @@ def module_layers(mod, lod, out_dir, mirror=None):
                 else:
                     res.setdefault('warnings', []).append(f"mirror: the hands were not cut at the {join} rings ({problem}): the {mirror['side']} half's own hands are kept")
                     res['mirror']['hands_problem'] = problem
-        one('outfit', mo, {}, hands=hands)
+        if arms:                                                      # the whole outfit's garment as before, without the arm-end pieces
+            one('outfit', m, {}, gd.kept_garment(m, S['outfit'], None, body)[0] & (arm_code == 0), parts=body_parts['outfit'])
+        else:
+            one('outfit', mo, {}, hands=hands)
         joins = [jn for jn in JOINS if ABOVE[jn] in S]
         if joins:                                                     # separate shoes (user 2026-11-28); a body without legs has none
             ml = ml if ml is not None else gd.mirror_mesh(m, gd.fl.mirror_plane(race, body)[0], body)
@@ -2662,13 +3024,32 @@ def module_layers(mod, lod, out_dir, mirror=None):
                     # layer as before). The shoes below stay the unmirrored right leg's (user 2026-11-29)
                     side_o, info['shoes'][f'{join}_mirrored'] = join_garment(mo, body, gd, join)
                     one(ABOVE[join], mo, {'join': join}, (side_o == 0) & ~hand_garment if hands else side_o == 0, hands=hands)
+                elif arms:
+                    one(ABOVE[join], m, {'join': join}, (side == 0) & (arm_code == 0), parts=body_parts[ABOVE[join]])
                 else:
                     one(ABOVE[join], m, {'join': join}, side == 0)
                 shoes(join, side)
+        if arms:
+            # the generated arm ends (user 2026-12-03): each side from its own side, each slot on its own (optional; a long sleeve can leave a
+            # forearm with nothing of its own: skipped). A slot the layer code cannot build is dropped with a warning: the app shows the game piece
+            for k, sd in enumerate('rl'):
+                fore, hand = arms[sd]
+                for key, parts, c in ((FOREARM_GEN[k], fore, 1 + k), (HAND_GEN[k], hand, 3 + k)):
+                    try:
+                        one(key, m, {'arm_end': True}, arm_code == c, parts=list(parts), skin_only=True)
+                    except Exception as error:  # noqa: BLE001  (optional layers: reported, never the reason an outfit is not built)
+                        problem = f'not built: {type(error).__name__}: {error}'[:300]
+                        res['slots'].pop(key, None)
+                        res['skipped'][key] = problem
+                        res.setdefault('warnings', []).append(f'{key} {problem}')
+                        for f in (f'{key}.glb', f'{key}.json', f'scenes/{key}__a0.npz', f'scenes/{key}__a100.npz'):
+                            (OUT_DIR / f).unlink(missing_ok=True)
+            res['hands']['pieces'] = {key: ('built' if key in res['slots'] else res['skipped'].get(key, 'not built')) for key in ARM_END_SLOTS}
     elif module == 'body_armor':
         if LEG_CENTRE:
             info['legs_centred'] = centre_legs(m, body, gd)
-        one('torso', m, {})
+        import limb_morphs                                            # (after the leg centring: the positions the layer is cut from)
+        one('torso', m, {}, knee=limb_morphs.knee_cop_prepare(m, gd, race))
     elif module == 'right_gauntlet_boot':
         if gd.CENTRE_LIMBS:
             info['centred_on_game_limbs'] = gd.centre_limb_pieces(m, body, 'r')

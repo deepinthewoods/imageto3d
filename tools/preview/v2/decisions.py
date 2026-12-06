@@ -43,6 +43,8 @@ MIRROR_SIDES = ('left', 'right')
 MIRROR_HAND_JOINS = ('mirrored', 'elbow')            # the hand joins a stored choice carries (Left only; the default wrist is no key: user 2026-11-29)
 SHOE_JOINS = ('knee', 'ankle')                         # where an outfit's shoes join it (tools/layers/layers.py JOINS; user 2026-11-28)
 SHOE_SOURCE = re.compile(r'^(?:own|bare|set:[A-Za-z0-9][A-Za-z0-9_.-]*)$')   # this set's shoes, barefoot, or another outfit's shoes
+HAND_JOINS = ('wrist', 'elbow')                        # where an outfit's arm ends join it (tools/layers/layers.py ARM_END_SLOTS; user 2026-12-03)
+HAND_CHOICE_JOINS = ('auto',) + HAND_JOINS             # a SAVED hands choice may leave the join to the builder's pick ('auto')
 now = guard.now
 
 
@@ -57,11 +59,15 @@ def set_lock(root: Path, set_name: str) -> guard.OsLock:
 
 def defaults(set_name: str) -> dict:
     return {'schema': SCHEMA, 'set': set_name, 'rev': 0, 'dropped': {}, 'lod_approval': None, 'amount': {}, 'shoes': {}, 'hand_fit': {}, 'foot_fit': {},
-            'aligned_approval': None, 'history': []}
+            'hands': {}, 'aligned_approval': None, 'history': []}
 
 
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+LIMB_GROUPS = ('gloves', 'boots')      # an armour set's two limb Amount groups (user 2026-12-05) ...
+LEGACY_LIMBS = 'limbs'                 # ... and the one group both had before: still read (catalog.saved_amount), never written again
 
 
 def _amount_problem(where: str, amount: object) -> str | None:
@@ -93,6 +99,30 @@ def _shoes_problem(where: str, shoes: object) -> str | None:
         return f'{where} is not an object'
     for race, choice in shoes.items():
         problem = 'is not a race' if not isinstance(race, str) else shoe_choice_problem(choice)
+        if problem:
+            return f'{where}.{race} {problem}'
+    return None
+
+
+def hand_choice_problem(choice: object, joins: tuple = HAND_CHOICE_JOINS) -> str | None:
+    """Why `choice` is not a hands choice `{"join": "auto" | "wrist" | "elbow", "game": true | false}` (None = it is one; `joins` = the joins
+    allowed: a frozen approval names the shown one, wrist or elbow)."""
+    if not isinstance(choice, dict) or sorted(choice) != ['game', 'join']:
+        return 'is not {join, game}'
+    if choice['join'] not in joins:
+        return f'join {choice["join"]!r} is not one of {", ".join(joins)}'
+    if not isinstance(choice['game'], bool):
+        return 'game is not true or false'
+    return None
+
+
+def _hands_problem(where: str, hands: object, joins: tuple = HAND_CHOICE_JOINS) -> str | None:
+    """`hands` = {race: hands choice} (the per-race Hands box of an outfit set in Aligned, user 2026-12-03; an absent race = the default:
+    Game hands on, the builder's join)."""
+    if not isinstance(hands, dict):
+        return f'{where} is not an object'
+    for race, choice in hands.items():
+        problem = 'is not a race' if not isinstance(race, str) else hand_choice_problem(choice, joins)
         if problem:
             return f'{where}.{race} {problem}'
     return None
@@ -159,7 +189,7 @@ def validate(raw: object) -> str | None:
     rev = raw.get('rev', 0)
     if not _is_int(rev) or rev < 0:
         return f'invalid rev {rev!r}'
-    for key, kind in (('dropped', dict), ('amount', dict), ('shoes', dict), ('hand_fit', dict), ('foot_fit', dict), ('history', list)):
+    for key, kind in (('dropped', dict), ('amount', dict), ('shoes', dict), ('hand_fit', dict), ('foot_fit', dict), ('hands', dict), ('history', list)):
         if key in raw and not isinstance(raw[key], kind):
             return f'{key} is not a {kind.__name__}'
     for key in ('lod_approval', 'aligned_approval'):
@@ -181,6 +211,10 @@ def validate(raw: object) -> str | None:
             problem = _fit_problem(key, raw[key])
             if problem:
                 return problem
+    if 'hands' in raw:
+        problem = _hands_problem('hands', raw['hands'])
+        if problem:
+            return problem
     lod = raw.get('lod_approval')
     if lod is not None:
         problem = _units_problem('lod_approval', lod.get('units'), {'job': True, 'lod': True, 'glb_sha256': False})
@@ -209,6 +243,10 @@ def validate(raw: object) -> str | None:
                 problem = _fit_problem(f'aligned_approval.{key}', aligned[key])
                 if problem:
                     return problem
+        if aligned.get('hands') is not None:
+            problem = _hands_problem('aligned_approval.hands', aligned['hands'], HAND_JOINS)
+            if problem:
+                return problem
         bare = aligned.get('bare')
         if bare is not None and (not isinstance(bare, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in bare.items())):
             return 'aligned_approval.bare is not a {race: build id} map'
@@ -550,6 +588,8 @@ def approve_aligned(root: Path, set_name: str, rev: object, aligned: dict, amoun
         merged = {race: dict(groups) for race, groups in data['amount'].items() if isinstance(groups, dict)}
         for race, groups in amount.items():
             merged.setdefault(race, {}).update(groups)
+            if any(g in groups for g in LIMB_GROUPS):                # the approval saved the split values: the `limbs` one from before is spent
+                merged[race].pop(LEGACY_LIMBS, None)
         data['amount'] = merged
         if shoes:
             data['shoes'] = {r: dict(c) for r, c in data['shoes'].items() if isinstance(c, dict)} | {r: dict(c) for r, c in shoes.items()}
@@ -566,22 +606,53 @@ def approve_aligned(root: Path, set_name: str, rev: object, aligned: dict, amoun
 
 def set_amount(root: Path, set_name: str, rev: object, race: str, group: str, value: int | None) -> dict:
     """Save one Amount (0..100) of a race; `value` None deletes the saved one (back to the automatic Amount, user 2026-12-02). The same value
-    (None: nothing saved) writes nothing (the rev stays). Returns the decisions."""
+    (None: nothing saved) writes nothing (the rev stays). Returns the decisions.
+    `gloves` / `boots` (user 2026-12-05: one Amount each; `limbs` for both before): a race that still has a `limbs` value from before the
+    split gets it written as the OTHER group's value (unless that has one) and `limbs` removed, so saving or resetting one of the two never
+    moves the other."""
     with set_lock(root, set_name):
         guard.check_recovering(root, set_name)
         data = load(root, set_name)
         check_rev(data, rev)
         groups = data['amount'].get(race)
-        if (groups.get(group) if isinstance(groups, dict) else None) == value:
+        legacy = groups.get(LEGACY_LIMBS) if isinstance(groups, dict) and group in LIMB_GROUPS else None
+        if (groups.get(group) if isinstance(groups, dict) else None) == value and legacy is None:
             return data
         data['amount'] = {r: dict(g) for r, g in data['amount'].items() if isinstance(g, dict)}
+        if legacy is not None:
+            other = LIMB_GROUPS[1 - LIMB_GROUPS.index(group)]
+            data['amount'][race].setdefault(other, legacy)
+            del data['amount'][race][LEGACY_LIMBS]
         if value is None:
-            del data['amount'][race][group]
+            data['amount'][race].pop(group, None)
             if not data['amount'][race]:
                 del data['amount'][race]
         else:
             data['amount'].setdefault(race, {})[group] = value
         data = bumped(data, 'amount', {'race': race, 'group': group, 'value': value})
+        guard.write_atomic(path_of(root, set_name), dump(data))
+        return data
+
+
+def set_hands(root: Path, set_name: str, rev: object, race: str, choice: dict | None) -> dict:
+    """Save the hands choice of a race ({join: auto | wrist | elbow, game: bool}; None = back to the default: Game hands on, the builder's join;
+    user 2026-12-03). The same value writes nothing (the rev stays). Returns the decisions."""
+    if choice is not None:
+        problem = hand_choice_problem(choice)
+        if problem:
+            raise ValueError(f'hands {problem}')
+    with set_lock(root, set_name):
+        guard.check_recovering(root, set_name)
+        data = load(root, set_name)
+        check_rev(data, rev)
+        if data['hands'].get(race) == choice:
+            return data
+        data['hands'] = {r: dict(c) for r, c in data['hands'].items() if isinstance(c, dict)}
+        if choice is None:
+            del data['hands'][race]
+        else:
+            data['hands'][race] = dict(choice)
+        data = bumped(data, 'hands', {'race': race, 'choice': choice})
         guard.write_atomic(path_of(root, set_name), dump(data))
         return data
 

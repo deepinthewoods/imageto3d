@@ -20,6 +20,9 @@ import math
 AUTO_DEPTH_MM = 10          # garment counts as "inside" when it is more than this deep inside the game body (must be a recorded depth)
 AUTO_SHARE = 0.08           # ... and the auto Amount is the smallest one with at most this share of the garment inside (above the floor)
 ROUND_TO = 5                # the auto Amount is rounded up to a multiple of this (the curve's own step is 5 already)
+BOOT_TOPS_DEPTH_MM = 2      # the Boot tops slider (user 2026-12-05, DESIGN_PHASE3.md S): its automatic value is the same rule on the curve of the
+                            # boot shaft above the knee along the slider's weight (build.json metrics.boot_top[slot].inside), but at this depth:
+                            # there the thigh showing through at all is the fault (must be one of limb_morphs.CURVE_DEPTHS_MM)
 FROM_FLOOR = True           # count the share ABOVE the curve's own minimum: garment the Amount never moves out (slab inner walls, garment the
                             # morph keeps hidden inside the body, the taper at the rings) does not push the Amount to 100
 

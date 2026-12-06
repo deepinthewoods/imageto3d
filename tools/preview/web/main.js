@@ -1,5 +1,8 @@
 // Entry point: header, tabs, grid, filters, and the router that opens the right modal view for a card.
 //   #<tab>             selects a tab;  #<tab>/<card id>  opens that card's modal (back button closes it).
+//   #<tab>/<card id>?race=<race>&module=<module>&paint=1   opens it with a handoff for the dialog (`host.open` = {race, module, paint}):
+//   the 3D modal starts on that race (module) in Paint mode (user 2026-12-04: Aligned's Back to 3D opens the set there). The dialog's own
+//   hash has no parameters (a reload opens it plainly).
 import { onConflict } from './api.js';
 import { state, refresh, startPolling, subscribe } from './state.js';
 import { TAB_NAMES, isPlaceholder, isPage, PLACEHOLDERS, renderTabs, GROUPS } from './tabs.js';
@@ -15,6 +18,7 @@ import { showModel3d } from './model3d.js';
 import { showAligned, showCompleted } from './aligned.js';
 import { mountMix } from './mix.js';
 import { mountQueue } from './queue.js';
+import { mountReleaseAll } from './release_all.js';
 import { saveStashedPaint } from './paint_stash.js';
 import { showMonster3d } from './monster3d.js';
 import { showReview } from './review.js';
@@ -32,7 +36,9 @@ let lastIndex = 0;           // its position, for when it leaves the list
 let pushed = false;          // a history entry belongs to the open modal
 let replaceNext = false;     // the next openCard reuses the current history entry (deep link on load)
 let filterUi = null;
+let releaseAll = null;          // the Approved tab's "Release all views-only" button
 let page = null;               // {tab, unmount} of the mounted Mix / Queue page
+let handoff = null;            // {tab, id, card}: host.openIn's card, for when the refreshed tab does not list it (yet)
 
 const isMonster = card => card.type === 'monster' || card.kind === 'monster';
 const visible = tab => sortCards(tab, applyFilters(state.tabs[tab] || []));      // (also the modal's < > order)
@@ -89,6 +95,7 @@ function render() {
   renderTabs(active, counts, selectTab);
   filterUi?.setRaces(state.races);
   filterUi?.setTab(active);
+  releaseAll?.update(active, state.tabs.approved || []);
   statusLine();
   const grid = $('grid');
   const placeholder = $('placeholder');
@@ -160,7 +167,8 @@ function updateHash(card) {
   replaceNext = false;
 }
 
-function openCard(card) {
+/** Open `card` in the active tab's dialog; `open` = the dialog handoff ({race, module, paint}, see the header), or null. */
+function openCard(card, open = null) {
   const mine = ++token;
   const tab = active;
   shownId = card.id;
@@ -184,11 +192,17 @@ function openCard(card) {
     tab,
     card,
     modal,
+    open,
     isCurrent: () => token === mine && isModalOpen(),
     go,
-    /** Switch to another tab and open this set there (after a verb moved it, or the builds finished). */
-    openIn(target) {
-      refresh().catch(() => {}).finally(() => { location.hash = `#${target}/${encodeURIComponent(card.id)}`; });
+    /**
+     * Switch to another tab and open this set there (after a verb moved it, or the builds finished). `open` = the handoff for that dialog
+     * ({race, module, paint}: Aligned's Back to 3D opens the 3D modal on its race in Paint mode). The tab is read again first, so the
+     * card is there; if it still is not listed, this card is opened in that tab anyway.
+     */
+    openIn(target, open = null) {
+      handoff = { tab: target, id: card.id, card: { ...card, stage: target } };
+      refresh().catch(() => {}).finally(() => { location.hash = cardHash(target, card.id, open); });
     },
     /** Run a verb for the card in the modal and move on to the neighbour at once (the action runs in the background). */
     actAndAdvance(target, verb, options = {}) {
@@ -225,13 +239,36 @@ window.addEventListener('popstate', () => {
   if (isModalOpen()) { pushed = false; token++; closeModal({ silent: true }); }
   const hash = parseHash();
   if (hash.tab && hash.tab !== active) { active = hash.tab; render(); }
-  const card = hash.id && (state.tabs[active] || []).find(c => c.id === hash.id);
-  if (card) { pushed = true; openCard(card); }
+  const card = cardFor(hash);
+  if (card) { pushed = true; openCard(card, hash.open); }
 });
 
+/** The card a hash names in the active tab (or host.openIn's own card when the tab does not list it). */
+function cardFor(hash) {
+  const listed = hash.id && (state.tabs[active] || []).find(c => c.id === hash.id);
+  const own = handoff && handoff.tab === active && handoff.id === hash.id ? handoff.card : null;
+  if (hash.id && handoff?.id === hash.id) handoff = null;
+  return listed || own || null;
+}
+
+/** `#<tab>/<encoded id>[?race=..&module=..&paint=1]` (the encoded id never holds a literal `?`). */
+function cardHash(tab, id, open = null) {
+  const params = new URLSearchParams();
+  if (open?.race) params.set('race', open.race);
+  if (open?.module) params.set('module', open.module);
+  if (open?.paint) params.set('paint', '1');
+  const query = params.toString();
+  return `#${tab}/${encodeURIComponent(id)}${query ? `?${query}` : ''}`;
+}
+
 function parseHash() {
-  const [tab, ...rest] = decodeURIComponent(location.hash.slice(1)).split('/');
-  return { tab: TABS.includes(tab) ? tab : null, id: rest.length ? rest.join('/') : null };
+  const raw = location.hash.slice(1);
+  const q = raw.indexOf('?');
+  const params = new URLSearchParams(q >= 0 ? raw.slice(q + 1) : '');
+  const [tab, ...rest] = decodeURIComponent(q >= 0 ? raw.slice(0, q) : raw).split('/');
+  const open = params.has('race') || params.has('module') || params.has('paint')
+    ? { race: params.get('race'), module: params.get('module'), paint: params.get('paint') === '1' } : null;
+  return { tab: TABS.includes(tab) ? tab : null, id: rest.length ? rest.join('/') : null, open };
 }
 
 // ---- start ------------------------------------------------------------------------------------------------------
@@ -239,6 +276,7 @@ function init() {
   applyBase();
   initModal();
   filterUi = mountFilters($('filters'), render);
+  releaseAll = mountReleaseAll($('filters'));
   $('size-down').onclick = () => stepSize(-1);
   $('size-up').onclick = () => stepSize(1);
   $('base-toggle').onclick = cycleBase;
@@ -261,7 +299,7 @@ function init() {
     await saveStashedPaint().catch(() => {});    // paint whose save failed earlier (e.g. an app restart) is saved first, then the card opens
     if (!hash.id) return;
     const card = (state.tabs[active] || []).find(c => c.id === hash.id);
-    if (card) { replaceNext = true; openCard(card); }
+    if (card) { replaceNext = true; openCard(card, hash.open); }
   }).catch(error => toast(error.message)).finally(startPolling);
 }
 

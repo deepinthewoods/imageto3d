@@ -34,6 +34,26 @@ these labels; this module is named paint_labels so it does not shadow that one o
   2 forearm_stretch.r, 3 hand.l, 4 forearm_stretch.l, 0 anything else (null without the colours npz / numpy: the hands then stay the chosen
   side's in the preview). The client takes the hands from the right by these codes (1 shown whole and reflected, 3 not shown, with Left;
   user 2026-11-29); 2 and 4 are no longer read.
+* KNIFE CUTS (user request 2026-12-04; tools/tripo_pipeline/mesh_cuts.py is the one implementation, label_edits.py has the file contract):
+  the painter's Knife adds edges across faces so a colour border can follow the line the user wants. The cut ops are saved in the SAME
+  file: `"schema": 2`, `"cuts": {"version": 2, "ops": [{"a": <end>, "b": <end>, "normal"}, ...], "faces": <effective triangles>,
+  "mesh_sha256"}` (an <end> is a vertex `{"face", "corner"}` or a point on an edge `{"face", "edge", "t"}`: never inside a triangle, user
+  2026-12-04; ops of version 1, `{"face", "bary"}`, are still applied as they were), `"source_face_count"` (the GLB's triangles) and `"face_count"` = the EFFECTIVE count; `faces` / `marks` / `lips`
+  then index the effective mesh (the first piece of a cut face keeps its index, the others are appended; a piece's own role is its parent's).
+  A file without cuts is the schema 1 file above, byte for byte the old contract. The LOD GLB is never rewritten.
+    POST /api/v2/cut_mesh {id, race, module, lod, job?, source_sha256?, cuts: [ops]}  -> the effective mesh of those ops, nothing is written
+      (allowed on a read-only server): {faces, source_faces, mesh_sha256, version, parent / origin (base64 int32 per face: the GLB face, the
+      face it was split from), edge_flags (base64 uint8, bit k = edge k -> k+1 was made by a cut), positions (base64 float32, faces x 9, the
+      GLB's world coordinates)}. A cut that cannot be made is a 400 with the reason.
+    POST /api/v2/label_edits with `cuts: [ops]` saves them with the edits (`[]` removes them); the face indices are checked against the
+      effective mesh. A save WITHOUT the `cuts` key on a file that has cuts (painted on the current GLB) is refused (409 `cuts`): a writer that
+      addresses the GLB's own faces (the label review scripts) can neither wipe the cuts nor mis-index the paint.
+    GET returns `faces` / `primitives` of the GLB as before, plus `effective_faces` and `knife` = {version, available, reason}.
+* REMOVE (user request 2026-12-05; tools/tripo_pipeline/mesh_remove.py is the one implementation, label_edits.py has the contract): the
+  pseudo-role `remove` (REMOVE) may be painted on any face like a role (`"faces": {"<i>": "remove"}`, cut meshes included). It is not a
+  material and not in `roles` (the assignable palette roles every automatic writer picks from: the label review, Clean hems and the lips never
+  propose it); GET names it as `remove_role` and gives its swatch in `colors`. The painted faces are deleted from the unit's mesh in the
+  post-select shadow and every hole is closed there; the LOD GLB is never rewritten and the painter only hides them ("Hide removed").
 * A write is refused (409) when the GLB changed since the client loaded it (sha256), when the file changed since the client read it
   (`base_updated_at`), when the conversion is not the displayed one, or when the set is approved (locked). The previous file is kept under
   `label_edits/history/` before every overwrite; the write itself is atomic.
@@ -55,6 +75,12 @@ import guard
 import serve
 
 SCHEMA = 1
+SCHEMA_CUTS = 2             # a file with knife cuts (tools/tripo_pipeline/label_edits.SCHEMA_CUTS)
+REMOVE = 'remove'           # the pseudo-role of faces to delete from the mesh (tools/tripo_pipeline/label_edits.REMOVE): the user's paint only
+REMOVE_HEX = '#2B2B2B'      # its swatch: dark grey, clearly not a garment colour
+CUT_CACHE_SIZE = 24         # effective meshes kept (every commit of the painter asks for the ops so far + one)
+_CUT_LOCK = threading.Lock()
+_CUT_CACHE: dict[tuple[str, str], object] = {}
 FACE_INDEX = 'glb_draw_order'
 POST_LIMIT = 8 * 1024 * 1024
 _LOCK = threading.Lock()
@@ -70,6 +96,11 @@ _READ_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 class GlbChanged(guard.Conflict):
     """The GLB the edits were painted on is not the one on disk any more."""
     code = 'glb'
+
+
+class CutsPresent(guard.Conflict):
+    """The saved edits have knife cuts (their face numbers are the effective mesh's) and the write does not say which cuts it was made on."""
+    code = 'cuts'
 
 
 # ------------------------------------------------------------------------------------------------------------------ glb
@@ -144,6 +175,125 @@ def palette_of(reduced: Path, lod: str, gltf: dict) -> tuple[list[str], dict[str
         if 'base' in names:
             names.remove('base')
         return ['base'] + names, colors
+
+
+# ---------------------------------------------------------------------------------------------------------------- knife
+
+def cut_ops(rec: object) -> list:
+    """The knife cut ops of an edits record ([] without)."""
+    cuts = rec.get('cuts') if isinstance(rec, dict) else None
+    ops = cuts.get('ops') if isinstance(cuts, dict) else None
+    return ops if isinstance(ops, list) else []
+
+
+def traversal_order(gltf: dict) -> list[tuple[int, int]]:
+    """(mesh, primitive) in the order body_fit.Glb numbers the faces (scene nodes depth first): the pipeline's readers of the edits."""
+    nodes = gltf.get('nodes') or []
+    scenes = gltf.get('scenes') or []
+    roots = scenes[gltf.get('scene', 0)].get('nodes', []) if scenes else list(range(len(nodes)))
+    out: list[tuple[int, int]] = []
+
+    def visit(i: int, depth: int) -> None:
+        node = nodes[i]
+        if 'mesh' in node:
+            out.extend((node['mesh'], k) for k in range(len(gltf['meshes'][node['mesh']].get('primitives') or [])))
+        if depth < 64:
+            for child in node.get('children', []):
+                visit(child, depth + 1)
+    for r in roots:
+        visit(r, 0)
+    return out
+
+
+def knife_info(gltf: dict, prims: list[dict]) -> dict:
+    """{version, available, reason}: the Knife needs the pipeline's mesh code (numpy) and a GLB whose FILE order is the order the pipeline
+    reads it in (always so for the reduction's one-mesh LODs)."""
+    try:
+        import mesh_cuts
+        version = mesh_cuts.VERSION
+    except ImportError as exc:
+        return {'version': None, 'available': False, 'reason': f'the cut code is not available ({exc})'}
+    try:
+        same = traversal_order(gltf) == [(p['mesh'], p['primitive']) for p in prims]
+    except (KeyError, IndexError, TypeError, AttributeError):
+        same = False
+    return {'version': version, 'available': same, 'reason': None if same else 'the GLB has several nodes / meshes in another order than its file'}
+
+
+def effective_mesh(glb: Path, sha: str, ops: object):
+    """The mesh_cuts.CutMesh of `glb` (sha256 `sha`) after `ops`, cached; the ops before the last one are usually cached already (the painter
+    adds one cut at a time), so a commit applies one op. mesh_cuts.CutError (a ValueError: 400) names the op that cannot be applied."""
+    import mesh_cuts
+    ops = mesh_cuts.clean_ops(ops)
+
+    def key_of(count: int) -> tuple[str, str]:
+        text = json.dumps(ops[:count], sort_keys=True, separators=(',', ':'))
+        return sha, hashlib.sha256(text.encode()).hexdigest()
+
+    def cached(key):
+        with _CUT_LOCK:
+            hit = _CUT_CACHE.pop(key, None)
+            if hit is not None:
+                _CUT_CACHE[key] = hit                              # (most recently used last)
+            return hit
+
+    def keep(key, mesh) -> None:
+        with _CUT_LOCK:
+            _CUT_CACHE[key] = mesh
+            while len(_CUT_CACHE) > CUT_CACHE_SIZE:
+                _CUT_CACHE.pop(next(iter(_CUT_CACHE)))
+
+    mesh = cached(key_of(len(ops)))
+    if mesh is not None:
+        return mesh
+    start = len(ops)
+    while start > 0 and mesh is None:
+        start -= 1
+        mesh = cached(key_of(start))
+    if mesh is None:
+        import body_fit
+        import label_edits as pipeline_edits
+        tri, _normals = pipeline_edits.glb_triangles(body_fit.Glb(glb))
+        mesh = mesh_cuts.CutMesh(tri)
+        keep(key_of(0), mesh)
+        start = 0
+    for k in range(start, len(ops)):
+        mesh = mesh.copy()                                         # cached meshes are never changed
+        try:
+            mesh.cut(ops[k])
+        except mesh_cuts.CutError as error:
+            raise mesh_cuts.CutError(f'cut {k + 1}: {error}') from None
+        keep(key_of(k + 1), mesh)
+    return mesh
+
+
+def _b64(array, dtype: str) -> str:
+    import numpy as np
+    return base64.b64encode(np.ascontiguousarray(array, dtype).tobytes()).decode('ascii')
+
+
+def cut_mesh(root: Path, data: object) -> dict:
+    """POST /api/v2/cut_mesh: the effective mesh of the unit's LOD after `cuts` (module doc, KNIFE CUTS). Computes only; nothing is written."""
+    if not isinstance(data, dict):
+        raise ValueError('body must be an object')
+    _info, unit, module_dir, lod = _unit(root, data, fresh='read')
+    if data.get('job') not in (None, unit['job']):
+        raise guard.JobMismatch(f'{unit["race"]}/{unit["module"]}: the conversion changed ({data.get("job")!r} displayed, {unit["job"]!r} now); reload')
+    glb = module_dir / 'reduced' / f'lod_error_{lod}.glb'
+    if not glb.is_file():
+        raise catalog.NotFound(f'{glb.name} missing')
+    sha = sha256_of(glb)
+    if data.get('source_sha256') not in (None, sha):
+        raise GlbChanged(f'{glb.name} changed since it was loaded (sha256 {str(data.get("source_sha256"))[:12]} shown, {sha[:12]} now); reload')
+    gltf = glb_json(glb)
+    knife = knife_info(gltf, primitives(gltf))
+    if not knife['available']:
+        raise ValueError(f'this LOD cannot be cut: {knife["reason"]}')
+    import mesh_cuts
+    mesh = effective_mesh(glb, sha, data.get('cuts'))
+    return {'ok': True, 'version': mesh_cuts.VERSION, 'source_sha256': sha, 'source_faces': int(mesh.n0), 'faces': int(len(mesh.F)), 'cuts': int(mesh.ops),
+            'mesh_sha256': mesh.sha256(), 'parent': _b64(mesh.parent, '<i4'), 'origin': _b64(mesh.origin, '<i4'),
+            'edge_flags': _b64(mesh.edge_flags(), 'u1'), 'positions': _b64(mesh.tri, '<f4')}
 
 
 # --------------------------------------------------------------------------------------------------------------- mirror
@@ -280,7 +430,7 @@ def summary(module_dir: Path) -> dict:
             out[lod] = {'error': rec['error']}
             continue
         out[lod] = {'faces': len(rec.get('faces') or {}), 'marks': len(rec.get('marks') or []), 'updated_at': rec.get('updated_at'),
-                    'source_sha256': rec.get('source_sha256')}
+                    'source_sha256': rec.get('source_sha256'), 'cuts': len(cut_ops(rec))}
     return out
 
 
@@ -298,9 +448,14 @@ def get(root: Path, query: dict) -> dict:
     sha = sha256_of(glb)
     rec = read_edits(edits_path(module_dir, lod))
     stale = bool(rec and 'error' not in rec and rec.get('source_sha256') != sha)
+    faces = sum(p['faces'] for p in prims)
+    cuts = rec.get('cuts') if rec and 'error' not in rec and not stale and cut_ops(rec) else None
+    effective = cuts.get('faces') if isinstance(cuts, dict) and isinstance(cuts.get('faces'), int) else faces
     return {'ok': True, 'set': info['name'], 'race': unit['race'], 'module': unit['module'], 'job': unit['job'], 'lod': lod,
-            'source_glb': f'reduced/{glb.name}', 'source_sha256': sha, 'faces': sum(p['faces'] for p in prims), 'primitives': prims,
-            'roles': roles, 'colors': colors, 'locked': bool(info.get('locked')), 'face_index': FACE_INDEX,
+            'source_glb': f'reduced/{glb.name}', 'source_sha256': sha, 'faces': faces, 'primitives': prims,
+            'effective_faces': effective, 'knife': knife_info(gltf, prims),
+            'roles': roles, 'colors': {**colors, REMOVE: REMOVE_HEX}, 'remove_role': REMOVE, 'locked': bool(info.get('locked')),
+            'face_index': FACE_INDEX,
             'mirror': unit.get('mirror'), 'mirror_info': mirror_info(module_dir, lod, sum(p['faces'] for p in prims)),
             'edits': rec, 'stale': stale, 'path': edits_path(module_dir, lod).relative_to(root).as_posix()}
 
@@ -382,11 +537,28 @@ def save(root: Path, data: object) -> dict:
     if not glb.is_file():
         raise catalog.NotFound(f'{glb.name} missing')
     gltf = glb_json(glb)
-    n = sum(p['faces'] for p in primitives(gltf))
+    n = n0 = sum(p['faces'] for p in primitives(gltf))
     roles, _colors = palette_of(module_dir / 'reduced', lod, gltf)
+    # knife cuts: the face indices are those of the effective mesh of the cuts sent with the edits (module doc, KNIFE CUTS)
+    prior = read_edits(edits_path(module_dir, lod))
+    ops, cut_record = [], None
+    if 'cuts' not in data:
+        if cut_ops(prior) and prior.get('source_sha256') == sha256_of(glb):
+            raise CutsPresent(f'{unit["race"]}/{unit["module"]} {lod} has knife cuts: its saved faces are numbered on the cut mesh, and this save '
+                              'does not say which cuts it was made on (only the painter can save it)')
+    else:
+        import mesh_cuts
+        ops = mesh_cuts.clean_ops(data.get('cuts'))
+        if ops:
+            knife = knife_info(gltf, primitives(gltf))
+            if not knife['available']:
+                raise ValueError(f'this LOD cannot be cut: {knife["reason"]}')
+            mesh = effective_mesh(glb, sha256_of(glb), ops)
+            n = int(len(mesh.F))
+            cut_record = {'version': mesh_cuts.VERSION, 'ops': ops, 'faces': n, 'mesh_sha256': mesh.sha256()}
     if data.get('face_count') is not None and data.get('face_count') != n:
         raise GlbChanged(f'{glb.name} has {n} triangles, the edits were painted on {data.get("face_count")!r}; reload')
-    faces = _faces(data.get('faces', {}), n, roles)
+    faces = _faces(data.get('faces', {}), n, roles + [REMOVE])        # (`remove`: always paintable, never one of the file's `roles`)
     marks = _marks(data.get('marks', []), n)
     lips = _lips(data.get('lips'), n)
     target = edits_path(module_dir, lod)
@@ -408,6 +580,8 @@ def save(root: Path, data: object) -> dict:
                'marks': marks, 'updated_at': stamp, 'face_index': FACE_INDEX}
         if lips:
             rec['lips'] = lips
+        if cut_record:
+            rec.update(schema=SCHEMA_CUTS, source_face_count=n0, cuts=cut_record)
         if old is not None:
             history = target.parent / 'history'
             safe_stamp = str(current or 'unknown').replace(':', '').replace('+', 'p')
@@ -420,4 +594,4 @@ def save(root: Path, data: object) -> dict:
         guard.write_atomic(target, (json.dumps(rec, indent=1) + '\n').encode())
     catalog.invalidate()
     return {'ok': True, 'updated_at': stamp, 'faces': len(faces), 'marks': len(marks), 'lips': len(lips or []), 'source_sha256': sha,
-            'path': target.relative_to(root).as_posix()}
+            'cuts': len(ops), 'face_count': n, 'path': target.relative_to(root).as_posix()}

@@ -1747,6 +1747,7 @@ def main(argv=None):
     run.add_argument('--exit-when-done', action='store_true')
     run.add_argument('--stop-on-exit', action='store_true')
     run.add_argument('--no-reduce', action='store_true', help='do not run the Colab CPU processing stage (reduce_manager.py) in this process')
+    run.add_argument('--no-layers', action='store_true', help='do not run the layer builds on Colab CPU (layers_manager.py) in this process')
     down = sub.add_parser('download', help='download every generated result now (whatever the download setting says), then exit')
     down.add_argument('--bwlimit', default=None, help='rclone --bwlimit for this run (default: config bwlimit)')
     up = sub.add_parser('upgrade-workers', help='hand every running p3dc-* runtime over to the current worker script')
@@ -1781,6 +1782,13 @@ def main(argv=None):
                 names = list(names) + [n for n in stopped if n.startswith(reduce_config.get('session_prefix', 'r3dc-'))]
             except Exception as error:  # noqa: BLE001
                 print(f'the r3dc-* processing runtimes could not be stopped: {error}', file=sys.stderr)
+            try:                     # ... and the layer build runtimes (l3dc-*, layers_manager.py)
+                import layers_manager  # noqa: PLC0415
+                layers_config = layers_manager.lb.load_config()
+                stopped = layers_manager.LayersManager(root, layers_config, threads=False).stop_all()
+                names = list(names) + [n for n in stopped if n.startswith(layers_config.get('session_prefix', 'l3dc-'))]
+            except Exception as error:  # noqa: BLE001
+                print(f'the l3dc-* layer build runtimes could not be stopped: {error}', file=sys.stderr)
         print(f'stopped {len(names)} session(s): {", ".join(names) or "-"}')
         return 0
     if args.command == 'build-cache':
@@ -1840,12 +1848,23 @@ def main(argv=None):
             reduce_thread, reduce_stop = reduce_manager.start_thread(root)
         except Exception as error:  # noqa: BLE001
             manager.event('REDUCE-ERROR', f'the Colab CPU processing manager did not start: {type(error).__name__}: {error}')
+    layers_thread = layers_stop = None
+    if not args.no_layers and not args.namespace and not args.once:
+        # the app's layer builds on Colab CPU (tools/layers/COLAB.md): a third manager thread, its own lock, status and runtimes (l3dc-*)
+        try:
+            import layers_manager  # noqa: PLC0415
+            layers_thread, layers_stop = layers_manager.start_thread(root)
+        except Exception as error:  # noqa: BLE001
+            manager.event('LAYERS-ERROR', f'the Colab layer build manager did not start: {type(error).__name__}: {error}')
     try:
         manager.run(args.interval, args.once, args.exit_when_done, args.stop_on_exit)
     finally:
         if reduce_stop is not None:
             reduce_stop.set()
             reduce_thread.join(timeout=120)
+        if layers_stop is not None:
+            layers_stop.set()
+            layers_thread.join(timeout=120)
         lock.release()
     return 0
 

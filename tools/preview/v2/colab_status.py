@@ -182,13 +182,19 @@ def view(root, ctx: dict | None = None, settings: dict | None = None, now: float
     reduce = read_reduce(root, now)
     reduce |= {'show': reduce['file'] != 'missing' or location == 'colab_cpu', 'location': location,
                'max_instances_setting': (settings or {}).get('colab_cpu_max_instances')}
-    return status | {'show': status['file'] != 'missing' or enabled or reduce['show'], 'service_enabled': enabled,
-                     'stop': stop.view() if stop else None, 'tripo_mode': (settings or {}).get('tripo'), 'reduce': reduce}
+    # the layer builds on Colab CPU (tools/layers/COLAB.md): the same status layout, written by layers_manager.py (a thread of the colab service)
+    layer_location = (settings or {}).get('layer_location') or 'local'
+    layers = read_reduce(root, now, LAYERS_STATUS_FILE)
+    layers |= {'show': layer_location != 'local' or bool(layers['instances']) or any(layers['backlog'].values()), 'location': layer_location,
+               'max_instances_setting': (settings or {}).get('colab_layer_instances')}
+    return status | {'show': status['file'] != 'missing' or enabled or reduce['show'] or layers['show'], 'service_enabled': enabled,
+                     'stop': stop.view() if stop else None, 'tripo_mode': (settings or {}).get('tripo'), 'reduce': reduce, 'layers': layers}
 
 
 # ------------------------------------------------------------------------------------------------------------------------ processing on Colab CPU
 
 REDUCE_STATUS_FILE = 'colab_reduce_status.json'
+LAYERS_STATUS_FILE = 'colab_layers_status.json'       # the layer builds on Colab CPU: the same layout (layers_manager.LayersManager)
 REDUCE_BACKLOG_KEYS = ('staged', 'uploading', 'queued', 'processing', 'processed', 'downloading', 'failed')
 
 
@@ -226,6 +232,7 @@ def parse_reduce(raw, now: float) -> dict:
             timings = row.get('timings') if isinstance(row.get('timings'), dict) else {}
             last.append({'qid': _text(row.get('rid'), 200), **module_of(row.get('rid')), 'vm': _text(row.get('vm'), 40),
                          'seconds': _num(row.get('seconds')), 'total_s': _num(timings.get('total_s')), 'reduce_s': _num(timings.get('reduce_s')),
+                         'build_s': _num(timings.get('build_s')),
                          'split_s': _num(timings.get('split_s')), 'align_s': _num(timings.get('align_s')),
                          'winding_s': _num(timings.get('winding_s')), 'max_child_rss_mb': _num(row.get('max_child_rss_mb')),
                          'at': _text(row.get('at'), 40)})
@@ -257,11 +264,12 @@ def _batch(raw) -> dict:
                          'why': _text(upstream.get('why'), 300)}}
 
 
-def read_reduce(root, now: float | None = None) -> dict:
+def read_reduce(root, now: float | None = None, name: str = REDUCE_STATUS_FILE) -> dict:
     """The processing stage's `.codex_jobs/_batch/colab_reduce_status.json` (written by reduce_manager.py, a thread of the colab service) normalised
-    like read(): `file` missing | corrupt | ok, `manager` running | stale | not running."""
+    like read(): `file` missing | corrupt | ok, `manager` running | stale | not running. `name` = LAYERS_STATUS_FILE reads the layer build
+    stage's status the same way."""
     now = time.time() if now is None else now
-    path = Path(root) / '.codex_jobs' / '_batch' / REDUCE_STATUS_FILE
+    path = Path(root) / '.codex_jobs' / '_batch' / name
     try:
         raw = json.loads(path.read_text(encoding='utf-8-sig'))
     except FileNotFoundError:

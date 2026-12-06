@@ -543,33 +543,42 @@ export function createSections({ reload }) {
 
   // the conversion processing stage on Colab CPU runtimes (tools/pixal3d_colab_pipeline/REDUCE.md): `colab.reduce` = colab_status.read_reduce
   const secs = value => (value == null ? '?' : `${Math.round(value)} s`);
-  function reduceNodes(r, c) {
-    const nodes = [h('div', { class: 'q-line', dataset: { row: 'reduce-title' } }, h('b', { text: 'Reduction on Colab CPU (reduce_model: LODs, labels, wearable)' }),
+  // `stage` (default: the reduction): the layer builds on Colab CPU (tools/layers/COLAB.md, `colab.layers`) use the same status layout
+  const REDUCE_STAGE = { row: 'reduce', title: 'Reduction on Colab CPU (reduce_model: LODs, labels, wearable)', setting: 'reduce_location', file: 'colab_reduce_status.json',
+    unit: 'module', step: 'Reduce', stepKey: 'reduce_s', events: 'processing', off: v => v !== 'colab_cpu',
+    offNote: 'reduce_location is local: new conversions are processed on this PC; modules already handed to Colab finish there.',
+    serviceNote: 'reduce_location is colab_cpu but the colab service is off: handed-over modules wait until it runs.' };
+  const LAYERS_STAGE = { row: 'layers', title: 'Layer builds on Colab CPU (the build after the post-select step; published on this PC)', setting: 'layer_location', file: 'colab_layers_status.json',
+    unit: 'build', step: 'Build', stepKey: 'build_s', events: 'layer builds', off: v => v === 'local',
+    offNote: 'layer_location is local: layer builds run on this PC; builds already handed to Colab finish there.',
+    serviceNote: 'layer_location sends layer builds to Colab but the colab service is off: with "colab" they wait until it runs, with "auto" they run on this PC.' };
+  function reduceNodes(r, c, stage = REDUCE_STAGE) {
+    const nodes = [h('div', { class: 'q-line', dataset: { row: `${stage.row}-title` } }, h('b', { text: stage.title }),
       badge(r.manager === 'running' ? (r.mode || 'running') : r.manager, r.manager !== 'running' ? 'warn' : r.mode === 'paused' ? 'warn' : r.mode === 'active' ? 'ok' : ''),
-      h('span', { class: 'q-dim', text: `reduce_location ${r.location}` }),
+      h('span', { class: 'q-dim', text: `${stage.setting} ${r.location}` }),
       r.paused_reason ? h('span', { class: 'q-dim', text: r.paused_reason }) : null,
       h('span', { class: 'q-dim', text: `${r.runtime || 'CPU-HM'} runtimes, at most ${r.max_instances ?? r.max_instances_setting ?? '?'}${r.cu_per_hour != null ? `, ${num2(r.cu_per_hour)} CU/h each` : ''}` }))];
-    if (r.file === 'corrupt') nodes.push(note(`colab_reduce_status.json: ${r.error || 'unreadable'}`, 'bad'));
-    if (r.file === 'missing') nodes.push(note('The processing manager has not written a status yet. It runs inside the colab service: enable and start the Colab manager in Services.', 'warn'));
-    else if (r.manager !== 'running') nodes.push(note(`Processing manager not running (last update ${r.updated_at ? ago(r.updated_at) : 'unknown'}).`, 'warn'));
-    if (r.location !== 'colab_cpu') nodes.push(note('reduce_location is local: new conversions are processed on this PC; modules already handed to Colab finish there.', ''));
-    if (r.location === 'colab_cpu' && !c.service_enabled) nodes.push(note('reduce_location is colab_cpu but the colab service is off: handed-over modules wait until it runs.', 'warn'));
+    if (r.file === 'corrupt') nodes.push(note(`${stage.file}: ${r.error || 'unreadable'}`, 'bad'));
+    if (r.file === 'missing') nodes.push(note(`The ${stage.events} manager has not written a status yet. It runs inside the colab service: enable and start the Colab manager in Services${stage.row === 'layers' ? ' (restart it once after the update that added it)' : ''}.`, 'warn'));
+    else if (r.manager !== 'running') nodes.push(note(`${stage.row === 'layers' ? 'Layer build' : 'Processing'} manager not running (last update ${r.updated_at ? ago(r.updated_at) : 'unknown'}).`, 'warn'));
+    if (stage.off(r.location)) nodes.push(note(stage.offNote, ''));
+    if (!stage.off(r.location) && !c.service_enabled) nodes.push(note(stage.serviceNote, 'warn'));
     if (r.downloads?.enabled === false && (r.backlog?.processed || 0)) {
-      const n = note(`Downloads paused (colab_downloads off): ${r.backlog.processed} processed module(s) wait in Drive`, 'warn');
-      n.dataset.row = 'reduce-downloads-paused';
+      const n = note(`Downloads paused (colab_downloads off): ${r.backlog.processed} processed ${stage.unit}(s) wait in Drive`, 'warn');
+      n.dataset.row = `${stage.row}-downloads-paused`;
       nodes.push(n);
     }
-    nodes.push(h('div', { class: 'q-line', dataset: { row: 'reduce-backlog' } }, h('b', { text: 'Modules' }),
+    nodes.push(h('div', { class: 'q-line', dataset: { row: `${stage.row}-backlog` } }, h('b', { text: stage.unit === 'build' ? 'Builds' : 'Modules' }),
       ...REDUCE_BACKLOG.map(([key, label, tone]) => badge(`${label} ${r.backlog?.[key] ?? 0}`, key === 'failed' && !r.backlog?.failed ? '' : tone))));
     const st = r.stats || {};
-    nodes.push(h('div', { class: 'q-line', dataset: { row: 'reduce-stats' } }, h('b', { text: 'Done' }),
-      badge(`${st.modules || 0} modules`, st.modules ? 'ok' : ''),
-      st.mean_s != null ? h('span', { class: 'q-dim', text: `mean ${secs(st.mean_s)} per module on the runtime` }) : null,
+    nodes.push(h('div', { class: 'q-line', dataset: { row: `${stage.row}-stats` } }, h('b', { text: 'Done' }),
+      badge(`${st.modules || 0} ${stage.unit}s`, st.modules ? 'ok' : ''),
+      st.mean_s != null ? h('span', { class: 'q-dim', text: `mean ${secs(st.mean_s)} per ${stage.unit} on the runtime` }) : null,
       st.cu_spent != null ? h('span', { class: 'q-dim', text: `${num2(st.cu_spent)} CU over ${num2(st.runtime_h)} runtime hours` }) : null,
-      st.cu_per_module != null ? h('span', { class: 'q-dim', text: `${num2(st.cu_per_module)} CU per module` }) : null));
+      st.cu_per_module != null ? h('span', { class: 'q-dim', text: `${stage.row === 'layers' ? Number(st.cu_per_module).toFixed(4) : num2(st.cu_per_module)} CU per ${stage.unit}` }) : null));
     const runtimes = asList(r.instances);
     if (runtimes.length) {
-      nodes.push(h('table', { class: 'q-table colab-instances', dataset: { row: 'reduce-instances' } },
+      nodes.push(h('table', { class: 'q-table colab-instances', dataset: { row: `${stage.row}-instances` } },
         h('thead', null, h('tr', null, ...['Runtime', 'State', 'Slots busy', 'Modules', 'RAM free', 'Load', 'Done', 'Heartbeat'].map(t => h('th', { text: t })))),
         h('tbody', null, ...runtimes.map(i => h('tr', { dataset: { instance: i.name, state: i.state } },
           h('td', { text: i.name }), h('td', null, badge(i.state, COLAB_STATE_TONE[i.state] ?? '')),
@@ -580,28 +589,28 @@ export function createSections({ reload }) {
           h('td', { class: i.stale ? 'q-bad' : 'q-dim', text: i.heartbeat_at ? `${ago(i.heartbeat_at)}${i.stale ? ' (stale)' : ''}` : 'no heartbeat' },
             i.last_error ? h('div', { class: 'q-bad', text: i.last_error, title: i.last_error }) : null))))));
     } else {
-      nodes.push(h('div', { class: 'q-line', dataset: { row: 'reduce-instances' } }, h('span', { class: 'q-dim', text: 'No Colab CPU runtime is running' })));
+      nodes.push(h('div', { class: 'q-line', dataset: { row: `${stage.row}-instances` } }, h('span', { class: 'q-dim', text: 'No Colab CPU runtime is running' })));
     }
     const transfers = [...asList(r.uploads?.active).map(t => ['uploading', t]), ...asList(r.downloads?.active).map(t => ['downloading', t])];
     if (transfers.length) {
-      nodes.push(h('div', { class: 'q-list', dataset: { row: 'reduce-transfers' } }, ...transfers.map(([what, t]) => h('div', { class: 'q-item' },
+      nodes.push(h('div', { class: 'q-list', dataset: { row: `${stage.row}-transfers` } }, ...transfers.map(([what, t]) => h('div', { class: 'q-item' },
         badge(what, 'info'), h('span', { class: 'q-what', text: t.qid || '' }),
         what === 'downloading' && t.total ? h('progress', { max: t.total, value: Math.min(t.bytes || 0, t.total) }) : null,
         h('span', { class: 'q-dim', text: what === 'uploading' ? `${t.total ? bytesText(t.total) : ''}${t.elapsed_s != null ? `, ${duration(t.elapsed_s)} so far` : ''}`
           : `${bytesText(t.bytes || 0)}${t.total ? ` of ${bytesText(t.total)}` : ''}` })))));
     }
-    nodes.push(h('div', { class: 'q-line q-dim', dataset: { row: 'reduce-window' },
+    nodes.push(h('div', { class: 'q-line q-dim', dataset: { row: `${stage.row}-window` },
       text: `Uploads: ${r.uploads?.window ? `only ${r.uploads.window}` : 'any time'} · limit ${r.uploads?.bwlimit || 'none'} | Downloads: ${r.downloads?.window ? `only ${r.downloads.window}` : 'any time'} · limit ${r.downloads?.bwlimit || 'none'}` }));
     const last = asList(st.last);
     if (last.length) {
-      nodes.push(h('details', { class: 'q-log', dataset: { fk: 'reduce:timings' } }, h('summary', { text: `last ${last.length} modules (seconds per step)` }),
-        h('table', { class: 'q-table' }, h('thead', null, h('tr', null, ...['Module', 'Runtime', 'On the runtime', 'Reduce', 'Peak RAM'].map(t => h('th', { text: t })))),
+      nodes.push(h('details', { class: 'q-log', dataset: { fk: `${stage.row}:timings` } }, h('summary', { text: `last ${last.length} ${stage.unit}s (seconds per step)` }),
+        h('table', { class: 'q-table' }, h('thead', null, h('tr', null, ...['Module', 'Runtime', 'On the runtime', stage.step, 'Peak RAM'].map(t => h('th', { text: t })))),
           h('tbody', null, ...last.map(m => h('tr', null, h('td', { text: m.module ? `${pretty(m.module)} (${pretty(m.set || '')})` : m.qid || '', title: m.qid || '' }),
-            h('td', { text: m.vm || '' }), h('td', { text: secs(m.total_s ?? m.seconds) }), h('td', { text: secs(m.reduce_s) }), h('td', { text: m.max_child_rss_mb != null ? `${(m.max_child_rss_mb / 1024).toFixed(1)} GB` : '' })))))));
+            h('td', { text: m.vm || '' }), h('td', { text: secs(m.total_s ?? m.seconds) }), h('td', { text: secs(m[stage.stepKey]) }), h('td', { text: m.max_child_rss_mb != null ? `${(m.max_child_rss_mb / 1024).toFixed(1)} GB` : '' })))))));
     }
     const events = asList(r.events);
     if (events.length) {
-      nodes.push(h('details', { class: 'q-log', dataset: { fk: 'reduce:events' } }, h('summary', { text: `processing: last ${events.length} events` }),
+      nodes.push(h('details', { class: 'q-log', dataset: { fk: `${stage.row}:events` } }, h('summary', { text: `${stage.events}: last ${events.length} events` }),
         h('pre', { text: events.map(e => `${e.at || ''} ${e.event}${e.detail ? ` ${e.detail}` : ''}`.trim()).join('\n') })));
     }
     return nodes;
@@ -614,7 +623,7 @@ export function createSections({ reload }) {
       return { file: c.file, error: c.error, manager: c.manager, mode: c.mode, paused: c.paused_reason, balance: c.balance, rate: c.rate_hourly, reserve: c.cu_reserve,
         backlog: c.backlog, downloads: c.downloads, backoff: c.capacity_backoff_until, events: c.events, enabled: c.service_enabled, tripo: c.tripo_mode, pid: c.pid,
         instances: asList(c.instances).map(i => [i.name, i.gpu, i.state, i.qid, i.since, i.jobs_done, i.stale, i.last_error]), stop: c.stop, busy: busy.has('colab_stop'),
-        orphans: c.orphans, cap: c.max_instances, states: c.instance_states, reduce: c.reduce };
+        orphans: c.orphans, cap: c.max_instances, states: c.instance_states, reduce: c.reduce, layers: c.layers };
     },
     build(d) {
       const c = d.colab;
@@ -623,7 +632,7 @@ export function createSections({ reload }) {
       const events = asList(c.events);
       const stopping = busy.has('colab_stop') || !!c.stop?.running;
       const nodes = [];
-      if (c.reduce?.show) nodes.push(h('div', { class: 'q-line', dataset: { row: 'colab-gen-title' } }, h('b', { text: 'Generation (Pixal3D on Colab GPUs)' })));
+      if (c.reduce?.show || c.layers?.show) nodes.push(h('div', { class: 'q-line', dataset: { row: 'colab-gen-title' } }, h('b', { text: 'Generation (Pixal3D on Colab GPUs)' })));
       if (c.file === 'corrupt') nodes.push(note(`colab_status.json: ${c.error || 'unreadable'}`, 'bad'));
       if (c.file === 'missing') nodes.push(note('The Colab manager has not written a status yet: it is not running. Start it in the Services section.', 'warn'));
       else if (c.manager !== 'running') nodes.push(note(`Colab manager not running (last update ${c.updated_at ? ago(c.updated_at) : 'unknown'}); the figures below are from then.`, 'warn'));
@@ -705,7 +714,8 @@ export function createSections({ reload }) {
           h('pre', { text: events.map(e => `${e.at || ''} ${e.event}${e.detail ? ` ${e.detail}` : ''}`.trim()).join('\n') })));
       }
       if (c.reduce?.show) nodes.push(...reduceNodes(c.reduce, c));
-      const failed = (c.backlog?.failed || 0) + (c.reduce?.backlog?.failed || 0);
+      if (c.layers?.show) nodes.push(...reduceNodes(c.layers, c, LAYERS_STAGE));
+      const failed = (c.backlog?.failed || 0) + (c.reduce?.backlog?.failed || 0) + (c.layers?.backlog?.failed || 0);
       const staleCount = instances.filter(i => i.stale).length;
       return {
         nodes,
@@ -803,21 +813,24 @@ export function createSections({ reload }) {
               'Delete the .fails file so the worker tries this job again', working)));
         }),
         ...held.map(j => {
-          const working = busy.has(`release:${j.set}`);
+          const target = j.views_only || j.set;                  // a views-only job (S_<race>) is released through its set S
+          const working = busy.has(`release:${target}`);
+          const viewsOnly = j.reason === 'views_only';           // "Approve (views only)": held on purpose, Release converts it
           const excluded = j.reason === 'excluded';
           // `owner`: the job is listed, but the worker's owner check refuses it (its record names another parent set). Release cannot
           // fix an ownership conflict, so there is no button: the server's `detail` says what the record names.
           const owner = j.reason === 'owner';
           return h('div', { class: 'q-item held', dataset: { job: j.job, kind: 'held', reason: j.reason } },
-            badge(excluded ? 'held: excluded' : owner ? 'held: owner not verified' : 'held: not in convert list', owner ? 'error' : 'warn'),
+            badge(viewsOnly ? 'held: views only' : excluded ? 'held: excluded' : owner ? 'held: owner not verified' : 'held: not in convert list',
+              owner ? 'error' : viewsOnly ? 'info' : 'warn'),
             h('span', { class: 'q-what', text: j.job }),
             h('span', { class: 'q-dim', text: `${j.stage}${j.modules_left != null ? ` · ${j.modules_left} module${j.modules_left === 1 ? '' : 's'} left` : ''}` }),
             owner
               ? h('span', { class: 'q-dim', dataset: { detail: 'owner' }, text: `${j.detail || 'the job record does not name this set as its owner'} (Release does not help: fix the job's owner by hand)` })
-              : excluded
+              : excluded && !viewsOnly
               ? h('span', { class: 'q-dim', text: `excluded by ${asList(j.exclude).join(', ') || 'a ! line'}: remove that line in convert_sets.txt` })
-              : h('span', { class: 'queue-actions' }, keyedButton(`release:${j.set}`, working ? 'Releasing...' : 'Release', () => release(j.set), 'primary',
-                `Add ${j.set} to the convert list`, working)));
+              : h('span', { class: 'queue-actions' }, keyedButton(`release:${target}`, working ? 'Releasing...' : 'Release', () => release(target), 'primary',
+                `Add ${target} to the convert list`, working)));
         }),
         events ? h('details', { class: 'q-log', open: true, dataset: { fk: 'conv:events' } }, h('summary', { text: 'convert_events.log' }), h('pre', { text: events })) : null,
       ];
@@ -884,6 +897,7 @@ export function createSections({ reload }) {
       ['layer_workers_present', 'Layer builds at once, me at the PC', '0 to 16 (0 = none while I am here)', 0, 16],
       ['layer_workers_away', 'Layer builds at once, me away', '0 to 16', 0, 16],
       ['build_stall_minutes', 'Stalled build after (minutes)', 'minutes without log output, 1 to 1440', 1, 1440],
+      ['colab_layer_instances', 'Colab CPU runtimes at most (layer builds)', '1 to 32 high-RAM CPU runtimes (8 vCPU = 8 builds at once, ~0.26 compute units per hour each); used while "Layer builds" below is colab or auto', 1, 32],
       ['colab_max_instances', 'Colab runtimes at most', '1 to 32 (the Colab manager reads it every loop; ~0.13 compute units per module each)', 1, 32],
       ['colab_cpu_max_instances', 'Colab CPU runtimes at most (processing)', '1 to 32 high-RAM CPU runtimes (8 vCPU, ~0.26 compute units per hour each)', 1, 32],
       ['colab_cpu_min_batch', 'Colab CPU batch size (processing)', '1 to 50. With no CPU runtime running, a new one starts only when this many modules wait, or nothing more is queued for conversion (then even 3 are processed), or the oldest waited the limit below. 1 = start for any backlog', 1, 50],
@@ -925,6 +939,11 @@ export function createSections({ reload }) {
         h('option', { value: 'local', text: 'local (this PC)' }),
         h('option', { value: 'colab_cpu', text: 'colab_cpu (Colab CPU runtimes; needs the Colab manager service)' })),
         'Where convert_job reduces a generated model (LODs, labels, wearable). colab_cpu: the module waits while its inputs are uploaded, reduced on Colab and downloaded (needs "Download finished Colab results" on). Applies to modules handed over after the change', 'select'),
+      add('layer_location', 'Layer builds', h('select', null,
+        h('option', { value: 'local', text: 'local (this PC)' }),
+        h('option', { value: 'colab', text: 'colab (every layer build on Colab CPU runtimes; needs the Colab manager service)' }),
+        h('option', { value: 'auto', text: 'auto (this PC up to the limits above, the rest on Colab while the Colab manager runs)' })),
+        'Where an approved unit\'s layers are built (tools/layers/COLAB.md). On Colab only the build itself runs remotely: the post-select step (label edits) and the checked publication stay on this PC; ~0.6 MB up and ~1 MB down per build. Bare layers always build here', 'select'),
       add('colab_upload_window', 'Colab upload window', h('input', { type: 'text', placeholder: 'any time, or e.g. 01:00-07:00', autocomplete: 'off', spellcheck: false }),
         'Local time when module inputs (~40-50 MB each) are uploaded for processing; empty = any time', 'text'),
       add('colab_upload_bwlimit', 'Colab upload bandwidth limit', h('input', { type: 'text', placeholder: 'none, or e.g. 500k / 2M', autocomplete: 'off', spellcheck: false }),

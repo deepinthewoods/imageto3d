@@ -318,6 +318,37 @@ class MirrorTests(unittest.TestCase):
         far = np.abs(out['V'][:, 0]) > 0.2                                                 # beyond the fade nothing moved
         self.assertTrue(np.isin(np.round(np.abs(out['V'][far][:, 0]), 9), np.round(np.abs(G[:, 0]), 9)).all())
 
+    def test_remove_paint_follows_the_kept_half(self):
+        """Faces painted `remove` (user 2026-12-05) are deleted and their hole closed in the post-select shadow, BEFORE the mirror
+        (tools/tripo_pipeline/mesh_remove.py), per ORIGINAL face: so the half that is kept decides. A patch removed on the anatomical left is
+        gone on both sides with Mirror Left and on neither side with Mirror Right; the mirrored mesh stays closed either way."""
+        sys.path.insert(0, str(HERE.parents[1] / 'tools' / 'tripo_pipeline'))
+        import mesh_remove
+        V, F, role, part = body_mesh()
+        cen = V[F].mean(1)
+        patch = (cen[:, 0] > 0.08) & (cen[:, 2] > 0.02) & (np.abs(cen[:, 1] - 0.9) < 0.25)       # on the left (+x) front, clear of the plane
+        self.assertGreater(int(patch.sum()), 6)
+        role = role.copy()
+        role[patch] = 'accent'                                                                  # what stood there (e.g. a strap)
+        res = mesh_remove.remove(V, F, patch, labels=role)
+        self.assertEqual((res.info['holes'], res.info['trims']), (1, 0))
+        V2, F2, role2, part2 = res.V, res.F, role[res.parent], part[res.parent]
+        self.assertNotIn('accent', set(role2))
+        self.assertEqual(len(om.open_edges(F2)), 0)
+        fill = np.flatnonzero(res.filled)
+        for side, both in (('left', True), ('right', False)):
+            out = run(V2, F2, role2, part2, side, 1.0)
+            self.assertEqual(out['notes']['open_edges'], 0)
+            self.assertEqual(reflection_missing(out['V']), 0)
+            from_fill = np.isin(out['parent'], fill)
+            self.assertEqual(bool(from_fill.any()), both)
+            if both:                                                                            # the closed hole, and its reflection
+                self.assertEqual(int(from_fill[out['mirrored']].sum()), int(from_fill[~out['mirrored']].sum()))
+                self.assertEqual(int(from_fill[~out['mirrored']].sum()), len(fill))
+        # for comparison: without the removal Mirror Left carries the patch to both sides
+        out = run(V, F, role, part, 'left', 1.0)
+        self.assertEqual(int((out['role'] == 'accent').sum()), 2 * int(patch.sum()))
+
     def test_bad_side(self):
         V, F, role, part = body_mesh()
         with self.assertRaises(ValueError):

@@ -16,6 +16,14 @@
 // Paint (Tab, user request 2026-11-27): the shown unit + LOD opens in the face role painter (facepaint.js: Blender-style navigation,
 // selection, Assign with Backspace / Ctrl+Shift+A, marks, undo, Ctrl+S); the edits go to <module>/reduced/label_edits/lod_<lv>.json
 // (tools/preview/v2/paint_labels.py). Unsaved edits are saved before another unit / LOD is shown and when the dialog closes.
+// Aligned's Back to 3D (user 2026-12-04) opens this dialog through the router's handoff (`host.open` = {race, paint}, main.js): on the race
+// the Aligned dialog showed (module: this dialog's own default for it), in Paint. Approving again builds only the units that changed since
+// their published layers (repainted, another LOD / Mirror choice, code / inputs); the toast names them (`building`, `kept` of the answer).
+//
+// Knife (user request 2026-12-04; facepaint.js, knife.js): in Paint the Knife (K) adds edges across faces so a colour border can run where
+// the user wants it (its end points snap to a vertex, or with Ctrl to a point on an edge: never inside a triangle). The cuts are saved with the unit + LOD's label edits (never in the LOD file) and the server makes the EFFECTIVE mesh
+// (POST /api/v2/cut_mesh, tools/tripo_pipeline/mesh_cuts.py); this viewer shows that mesh (plain and mirrored) whenever the saved edits
+// have cuts, and the face line says "n cuts". Off while the mirrored view is shown; the label review skips a unit whose LOD has cuts.
 //
 // Queue label review (user request 2026-11-27): beside Approve, for a set in 3D that is not approved. It queues ONE task that runs the
 // whole automatic label review of the set (every race, at the LODs shown here: prepare, Sonnet judges, apply; tools/preview/v2/
@@ -48,7 +56,9 @@
 // view-only afterwards. The slider previews live in Paint and is applied on release in the plain viewer; it is saved on release.
 import * as THREE from 'three';
 import { api } from './api.js';
+import { createCleanHems } from './cleanhems.js';
 import { createPainter } from './facepaint.js';
+import { decodeCutMesh, expandMirrorInfo } from './knife.js';
 import { buildMirror, HAND_JOIN_DEFAULT, HAND_JOINS, mirrorPrep, mirrorSpec, SNAP_DEFAULT, SNAP_MAX, SNAP_STEP } from './mirror3d.js';
 import { createViewer, fetchGlb, forgetGlb, hasGlb, prefetchGlb } from './viewer.js';
 import { raceVerb, undoAction } from './actions.js';
@@ -163,22 +173,23 @@ function fileOrderMeshes(gltf, info) {
 }
 
 /**
- * Replace the meshes of a loaded LOD GLB by the unit's MIRRORED model (choice = {side, snap, hand_join?}; mirror3d.js, the cut of the layer build),
- * every face in its role colour with the saved label edits applied (unless they are stale). False when it cannot be done (no plane
- * data, a GLB that does not match the server's primitive list): the caller shows the plain model.
+ * The faces of a loaded LOD GLB as flat arrays in world space, every face in its role colour with the saved label edits applied (unless
+ * they are stale): {meshes, n, pos (n x 9), col (n x 3), parent}. `cut` (knife.js decodeCutMesh: the saved edits have knife cuts) gives the
+ * EFFECTIVE mesh instead of the GLB's triangles; its faces take their GLB face's colour and the edits index them. Null when the GLB does
+ * not match the server's primitive list (or the cut mesh the GLB).
  */
-function applyMirrorView(gltf, info, choice) {
-  if (!info.mirror_info || !choice?.side) return false;
+function flatFaces(gltf, info, cut = null) {
   gltf.scene.updateMatrixWorld(true);
   const meshes = fileOrderMeshes(gltf, info);
-  if (!meshes) return false;
+  if (!meshes) return null;
   const count = g => (g.index ? g.index.count : g.attributes.position.count) / 3;
-  const n = meshes.reduce((a, m) => a + count(m.geometry), 0);
+  const n0 = meshes.reduce((a, m) => a + count(m.geometry), 0);
+  if (cut && cut.n0 !== n0) return null;
   const edits = info.stale ? {} : (info.edits?.faces || {});
   const colour = {};
   for (const [role, hex] of Object.entries(info.colors || {})) colour[role] = new THREE.Color(hex);
-  const pos = new Float32Array(n * 9);
-  const col = new Float32Array(n * 3);
+  const pos0 = new Float32Array(n0 * 9);
+  const base0 = [];
   const v = new THREE.Vector3();
   let f = 0;
   for (const mesh of meshes) {
@@ -188,26 +199,33 @@ function applyMirrorView(gltf, info, choice) {
     for (let t = 0; t < count(mesh.geometry); t++, f++) {
       for (let k = 0; k < 3; k++) {
         v.fromBufferAttribute(p, idx ? idx.getX(t * 3 + k) : t * 3 + k).applyMatrix4(mesh.matrixWorld);
-        pos.set([v.x, v.y, v.z], f * 9 + k * 3);
+        pos0.set([v.x, v.y, v.z], f * 9 + k * 3);
       }
-      const c = edits[f] && colour[edits[f]] ? colour[edits[f]] : base;
-      col.set([c.r, c.g, c.b], f * 3);
+      base0.push(base);
     }
   }
-  const prep = mirrorPrep(pos, n, info.mirror_info);
-  if (!prep) return false;
-  const shown = buildMirror(prep, choice.side, choice.snap, choice.hand_join);
-  const colours = new Float32Array(shown.count * 9);
-  for (let d = 0; d < shown.count; d++) {
-    const s = shown.dsrc[d] * 3;
+  const n = cut ? cut.n : n0;
+  const col = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const c = edits[i] && colour[edits[i]] ? colour[edits[i]] : base0[cut ? cut.parent[i] : i];
+    col.set([c.r, c.g, c.b], i * 3);
+  }
+  return { meshes, n, pos: cut ? cut.pos : pos0, col, parent: cut ? cut.parent : null };
+}
+
+/** Replace `meshes` of a loaded GLB by one mesh of `count` triangles (`positions` in world space, one colour per source face `src[d]`). */
+function replaceMeshes(gltf, meshes, positions, count, col, src, name) {
+  const colours = new Float32Array(count * 9);
+  for (let d = 0; d < count; d++) {
+    const s = (src ? src[d] : d) * 3;
     for (let k = 0; k < 3; k++) colours.set([col[s], col[s + 1], col[s + 2]], d * 9 + k * 3);
   }
   const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(shown.dpos, 3));
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(colours, 3));
   geometry.computeVertexNormals();
   const material = meshes[0].material.clone();
-  material.name = 'mirrored';
+  material.name = name;
   material.vertexColors = true;
   material.color?.set(0xffffff);
   const mesh = new THREE.Mesh(geometry, material);
@@ -218,11 +236,39 @@ function applyMirrorView(gltf, info, choice) {
     old.material?.dispose?.();
   }
   gltf.scene.add(mesh);
+}
+
+/**
+ * Replace the meshes of a loaded LOD GLB by the unit's MIRRORED model (choice = {side, snap, hand_join?}; mirror3d.js, the cut of the layer build),
+ * every face in its role colour with the saved label edits applied (unless they are stale). False when it cannot be done (no plane
+ * data, a GLB that does not match the server's primitive list): the caller shows the plain model. `cut`: the effective mesh of the saved
+ * knife cuts (the mirror then works on it, like the layer build does on the cut shadow).
+ */
+function applyMirrorView(gltf, info, choice, cut = null) {
+  if (!info.mirror_info || !choice?.side) return false;
+  const flat = flatFaces(gltf, info, cut);
+  if (!flat) return false;
+  const prep = mirrorPrep(flat.pos, flat.n, flat.parent ? expandMirrorInfo(info.mirror_info, flat.parent) : info.mirror_info);
+  if (!prep) return false;
+  const shown = buildMirror(prep, choice.side, choice.snap, choice.hand_join);
+  replaceMeshes(gltf, flat.meshes, shown.dpos, shown.count, flat.col, shown.dsrc, 'mirrored');
+  return true;
+}
+
+/** Replace the meshes of a loaded LOD GLB by the EFFECTIVE mesh of its saved knife cuts, with the saved paint. False: it cannot be done. */
+function applyCutView(gltf, info, cut) {
+  const flat = flatFaces(gltf, info, cut);
+  if (!flat) return false;
+  replaceMeshes(gltf, flat.meshes, flat.pos.slice(), flat.n, flat.col, null, 'cut');
   return true;
 }
 
 export async function showModel3d(modal, host) {
   const { card, tab } = host;
+  // the handoff of the router (main.js `host.open` = {race, module, paint}; user 2026-12-04: Aligned's Back to 3D opens the set on the race
+  // it showed, in Paint mode). The module is the dialog's own default for that race (the one last shown here, else the race's first) unless
+  // the handoff names one.
+  const open = host.open || null;
   let item = null;
   const sel = { race: null, module: null };
   let wire = !!storage.get('wire', false);
@@ -230,6 +276,7 @@ export async function showModel3d(modal, host) {
   let shown = 0; // newest show() call, for the stale guard on messages
   const viewLods = new Map(); // "race/module" -> level displayed while the picks are locked (never saved)
   const infos = new Map();    // "race/module/job/lod" -> promise of its GET label_edits answer (see infoFor)
+  const cutMeshes = new Map(); // "race/module/job/lod/<mesh sha>" -> promise of the effective mesh of saved knife cuts (see cutFor)
   let prefetchGen = 0;
   let prefetchTimer = null;
 
@@ -266,7 +313,9 @@ export async function showModel3d(modal, host) {
   const nextRace = button('›', () => stepRace(1), '', 'Next race');
   let painter = null;
   let painting = false;
-  const paintToggle = toggle('Paint', false, on => setPainting(on), 'Paint face roles and marks on this LOD, like Blender Edit Mode (Tab)');
+  const paintToggle = toggle('Paint', false, on => setPainting(on), 'Paint face roles and marks on this LOD, like Blender Edit Mode (Tab). '
+    + 'In Paint, the Knife (K) adds edges where you want a colour border: click a start and an end point on the model (each snaps to the nearest vertex; '
+    + 'hold Ctrl for a point on the nearest edge); the cut is saved with the paint.');
   const approveButton = button('Approve', () => askApprove(), 'primary', 'Approve the whole set at the chosen LODs (A)');
   const reviewButton = button('Queue label review', () => queueReview(), '', '');
   reviewButton.classList.add('label-review');
@@ -281,7 +330,17 @@ export async function showModel3d(modal, host) {
   let colourSeen = null;      // the colour LOD summary last drawn ("queued/running/failed counts"), to tell the user when running ones finish
   let reviewBusy = false;
   let reviewSeen = null;      // the label review state last drawn (to tell the user when a running one finishes)
-  const approveSlot = h('span', { class: 'approve-slot' }, approveButton, reviewButton, rereviewButton, colourButton);
+  // Clean hems (user decision 2026-12-04; cleanhems.js): beside Colour LODs, runs at once; the note below shows the last run with Undo
+  const cleanHems = createCleanHems({
+    item: () => item, editable: () => !isLocked() && (item?.stage ?? tab) === '3d', title: () => card.title || pretty(card.name),
+    before: async () => { if (painting) await painter?.flush(); await writes.catch(() => {}); },
+    after: async status => {
+      if (status && item) item.clean_hems = status;
+      if (painting && painter && !painter.dirty) reloadPaint();   // the written edits show at once (unsaved paint is never dropped)
+      await pollItem();
+    },
+  });
+  const approveSlot = h('span', { class: 'approve-slot' }, approveButton, reviewButton, rereviewButton, colourButton, cleanHems.button);
   // Mirror: None / Left / Right as radio buttons + the centre snap slider (outfit units only; user 2026-11-29)
   const mirrorButtons = Object.fromEntries([['none', 'None', 'No mirror: the outfit as generated'],
     ['left', 'Left', 'The final outfit = its anatomical LEFT half + the reflection (the hands come from this half, the shoes still from the right)'],
@@ -348,6 +407,24 @@ export async function showModel3d(modal, host) {
       if (info && infoCurrent(info, unit, lod)) return info;
     }
     return fetchInfo(unit, lod);
+  }
+
+  /**
+   * The effective mesh of the knife cuts saved with `info`'s edits (knife.js decodeCutMesh), or null without cuts; from the server's one
+   * implementation, cached per saved mesh. Rejects when the cuts cannot be applied (the caller then shows the uncut model without paint).
+   */
+  function cutFor(unit, lod, info) {
+    const ops = !info.stale && !info.edits?.error ? (info.edits?.cuts?.ops || []) : [];
+    if (!ops.length) return Promise.resolve(null);
+    const key = `${infoKey(unit, lod)}/${info.edits.cuts.mesh_sha256}`;
+    let promise = cutMeshes.get(key);
+    if (!promise) {
+      promise = api.cutMesh({ id: item.id, race: unit.race, module: unit.module, lod, job: unit.job, source_sha256: info.source_sha256, cuts: ops })
+        .then(data => decodeCutMesh(data, ops));
+      cutMeshes.set(key, promise);
+      promise.catch(() => { if (cutMeshes.get(key) === promise) cutMeshes.delete(key); });
+    }
+    return promise;
   }
 
   /** The painter's source of label_edits answers (the unit it shows, at the conversion it shows). */
@@ -442,6 +519,7 @@ export async function showModel3d(modal, host) {
     reviewButton.title = review?.blocked ? `Not available: ${review.blocked}`
       : 'Run the automatic label review of the whole set (every race, at the LODs shown): prepare, Sonnet judges, apply. '
         + 'Nothing is approved; you correct the result in Paint as usual.';
+    cleanHems.draw();
     const colour = item?.colour_lod;
     colourButton.hidden = locked || (item?.stage ?? tab) !== '3d' || !colour;
     colourButton.disabled = colourBusy || !colour?.can_queue || !!item?.error || !colourTargets(true).length;
@@ -456,7 +534,8 @@ export async function showModel3d(modal, host) {
         + 'at the LODs shown. Your own saved edits at that LOD win; nothing is approved.';
     const faces = unit?.lods?.[lodSelect.value]?.faces;
     const edits = unit?.label_edits?.[lodSelect.value];
-    const editText = edits && (edits.faces || edits.marks) ? ` · ${edits.faces || 0} painted · ${edits.marks || 0} marked` : '';
+    const editText = edits && (edits.faces || edits.marks || edits.cuts) ? ` · ${edits.faces || 0} painted · ${edits.marks || 0} marked`
+      + (edits.cuts ? ` · ${edits.cuts} cut${edits.cuts === 1 ? '' : 's'}` : '') : '';
     facesText.textContent = faces != null ? faceText(faces) + (unit.lod_saved || locked ? '' : ' · not saved') + editText : '';
     paintToggle.input.checked = painting;
     paintToggle.label.hidden = !hasLods(unit) && !painting;
@@ -492,6 +571,8 @@ export async function showModel3d(modal, host) {
     if (reviewNode) nodes.push(reviewNode);
     const colourNode = colourNote();
     if (colourNode) nodes.push(colourNode);
+    const cleanNode = cleanHems.note();
+    if (cleanNode) nodes.push(cleanNode);
     const changedNode = mismatchNote();
     if (changedNode) nodes.push(changedNode);
     if (item?.error) nodes.push(h('div', { class: 'warn error', text: `Decisions unreadable, nothing can be changed: ${item.error}` }));
@@ -709,10 +790,19 @@ export async function showModel3d(modal, host) {
       const edits = unit?.label_edits?.[lod];
       const mirror = mirrorOf(unit);
       prefetchGlb(url);                   // the GLB comes in while the label edits are read (both usually cached already)
-      const info = (edits && edits.faces) || mirror ? await infoFor(unit, lod).catch(() => null) : null;
+      // and saved knife cuts are shown as the cut (effective) mesh, which the paint is numbered on (user 2026-12-04)
+      const info = (edits && (edits.faces || edits.cuts)) || mirror ? await infoFor(unit, lod).catch(() => null) : null;
       if (mine !== shown) return;
+      let cut = null;
+      let cutFailed = false;
+      if (info && info.job === unit.job) {
+        try { cut = await cutFor(unit, lod, info); } catch { cutFailed = true; }     // (not applicable: the uncut model, without the paint numbered on the cut one)
+        if (mine !== shown) return;
+      }
       const onLoaded = info && info.job === unit.job ? gltf => {
-        if (mirror && applyMirrorView(gltf, info, mirror)) return;
+        if (cutFailed) return;
+        if (mirror && applyMirrorView(gltf, info, mirror, cut)) return;
+        if (cut) { applyCutView(gltf, info, cut); return; }
         if (!info.stale) applyLabelEdits(gltf, info);
       } : null;
       const result = await viewer.load(url, { view: viewer.hasModel ? null : carry.view, onLoaded });
@@ -739,7 +829,7 @@ export async function showModel3d(modal, host) {
   function paintSaved(saved) {
     const unit = units().find(u => u.race === saved.race && u.module === saved.module && u.job === saved.job);
     if (unit) {
-      unit.label_edits = { ...(unit.label_edits || {}), [saved.lod]: { faces: saved.faces, marks: saved.marks, updated_at: saved.updated_at } };
+      unit.label_edits = { ...(unit.label_edits || {}), [saved.lod]: { faces: saved.faces, marks: saved.marks, cuts: saved.cuts || 0, updated_at: saved.updated_at } };
       fetchInfo(unit, saved.lod).catch(() => {});   // the cached answer is out of date now: read the saved edits again in the background
     }
     if (host.isCurrent()) { drawControls(); drawGrid(); }
@@ -1042,6 +1132,9 @@ export async function showModel3d(modal, host) {
       // nothing is sent, the table is redrawn with the differences and a fresh confirm is required
       const early = diffShown(mine.shown, shownUnits());
       if (early.length) { renderConfirm(early); return; }
+      // unsaved paint first (2026-12-05: painting then approving at once left the edits unsaved, refused afterwards as "approved");
+      // a refused / failed save stops the approval: the painter's toast says why and the edits stay in this browser
+      if (painting && painter && (await painter.flush()) === false) { closeConfirm(); return; }
       await writes.catch(() => {});             // pending LOD saves first, so the rev is the newest
       if (confirm !== mine) return;
       const drift = diffShown(mine.shown, shownUnits());
@@ -1058,7 +1151,13 @@ export async function showModel3d(modal, host) {
         await undoAction({ ...result.undo, rev });
         refresh().catch(() => {});
       } : null;
-      toast('Approved: building layers', { undo: undoable });
+      // only units whose inputs changed since their published layers are built again (user 2026-12-04: `building`, `kept`)
+      const building = Array.isArray(result?.building) ? result.building : null;
+      const text = !building ? 'Approved: building layers'
+        : !building.length ? 'Approved: nothing changed, the published layers are kept'
+          : `Approved: rebuilding ${building.map(key => { const [r, m] = key.split('/'); return `${pretty(r)} ${moduleShort(m)}`; }).join(', ')}`
+            + (result.kept ? ` (${result.kept} kept)` : '');
+      toast(text, { undo: undoable });
     } catch (error) {
       if (error.conflict && confirm === mine && [null, 'rev', 'job', 'lod', 'changed'].includes(error.code)) {
         await changedUnderDialog(mine, error);
@@ -1204,7 +1303,17 @@ export async function showModel3d(modal, host) {
   if (!host.isCurrent()) return;
   reviewSeen = item.label_review?.state ?? null;
   colourSeen = item.colour_lod && (item.colour_lod.queued || item.colour_lod.running) ? 'busy' : null;
+  if (open?.race && raceList().includes(open.race)) {
+    sel.race = open.race;
+    if (open.module) sel.module = open.module;
+  }
   pick();
+  if (open?.race && sel.race === open.race) {         // remembered like a race picked here
+    carry.race = sel.race;
+    carry.module = sel.module;
+    storage.set('3d.race', sel.race);
+    storage.set('3d.module', sel.module);
+  }
   drawGrid();
   drawBuild();
   watch();
@@ -1214,5 +1323,5 @@ export async function showModel3d(modal, host) {
     setMessage(noModelMessage());
     return;
   }
-  if (carry.paint) setPainting(true); else show();
+  if (open?.paint || carry.paint) setPainting(true); else show();
 }

@@ -424,9 +424,11 @@ def _flat_args(root: Path, parts: list[str], origin_dir: str) -> tuple[Path, str
     return batch, key, serve.flat_files(batch, key)
 
 
-def legacy_approve(root: Path, kind: str, parts: list[str]) -> dict:
+def legacy_approve(root: Path, kind: str, parts: list[str], views_only: bool = False) -> dict:
     """Promote a flat entry straight into approved/ (workflow.py promote --approve) and move its flat files to the trash with an
-    origin sidecar that names the promoted set (so the undo can withdraw exactly that set)."""
+    origin sidecar that names the promoted set (so the undo can withdraw exactly that set). `views_only` (Approve (views only), user 2026-12-05):
+    the set is marked views-only BEFORE the promotion (convert_list.mark_views_only; cleared again when the promotion fails) and the intent
+    records it, so a Recovery `Complete` marks instead of listing the set."""
     origin_dir = 'concepts' if kind == 'legacy' else serve.ARCHIVE
     batch, key, files = _flat_args(root, parts, origin_dir)
     if not re.fullmatch(r'\d+_[a-z0-9][a-z0-9_-]*', key):
@@ -459,12 +461,18 @@ def legacy_approve(root: Path, kind: str, parts: list[str]) -> dict:
     sidecar = (dst / f'{key}.preview-origin.json', {'kind': 'legacy', 'src': f'{origin_dir}/{batch.name}', 'approved_set': approved_set,
                                                      'promotion_id': promotion_id})
     with serve.LOCK:
+        marked = convert_list.mark_views_only(root, approved_set) if views_only else None
         try:
-            flat_move(root, 'approve', files, dst, sidecar, extra={'approved_set': approved_set, 'promoted': False, 'promotion_id': promotion_id},
+            flat_move(root, 'approve', files, dst, sidecar,
+                      extra={'approved_set': approved_set, 'promoted': False, 'promotion_id': promotion_id} | ({'views_only': True} if views_only else {}),
                       before=promote)
         except Exception as exc:
+            if views_only:
+                _unmark_after_failure(root, approved_set)
             serve.log_action(root, 'approve', f'{origin_dir}/{batch.name}/{key}', None, f'error: {exc}')
             raise
+        if marked:
+            result['views_only'] = marked
         serve.log_action(root, 'approve', f'{origin_dir}/{batch.name}/{key}', _rel(root, dst), 'ok')
     return result | {'ok': True, 'src': f'{origin_dir}/{batch.name}/{key}', 'dst': _rel(root, dst), 'undo_id': f'trashlegacy:{dst.name}:{key}'}
 
@@ -521,6 +529,8 @@ def restore_legacy(root: Path, parts: list[str]) -> dict:
                 withdrawn, kept = withdraw_approved(root, serve.safe_name(origin['approved_set']), promotion)
             # the origin sidecar stays in the trash folder as an audit record; no files are deleted
             flat_move(root, 'restore', files, dst)
+            if withdrawn == 'withdrawn' and isinstance(origin.get('approved_set'), str):
+                _unmark_after_failure(root, origin['approved_set'])        # the set left approved/: it is not views-only any more
         except Exception as exc:
             if kept is not None:                       # the flat files could not be restored: put the withdrawn set back
                 try:
@@ -558,6 +568,8 @@ def resolve_intent(root: Path, intent_id: str, verb: str) -> dict:
                 raise guard.Conflict('A file of this write was changed again since; choose Complete (keep) or Roll back (restore the backups)')
         elif kind == 'flat_move':
             (_complete_flat if verb == 'complete' else _rollback_flat)(root, rec)
+            if verb != 'complete' and rec.get('views_only') and rec.get('verb') == 'approve' and isinstance(rec.get('approved_set'), str):
+                _unmark_after_failure(root, rec['approved_set'])          # the approval was rolled back: it is not views-only any more
         elif kind == set_trash.KIND:
             set_trash.resolve(root, rec, verb)                  # complete = finish the trash / restore, rollback = undo it (both idempotent)
         else:
@@ -565,8 +577,12 @@ def resolve_intent(root: Path, intent_id: str, verb: str) -> dict:
         guard.finish_intent(root, intent_id)
         serve.log_action(root, f'recovery_{verb}', rec.get('label'), None, 'ok')
         if kind == 'flat_move' and verb == 'complete' and rec.get('verb') == 'approve':
-            # a completed legacy approval is an approval: the same idempotent convert-list update as the normal path (F13)
-            result = add_to_convert_list(root, rec.get('approved_set'), result)
+            # a completed legacy approval is an approval: the same idempotent convert-list update as the normal path (F13); an "Approve (views
+            # only)" is marked instead (idempotent too)
+            if rec.get('views_only') and isinstance(rec.get('approved_set'), str):
+                result = mark_views_only_result(root, rec['approved_set'], result)
+            else:
+                result = add_to_convert_list(root, rec.get('approved_set'), result)
     return result
 
 
@@ -618,30 +634,40 @@ def concept_action(root: Path, verb: str, item_id: str, args: dict) -> dict:
             raise ValueError('Invalid ID')
     elif len(parts) != 2:
         raise ValueError('Invalid ID')
+    views_only = args.get('views_only')
+    if views_only is not None and not isinstance(views_only, bool):
+        raise ValueError('views_only must be true or false')
+    if views_only and verb != 'approve':
+        raise ValueError('views_only only applies to approve')
     if verb == 'provisional':
         result = hop_to_provisional(root, kind, name)
         return result | {'undo': _undo('unapprove', f'provisional:{name}', {'to': kind})}
     if verb == 'approve':
         # approval = the processing request (DESIGN_PHASE4.md B / H): once the set is in approved/, it goes on the convert list; the set id's
-        # family namespace is reserved first (phase 5 review row 3)
+        # family namespace is reserved first (phase 5 review row 3). Approve (views only) (`args.views_only`, user 2026-12-05) is the same
+        # approval except that the set is marked views-only instead (convert_list.mark_views_only): claim, fronts and views run, no conversion
         if kind in ('concepts', 'archive', 'provisional'):
             set_trash.refuse_trashed(root, name, 'approving a set with this id')     # its new job would vanish into the trashed set
             check_namespace(root, name)
         if kind in ('concepts', 'archive'):
-            result = add_to_convert_list(root, name, direct_approve(root, kind, name))
+            result = _land(root, name, views_only, lambda: direct_approve(root, kind, name))
             return result | {'undo': _undo('unapprove', f'approved:{name}', {'to': kind})}
         if kind == 'provisional':
-            return add_to_convert_list(root, name, provisional_approve(root, name)) | {'undo': _undo('unapprove', f'approved:{name}')}
-        result = legacy_approve(root, kind, parts)
-        result = add_to_convert_list(root, (result.get('promoted') or {}).get('set'), result)
+            return _land(root, name, views_only, lambda: provisional_approve(root, name)) | {'undo': _undo('unapprove', f'approved:{name}')}
+        result = legacy_approve(root, kind, parts, views_only=bool(views_only))
+        if not views_only:
+            result = add_to_convert_list(root, (result.get('promoted') or {}).get('set'), result)
         return result | {'undo': _undo('restore', result['undo_id'])}
     if verb == 'unapprove':
         target = args.get('to') if isinstance(args.get('to'), str) else None
+        was_views_only = kind == 'approved' and convert_list.is_views_only(root, name)
         result = unapprove_to(root, kind, name, target)
         target = target or UNAPPROVE_DEFAULT[kind]
         if kind == 'approved':
-            # the inverse returns the set to approved: from provisional through the second hop, from concepts / archive directly
-            back = ('approve', f'{target}:{name}')
+            # the inverse returns the set to approved: from provisional through the second hop, from concepts / archive directly; an Unapprove
+            # of a views-only set must not become an ordinary (converting) approval when undone
+            back = ('approve', f'{target}:{name}', {'views_only': True} if was_views_only else None)
+            result = _clear_views_only_result(root, name, result)
         else:
             back = ('provisional', f'{target}:{name}')
         return result | {'undo': _undo(*back)}
@@ -687,6 +713,54 @@ def add_to_convert_list(root: Path, set_name: str | None, result: dict) -> dict:
     return result
 
 
+def _unmark_after_failure(root: Path, set_name: str) -> None:
+    """Best effort: take a views-only marker (and the exclude lines it added) away again after an approval that did not happen."""
+    try:
+        convert_list.clear_views_only(root, set_name)
+    except Exception:  # noqa: BLE001  (the error being raised is the one that matters; a stale marker is cleared by the next approval)
+        pass
+
+
+def mark_views_only_result(root: Path, set_name: str, result: dict) -> dict:
+    """The views-only twin of add_to_convert_list for an approval that already happened (a Recovery Complete): mark the set, never list it. A
+    failure is a `warning` (use Release / mark again), the move stands."""
+    try:
+        result['views_only'] = convert_list.mark_views_only(root, set_name)
+    except Exception as exc:  # noqa: BLE001
+        result['views_only'] = None
+        result['warning'] = '; '.join(([result['warning']] if result.get('warning') else [])
+                                      + [f'{set_name} could not be marked views-only ({type(exc).__name__}: {exc}); it is NOT on the convert list'])
+    return result
+
+
+def _clear_views_only_result(root: Path, set_name: str, result: dict) -> dict:
+    """After the set left approved/ (Unapprove, a normal Approve): end its views-only state. A failure is a `warning`; the move stands."""
+    try:
+        cleared = convert_list.clear_views_only(root, set_name)
+        if cleared['was']:
+            result['views_only_cleared'] = cleared['removed']
+    except Exception as exc:  # noqa: BLE001
+        result['warning'] = '; '.join(([result['warning']] if result.get('warning') else [])
+                                      + [f'the views-only record of {set_name} could not be cleared ({type(exc).__name__}: {exc})'])
+    return result
+
+
+def _land(root: Path, set_name: str, views_only: object, move) -> dict:
+    """An approval that lands `set_name` in approved/ (`move()` does the folder move and returns its result): the ordinary one puts the set on
+    the convert list afterwards (a stale views-only record of an earlier approval is ended first); Approve (views only) marks it BEFORE the
+    move (a failure refuses the approval, nothing moved; a failed move takes the marker away again) and never lists it."""
+    if not views_only:
+        result = move()
+        return add_to_convert_list(root, set_name, _clear_views_only_result(root, set_name, result))
+    marked = convert_list.mark_views_only(root, set_name)
+    try:
+        result = move()
+    except BaseException:
+        _unmark_after_failure(root, set_name)
+        raise
+    return result | {'views_only': marked, 'convert_list': None}
+
+
 # ------------------------------------------------------------------------------------------------------------------ set verbs
 
 # ------------------------------------------------------------------------------------------------ phase 3: approvals and builds
@@ -728,6 +802,8 @@ def _ensure(queue: taskqueue.TaskQueue, lane: str, key: str, key_with_fp, curren
     row the user cancelled for this generation queued again (re-check R8); reconcile never resurrects it."""
     task = queue.by_key(key)
     if task is None:
+        if key_with_fp is not None and current():              # no row (a rebuilt queue, a build published elsewhere) but nothing to do
+            return 'current'
         queue.enqueue(lane, key, set_name, unit, args, priority, approval_gen=gen)
         return 'queued'
     state = task['state']
@@ -777,8 +853,8 @@ def _ensure_layers(root: Path, set_name: str, unit: dict, approved: dict, retry_
     module = builds.module_dir(root, unit['model_set'], unit['job'], unit['race'], unit['module'])
 
     def current() -> bool:
-        ptr = builds.pointer_at(module, lod)
-        return bool(ptr) and ptr.get('fingerprint') == builds.fingerprint_module(module, lod)
+        # published, the fingerprint of now, and the label edits of now (a repaint is a change the shadow's fingerprint cannot see)
+        return builds.build_problem(module, lod) is None
     return _ensure(taskqueue.for_root(root), 'layers', builds.layer_key(set_name, key, lod, job, sha),
                    lambda: builds.layer_key(set_name, key, lod, job, sha, builds.fingerprint_module(module, lod)), current, retry_failed,
                    set_name, key, _layer_args(root, unit, lod, sha), 5, gen, explicit)
@@ -829,11 +905,13 @@ def task_approved(root: Path, task: dict, derived: dict | None = None) -> bool:
         entry.get('glb_sha256') == args.get('glb_sha256') and task.get('approval_gen') in (None, gen)
 
 
-def ensure_set_tasks(root: Path, info: dict, retry_failed: bool = False) -> dict[str, str]:
+def ensure_set_tasks(root: Path, info: dict, retry_failed: bool = False, rebuild_changed: bool = False) -> dict[str, str]:
     """Queue what an approved set still needs (idempotent; the orchestrator's reconcile step and Approve both call it): the bare task of every live
     race without a published bare build, and a layers task for every approved unit WITHOUT a valid publication and without a live / queued task.
-    A failed unit is only retried when `retry_failed` (a deterministic failure must not loop); a published one (even stale) is left alone; a unit
-    whose pinned source changed is never queued (it needs Back to 3D)."""
+    A failed unit is only retried when `retry_failed` (a deterministic failure must not loop); a published one (even stale) is left alone, unless
+    `rebuild_changed` (the 3D Approve, user 2026-12-04): then a published unit whose inputs changed since its build (`builds.build_problem`: the
+    fingerprint, or label edits repainted after Back to 3D) is built again, and an unchanged one keeps its build (no task); a unit whose pinned
+    source changed is never queued (it needs Back to 3D)."""
     approved = (info['decisions']['lod_approval'] or {}).get('units') or {}
     gen = decisions.approval_gen(info['decisions']['lod_approval'])
     actions: dict[str, str] = {}
@@ -844,6 +922,15 @@ def ensure_set_tasks(root: Path, info: dict, retry_failed: bool = False) -> dict
         key = _unit_key(unit)
         rec = info['builds'].get(key)
         if unit['status'] != 'reduced' or not isinstance(approved.get(key), dict) or rec is None:
+            continue
+        if rebuild_changed and rec['status'] in builds.BUILT:
+            module = builds.module_dir(root, unit['model_set'], unit['job'], unit['race'], unit['module'])
+            try:
+                changed = builds.build_problem(module, rec['lod'])
+            except (OSError, ValueError) as exc:
+                changed = f'{type(exc).__name__}: {exc}'
+            if changed:
+                actions[key] = _ensure_layers(root, info['name'], unit, approved[key], True, gen, explicit=True)
             continue
         if rec['status'] in builds.BUILT + (builds.SOURCE_CHANGED, builds.NEEDS_REVIEW, 'queued', 'building') or \
                 (rec['status'] in ('failed', builds.CANCELLED) and not retry_failed):
@@ -929,21 +1016,27 @@ def approve_3d(root: Path, set_name: str, rev: object, args: dict) -> dict:
                 approved[key]['mirror'] = dict(unit['mirror'])
         data = decisions.approve_3d(root, set_name, rev, writes, approved, info['required_races'])
         queue_error = None
+        built: dict[str, str] = {}
         try:
             catalog.invalidate()
             fresh = catalog.derive_one(root, set_name)
             if fresh:
-                ensure_set_tasks(root, fresh, retry_failed=True)
+                # only what changed since its published build is built again (user 2026-12-04: after Back to 3D a repainted / re-picked /
+                # re-mirrored unit, or one whose code / inputs changed); an unchanged unit keeps its build, and the set's Aligned choices
+                # (Amounts, Shoes, Hands, fits: pipeline_v2.json top-level keys, never cleared by Back to 3D) stay as they were
+                built = ensure_set_tasks(root, fresh, retry_failed=True, rebuild_changed=True)
         except Exception as exc:  # noqa: BLE001  (the approval stands; the reconcile step queues the work)
             queue_error = f'{type(exc).__name__}: {exc}'
-    out = {'ok': True, 'undo': _undo('unapprove', f'set:{set_name}', {'to': '3d'}, data['rev']), 'rev': data['rev'], 'queued': len(live)}
+    units_built = sorted(k for k, v in built.items() if not k.startswith('bare:') and v in ('queued', 'retried', 'running', 'waiting'))
+    out = {'ok': True, 'undo': _undo('unapprove', f'set:{set_name}', {'to': '3d'}, data['rev']), 'rev': data['rev'],
+           'queued': len(units_built), 'building': units_built, 'kept': len(live) - len(units_built)}
     return out | ({'queue_error': queue_error} if queue_error else {})
 
 
 def _amount_arg(raw: object, kind: str, races: list[str], groups_of: dict | None = None) -> dict[str, dict[str, int]]:
     """args.amount = {race: {group: 0..100}}: the client's FULL map (every live race, every group of the kind; `groups_of` = {race: groups}
-    where a race has more, the Shoulders: catalog.amount_groups). Another set of races is a 409 `changed`; a missing / unknown group or a bad
-    value a 400."""
+    where a race has more or fewer: the Shoulders, Glove size, Boot tops, an armour race without boots: catalog.amount_groups). Another set of
+    races is a 409 `changed`; a missing / unknown group or a bad value a 400."""
     if not isinstance(raw, dict):
         raise ValueError('args.amount is required: {race: {group: 0..100}} for every race the client displayed')
     diffs = _diff('race', {r: True for r in raw}, {r: True for r in races}, str)
@@ -1060,6 +1153,30 @@ def _fit_arg(key: str, raw: object, states: dict) -> dict[str, bool]:
     return dict(raw)
 
 
+def _hands_text(choice: dict) -> str:
+    return f"{choice.get('join')} join, {'game hands' if choice.get('game') else 'own hands'}"
+
+
+def _hands_arg(raw: object, states: dict) -> dict[str, dict]:
+    """args.hands = {race: {join: wrist | elbow, game: bool}} of an outfit set: the hands choice the client displayed for every race whose build
+    has the hand joins (catalog.hands_of_set, its `choice`). Another set of races or another choice is a 409 `changed`, a value of the wrong form a
+    400; Game hands at the wrist on a race whose bare build has no hand layers (built before the hand joins) a 409 asking for a rebuild. Absent (a
+    client from before the Hands box): the shown choices."""
+    shown = {race: state['choice'] for race, state in states.items()}
+    if raw is None:
+        raw = shown
+    if not isinstance(raw, dict) or any(decisions.hand_choice_problem(c, decisions.HAND_JOINS) for c in raw.values()):
+        raise ValueError('args.hands must be {race: {join: wrist | elbow, game: true | false}} for every race with the hand joins')
+    diffs = _diff('hands', raw, shown, _hands_text)
+    if diffs:
+        raise guard.Changed('the hands changed since the set was displayed (' + '; '.join(diffs[:6]) + '); review them again', changes=diffs)
+    missing = [race for race, c in raw.items() if c['game'] and c['join'] == 'wrist' and not states[race]['bare_hands']]
+    if missing:
+        raise guard.Changed('Game hands at the wrist need the bare hand layers, which the bare build of ' + ', '.join(missing) + ' does not have: '
+                            'rebuild the bare layers (or untick Game hands)', changes=[f'hands {race}: the bare build has no hand.l / hand.r' for race in missing])
+    return {race: dict(c) for race, c in raw.items()}
+
+
 def _hand_fit_arg(raw: object, states: dict) -> dict[str, bool]:
     return _fit_arg('hand_fit', raw, states)
 
@@ -1109,6 +1226,8 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
         fit_states, foot_states = catalog.hand_fit_of_set(info), catalog.foot_fit_of_set(info)
         fit = _hand_fit_arg(args.get('hand_fit'), fit_states)
         foot = _foot_fit_arg(args.get('foot_fit'), foot_states)
+        hand_states = catalog.hands_of_set(info)
+        hands = _hands_arg(args.get('hands'), hand_states)
         to_save = _amount_to_save(root, info, given)
         changed = [k for k, rec in info['builds'].items() if rec['status'] == builds.SOURCE_CHANGED]
         if changed:
@@ -1132,6 +1251,8 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
             try:
                 if builds.source_fingerprint(module, rec['lod']) != (builds.module_snapshot(module, rec['lod'])[0] or {}).get('fingerprint'):
                     stale.append(f'{key} (code or inputs changed since the build)')
+                elif builds.edits_problem(module, rec['lod']):          # repainted since the build (user 2026-12-04)
+                    stale.append(f'{key} ({builds.edits_problem(module, rec["lod"])})')
                 if builds.mirror_choice(module) != approved[key].get('mirror'):
                     stale.append(f'{key} (the mirror choice is not the one the 3D approval froze; send the set back to 3D)')
                 if builds.file_sha256(builds.source_glb(module, rec['lod'])) != approved[key].get('glb_sha256'):
@@ -1220,6 +1341,17 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                             continue
                         entry['slots'] = dict(variants)
                     ready_map[race] = entry
+            # the hands of every race (an outfit with the hand joins, user 2026-12-03): the arm-end layers shown with the outfit layer, own ones
+            # from the unit's slot list above, game ones from the race's bare build (both re-read under the publish locks just now)
+            ready_hands = {}
+            for race, choice in hands.items():
+                own = (ready_units[race].get('outfit') or {}).get('slots', {})
+                ptr = builds.bare_snapshot(root, race, fresh=True)[0] or {}
+                pieces = catalog.hand_pieces(choice, own, ptr.get('slots') or {})
+                if pieces != hand_states[race]['pieces']:
+                    changes.append(f'hands {race}: the arm ends of the approved builds are not the ones displayed')
+                    continue
+                ready_hands[race] = choice | {'pieces': pieces}
             if changes:
                 raise guard.Changed('the layers changed while approving (' + '; '.join(changes[:6]) + '); review them again', changes=changes)
             # Phase 4 review F11: the pinned source digest and the input fingerprints are validated AGAIN here, at commit, under the publish
@@ -1245,11 +1377,13 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
             ready = {'schema': 1, 'set': set_name, 'kind': info['kind'], 'approved_at': stamp, 'approval_id': approval_id,
                      'races': {race: {'amount': given[race], 'units': ready_units[race]} | ({'shoes': ready_shoes[race]} if race in ready_shoes else {})
                                | ({'hand_fit': ready_fit[race]} if race in ready_fit else {})
-                               | ({'foot_fit': ready_foot[race]} if race in ready_foot else {}) for race in races}, 'bare': bare_dirs}
+                               | ({'foot_fit': ready_foot[race]} if race in ready_foot else {})
+                               | ({'hands': ready_hands[race]} if race in ready_hands else {}) for race in races}, 'bare': bare_dirs}
             raw = decisions.ready_bytes(ready)
             chosen = {race: choice for race, (choice, _donor) in shoes.items()}
             aligned = {'time': stamp, 'approval_id': approval_id, 'units': units, 'amount': given, 'bare': {r: now_bare[r] for r in races},
-                       'ready_sha256': decisions.ready_digest(raw)} | ({'shoes': chosen} if chosen else {}) | ({'hand_fit': dict(fit)} if fit else {}) | ({'foot_fit': dict(foot)} if foot else {})
+                       'ready_sha256': decisions.ready_digest(raw)} | ({'shoes': chosen} if chosen else {}) | ({'hand_fit': dict(fit)} if fit else {}) | ({'foot_fit': dict(foot)} if foot else {}) \
+                | ({'hands': {race: dict(c) for race, c in hands.items()}} if hands else {})
             # the fit values: what was approved IS the effective value (checked above), so only races with a saved choice are written again (an
             # unsaved race stays on its default); the frozen values are in aligned_approval
             data = decisions.approve_aligned(root, set_name, rev, aligned, to_save, decisions.models_dir(root, set_name) / decisions.READY, raw, chosen,
@@ -1372,7 +1506,7 @@ def _finish_set(root: Path, verb: str, set_name: str, result: dict) -> dict:
 
 def set_amount(root: Path, data: object) -> dict:
     """POST /api/v2/amount {id: "set:S", race, group, value, rev}: save one Amount. The group must match the set's kind (outfit: `outfit` /
-    `shoes`; armour: `body` / `limbs`; plus `shoulders` for a race whose shown main layer has the shoulder split: catalog.amount_groups). Needs the 3D approval (the sliders live in Aligned). A different value bumps the rev; the stage stays (a
+    `shoes`; armour: `body` / `gloves` / `boots` (user 2026-12-05; `limbs` for both before, no longer accepted); plus `shoulders` for a race whose shown main layer has the shoulder split and `glove_size` / `boot_tops` / `knee_size` for a race whose shown gloves / boots / torso have that morph target: catalog.amount_groups). Needs the 3D approval (the sliders live in Aligned). A different value bumps the rev; the stage stays (a
     Completed set shows the "amount changed since approval" badge until it is approved again). `value: null` deletes the saved Amount: the
     automatic one is shown again (user 2026-12-02, DESIGN_PHASE3.md K); nothing saved = nothing written. The answer adds `auto` = the race's
     {group: automatic Amount entry | null} (catalog.auto_amounts)."""
@@ -1449,6 +1583,50 @@ def set_shoes(root: Path, data: object) -> dict:
             'state': catalog.shoes_of_set(fresh).get(race) if fresh else None}
 
 
+def set_hands(root: Path, data: object) -> dict:
+    """POST /api/v2/hands {id: "set:S", race, join, game, rev}: save the hands choice of one race of an OUTFIT set (user 2026-12-03, the Hands
+    box): `join` auto | wrist | elbow (auto = the builder's pick), `game` true (the game's hand / forearm + hand) | false (the outfit's own fitted
+    arm ends). `join: null` clears the saved choice (the default is shown again: Game hands, the builder's join). Needs the 3D approval and a
+    build with the hand joins. A different value bumps the rev; the stage stays (a Completed set shows "hands changed since approval" until it
+    is approved again)."""
+    if not isinstance(data, dict) or not isinstance(data.get('id'), str) or not data['id'].startswith('set:'):
+        raise ValueError('id (set:<name>) is required')
+    set_name = serve.safe_name(data['id'].removeprefix('set:'))
+    set_trash.refuse_trashed(root, set_name, 'changing it')
+    rev, race = data.get('rev'), data.get('race')
+    if rev is None:
+        raise ValueError('rev is required')
+    if not isinstance(race, str):
+        raise ValueError('race is required')
+    choice = None
+    if data.get('join') is not None:
+        choice = {'join': data.get('join'), 'game': data.get('game')}
+        problem = decisions.hand_choice_problem(choice)
+        if problem:
+            raise ValueError(f'hands {problem}')
+    if not catalog.derive_one(root, set_name):
+        raise catalog.NotFound(f'Unknown set {set_name}')
+    with decisions.set_lock(root, set_name):
+        info = catalog.derive_one(root, set_name)
+        if not info:
+            raise catalog.NotFound(f'Unknown set {set_name}')
+        _check_writable(info, rev)
+        if info['kind'] != 'outfit':
+            raise ValueError(f'a {info["kind"]} set has no hands choice (its gloves are the Gloves dropdown)')
+        if race not in info['races']:
+            raise ValueError(f'{race} is not a live race of {set_name}')
+        if not info['locked']:
+            raise ValueError(f'{set_name} is not approved in 3D yet')
+        if not catalog.hands_of_set(info).get(race):
+            raise ValueError(f'{race} has no hand joins in {set_name} (a build from before the hand joins: rebuild it; or a mirrored unit, whose '
+                             'hand join is its Mirror choice)')
+        result = decisions.set_hands(root, set_name, rev, race, choice)
+    catalog.invalidate()
+    fresh = catalog.derive_one(root, set_name)
+    return {'ok': True, 'rev': result['rev'], 'hands': result['hands'], 'stage': fresh['stage'] if fresh else None,
+            'state': catalog.hands_of_set(fresh).get(race) if fresh else None}
+
+
 def set_hand_fit(root: Path, data: object) -> dict:
     """POST /api/v2/hand_fit {id: "set:S" (or set: "S"), race, on, rev}: save the Fit glove hands checkbox of one race of an ARMOUR set (user
     2026-12-01): `on` true | false. Needs the 3D approval and a set with a `right_gauntlet_boot` module; `on: true` needs the race's published gauntlet
@@ -1510,10 +1688,10 @@ def _set_fit(root: Path, data: object, key: str) -> dict:
 
 
 # run_now: the monster lane (phase 5); label_review: queue the label review of a set (label_review_lane.enqueue); colour_lod: queue the colour
-# LODs of some units (colour_lod_lane.enqueue)
-QUEUE_OPS = ('retry', 'cancel', 'kill_retry', 'rebuild_stale', 'run_now', 'label_review', 'colour_lod')
+# LODs of some units (colour_lod_lane.enqueue); clean_hems / clean_hems_undo: the 3D dialog's Clean hems and its Undo (clean_hems.py, synchronous)
+QUEUE_OPS = ('retry', 'cancel', 'kill_retry', 'rebuild_stale', 'run_now', 'label_review', 'colour_lod', 'clean_hems', 'clean_hems_undo')
 VIEW_OPS = ('convert_with_views', 'view_exclude', 'view_regenerate')      # the Approved modal's view choices (user request 2026-11-28)
-PIPELINE_OPS = ('service', 'mode', 'settings', 'check_tripo', 'release', 'view_retry', 'convert_reset', 'accept_drift',
+PIPELINE_OPS = ('service', 'mode', 'settings', 'check_tripo', 'release', 'release_views_only', 'view_retry', 'convert_reset', 'accept_drift',
                 'colab_stop_instances') + VIEW_OPS     # phase 4 (H); colab_stop_instances: the Colab backend's "Stop Colab instances" (colab_status.StopInstances)
 SHA256 = re.compile(r'[0-9a-f]{64}')
 DRIFT = ' colour DRIFT'
@@ -1974,11 +2152,58 @@ def release_set(root: Path, set_id: object) -> dict:
     prefixes = sorted({job['set'] for job in convert_list.staged_jobs(root) if catalog.job_set(job['job'], races, root) == set_id})
     if not prefixes and set_id not in catalog.derive_all(root)['sets']:
         raise catalog.NotFound(f'Unknown set {set_id}')
+    marked = set_id in convert_list.read_views_only(root)
     added = convert_list.add_sets(root, [set_id], extra=prefixes)
     result = {'ok': True, 'set': set_id} | added
-    if added['excluded']:
-        result['warning'] = f'{set_id} is still excluded by {", ".join(added["excluded"][set_id])}: remove that line from convert_sets.txt by hand'
+    if marked:
+        # "Approve (views only)": the set is listed now; the marker's own exclude lines (they were holding it back) go, then the record. The
+        # excludes are reported again from the file as it is after that (the marker's lines must not read as "still excluded").
+        try:
+            cleared = convert_list.clear_views_only(root, set_id)
+            result['views_only_cleared'] = cleared['removed']
+        except Exception as exc:  # noqa: BLE001  (the set is listed; its exclude lines stay until the record is repaired)
+            result['warning'] = (f'{set_id} was added, but its views-only record could not be cleared ({type(exc).__name__}: {exc}); '
+                                 'its exclude lines still hold the conversion back')
+            return result
+        pats = convert_list.patterns(root)
+        found = sorted({p for line in added['added'] + added['present'] for p in convert_list.excluded_by(line, pats)})
+        result['excluded'] = {set_id: found} if found else {}
+    if result['excluded']:
+        result['warning'] = f'{set_id} is still excluded by {", ".join(result["excluded"][set_id])}: remove that line from convert_sets.txt by hand'
     return result
+
+
+def release_views_only(root: Path, sets: object = None) -> dict:
+    """op release_views_only {sets?: [set id]}: Release every views-only set whose views are complete (progress.views_only_state == 'done': every live
+    unit has all its views, nothing flags them), through release_set one by one. `sets` = the ones the client listed in its confirmation: only
+    those that are still views-only and complete are released (a set that finished meanwhile waits for the next click). Returns {ok, released:
+    [set], skipped: {set: why}, failed: {set: error}}."""
+    import progress
+    if sets is not None and (not isinstance(sets, list) or not all(isinstance(x, str) and NAME.fullmatch(x) for x in sets)):
+        raise ValueError('sets must be a list of set ids')
+    marked = convert_list.read_views_only(root)
+    wanted = sorted(marked) if sets is None else sorted(set(sets))
+    catalog.invalidate()
+    derived = catalog.derive_all(root)['sets']
+    released, skipped, failed = [], {}, {}
+    for name in wanted:
+        if name not in marked:
+            skipped[name] = 'not a views-only set (any more)'
+            continue
+        info = derived.get(name)
+        if info is None:
+            skipped[name] = 'not claimed yet, or in the trash'
+        elif info.get('recovering') or info.get('derive_error'):
+            skipped[name] = 'the set is being recovered or damaged'
+        elif progress.views_only_state(info['units']) != 'done':
+            skipped[name] = 'its views are not complete yet'
+        else:
+            try:
+                release_set(root, name)
+                released.append(name)
+            except Exception as exc:  # noqa: BLE001  (one set's refusal never stops the others)
+                failed[name] = f'{type(exc).__name__}: {exc}'
+    return {'ok': True, 'released': released, 'skipped': skipped, 'failed': failed}
 
 
 def drift_images(reasons: list[str]) -> dict:
@@ -2128,6 +2353,9 @@ def pipeline_op(root: Path, data: dict, ctx: dict | None) -> dict:
     elif op == 'release':
         result = release_set(root, data.get('set'))
         detail = f'{data.get("set")}: added {result["added"]}'
+    elif op == 'release_views_only':
+        result = release_views_only(root, data.get('sets'))
+        detail = f'released {len(result["released"])}: {", ".join(result["released"])}; skipped {len(result["skipped"])}; failed {len(result["failed"])}'
     elif op == 'view_retry':
         result = view_retry(root, data.get('name'))
         detail = str(data.get('name'))
@@ -2195,6 +2423,13 @@ def queue_op(root: Path, data: object, ctx: dict | None = None) -> dict:
         # the 3D dialog's "Queue label review" (label_review_lane.py): one task = prepare -> Sonnet judges -> apply for the whole set
         result = label_review_lane.enqueue(root, data)
         _log_op(root, 'label_review', f'task {result["id"]} {result["key"]}')
+        return result
+    if data['op'] in ('clean_hems', 'clean_hems_undo'):
+        # the 3D dialog's "Clean hems" (clean_hems.py): label edits on the faces nobody painted, at the selected LODs; runs at once
+        import clean_hems
+        result = (clean_hems.run if data['op'] == 'clean_hems' else clean_hems.undo)(root, data)
+        faces = result['totals']['faces'] if data['op'] == 'clean_hems' else result['undone']['faces']
+        _log_op(root, data['op'], f'{result["set"]}: {faces} faces')
         return result
     if data['op'] == 'colour_lod':
         # the 3D dialog's "Colour LODs" (colour_lod_lane.py): one task per unit = colour_lod.py <module_dir> --force (0.8C / 0.4C / 0.2C / 0.1C)

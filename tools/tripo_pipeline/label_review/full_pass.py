@@ -16,6 +16,8 @@ Order: prepare body + gloves (Blender renders, one set at a time: a machine-wide
 A unit folder without candidates is skipped. Everything is written through the app's /api/v2/label_edits by those scripts (optimistic
 concurrency; the user's own edits always win). This script never approves, rejects or changes a LOD pick, and it refuses a set that is
 not in the 3D stage (approved / trashed sets), again before the judges start and before anything is applied.
+A unit whose selected LOD has KNIFE CUTS (3D Paint, user 2026-12-04) is not reviewed: its saved faces are numbered on the cut mesh and the
+review works on the GLB's own faces (summary `cut_units_skipped`; the app refuses such a save with 409 `cuts` anyway).
 
 Judges: `claude -p` (JUDGE_ARGS below; the prompt on stdin, cwd = the repo), about `--per-judge` (3) folders each, at most `--judges`
 at once; a folder left without a valid decisions.json is given to one more judge (`--judge-retries`). Prompts: judge_prompts.py.
@@ -197,6 +199,12 @@ def stage_problem(item: dict) -> str | None:
 CANDIDATES = {'body': 'suspects.json', 'outfit': 'suspects.json', 'gloves': 'candidates.json', 'pads': 'candidates.json'}
 STALE = {'body': ('decisions.json', 'applied.json'), 'outfit': ('decisions.json', 'applied.json'), 'gloves': ('decisions.json',),
          'pads': ('decisions.json', 'candidates.json')}
+
+
+def has_cuts(unit: dict) -> bool:
+    """The unit's selected LOD has knife cuts saved with its label edits (`label_edits.<lod>.cuts` of the app's item)."""
+    entry = (unit.get('label_edits') or {}).get(unit.get('lod'))
+    return bool(isinstance(entry, dict) and entry.get('cuts'))
 
 
 def body_dir(root: Path, unit: dict) -> Path:
@@ -465,6 +473,8 @@ class FullPass:
                       'judges': old.get('judges', []) if resumed else [], 'partials': [], 'failures': [], 'judge_notes': [],
                       'totals': {}, 'resumed_from': old.get('started') if resumed else None}
         self.judge_n = max([j.get('n', 0) for j in self.state['judges']] + [0])
+        if getattr(self, 'cut_skipped', None):
+            self.state['cut_units_skipped'] = list(self.cut_skipped)
         if self.only:
             self.state['only'] = [{'race': r, 'module': m, 'lod': lod} for r, m, lod in self.only]
         if not resumed:
@@ -779,11 +789,22 @@ class FullPass:
         if problem:
             raise Refused(problem)
         self.units = [u for u in item.get('units') or [] if u.get('status') == 'reduced' and u.get('lod') and u.get('model_set') and u.get('job')]
+        # knife cuts (user 2026-12-04): the saved faces of a cut LOD are numbered on its cut mesh, the review works on the GLB's own faces
+        # (and the app refuses its saves there). Such a unit is left out, with a line in the log and the summary.
+        cut = [u for u in self.units if has_cuts(u)]
+        if cut:
+            self.units = [u for u in self.units if not has_cuts(u)]
+            self.cut_skipped = [f"{u['race']}/{u['module']} {u['lod']}" for u in cut]       # (into the summary by begin())
+            self.say('not reviewed (the LOD has knife cuts, the label review works on the uncut faces): ' + ', '.join(self.cut_skipped))
+            if not self.units:
+                raise Refused('nothing to review: every unit has knife cuts at its selected LOD (the label review works on the uncut faces)')
         self.all_units = list(self.units)
         if self.only:
             wanted = {(r, m): lod for r, m, lod in self.only}
             self.units = [u for u in self.units if (u['race'], u['module']) in wanted]
             if not self.units:
+                if any((u['race'], u['module']) in wanted for u in cut):
+                    raise Refused('nothing to review: the requested units have knife cuts at their selected LOD (the label review works on the uncut faces)')
                 raise Refused('nothing to review: none of the requested units is a reduced unit with a selected LOD')
             for u in self.units:
                 asked = wanted[(u['race'], u['module'])]

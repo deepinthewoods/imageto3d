@@ -21,6 +21,13 @@
 // variant boot pair `lower_leg_footfit.r/.l` (the boot's foot moved, turned and lengthened about the ankle onto the game foot); a per-race
 // checkbox (POST /api/v2/foot_fit, Approve sends `foot_fit`) makes this set's own boots come from it, under the keys `lower_leg.r/.l`. Default on too.
 //
+// Outfit hands (user 2026-12-03, DESIGN_PHASE3.md M): an outfit built with the hand joins (`item.hands[race]`, build metrics.hands.active) ends
+// its outfit layers at the game body's elbow rings; per race a Hands box picks the arm ends shown with them: **Game hands** (default on) = the
+// race's bare hand.r/.l with this set's generated forearms forearm_gen.r/.l (Join: Wrist) or the bare lower_arm.r/.l (Join: Elbow); off = this
+// set's own fitted arm ends forearm_gen.r/.l + hand_gen.r/.l. Join Auto = the builder's pick (`item.hands[race].auto`, its reason is the tooltip).
+// Saved at once (POST /api/v2/hands), Approve sends the shown choice of every race (`hands`); the own arm ends move with the outfit's Amount.
+// A build from before the hand joins (and a mirrored unit) shows its outfit layer with its own hands, as before.
+//
 // Automatic Amount (user 2026-12-02, DESIGN_PHASE3.md K): an Amount that was never saved shows the server's automatic value
 // (`item.auto_amount[race][group].value`, from the builds' inside curves) marked "auto"; a saved one shows an "auto" button that deletes it again
 // (POST /api/v2/amount with value null). A build without the curve shows DEFAULT_AMOUNT and "rebuild for auto". The race selector lists the races
@@ -31,11 +38,22 @@
 // with its own auto value, reset, save and approval like every Amount group. The viewer drives `fill` with the Amount and `fill_shoulders` with
 // it (viewer.setLayerMorph's second weight); Hold Space puts both at 0.
 //
+// Gloves / Boots Amounts and the radial morph sliders (user 2026-12-05, DESIGN_PHASE3.md S; amount_groups.js): an armour race has a Gloves
+// and a Boots Amount (one "Gloves & boots" slider before; a value saved then counts for both until one is moved), and, while its shown
+// gloves / boots have the morph target, a "Slim gloves" slider (`glove_size`: slimmer across the arm, never shorter; 0 = as built, no auto
+// value) and a "Boot tops" slider (`boot_top`: the shaft above the knee flared out of the thigh; also an outfit's own knee-join shoes; auto
+// value from its own curve). Both are Amount groups (`glove_size`, `boot_tops`): saved, reset and approved like every other; the viewer
+// drives the targets through the layers' `morphs` weights, also on another set's gloves / boots picked in the dropdowns.
+// Knee size (user 2026-12-05, DESIGN_PHASE3.md T): a plate set with knee cops has a "Knee size" slider under Body (`knee_size`: the torso's
+// `knee_cop` target, each cop scaled about its knee so it overlaps the boot top; 0 = as built, no auto value), saved / reset / approved alike.
+//
 // Approve (phase 3 review fixes): it is only possible when every unit of every race has a build AND the composition on screen holds
 // every required layer (the bare head and the set's own slots) with no load failure; it sends exactly what the reviewer saw (the build
 // id of every unit, the bare build id of every race, the amounts) and a 409 (changed / stale / rev) reloads, lists what changed and
 // stays on the set. Sliders belong to the race and set they were drawn for (disabled synchronously when the race changes).
 // The item is polled while ANY build or rebuild task of the set is queued / running / stalled.
+// Back to 3D (user 2026-12-04): clears the 3D approval and opens the set's 3D modal on the race shown here, in Paint mode (host.openIn handoff);
+// approving there again rebuilds only what changed (a repainted unit shows as stale with its reason until its rebuild is published).
 // Approve (phase 3 re-check R1): the click captures the composition generation (bumped on every compose / item replacement / race change)
 // and the exact displayed ids; after the pending Amount saves it ABORTS (no POST, "the view changed - check it and approve again", a fresh
 // gesture needed) when the generation or an id changed or the composition is not fully loaded.
@@ -56,6 +74,9 @@ import { refresh } from './state.js';
 import { toast } from './toast.js';
 import { badge, button, h, pretty, storage } from './util.js';
 import { filters } from './filters.js';
+import { DEFAULT_AMOUNT, LIMB_MORPH_GROUP, MORPH_GROUPS, NO_AUTO, TITLES, approvedBefore, approvedOf, groupRows, limbGroup, savedOf } from './amount_groups.js';
+
+export { DEFAULT_AMOUNT, groupOfSlot } from './amount_groups.js';
 
 /** Race and camera carried from one set to the next (the camera relative to the model's size). */
 export const carry = { race: storage.get('aligned.race'), view: null };
@@ -70,22 +91,16 @@ const TASK_ACTIVE = ['queued', 'running', 'stalled'];
 /** A build (or bare build) with a task that is still going: the status alone says "published" while a rebuild runs. */
 const taskActive = build => TASK_ACTIVE.includes(build?.task?.state);
 const buildBusy = build => ['queued', 'building'].includes(build?.status) || taskActive(build);
+/** Where a layer task is in the queue (`build.queue` / `bare build.queue`, catalog.attach_queue; user 2026-12-04): running now, or queued with its
+ *  place in the order the orchestrator starts them in (a layers task also waits for the bare layers of its race when those are queued). */
+const queueText = q => (!q ? null : q.state === 'running' ? 'running now'
+  : `queued, position ${q.position} of ${q.of}${q.after_bare ? ', after the bare layers of its race' : ''}`);
+/** The set line of the notes: `item.rebuild` {total, current, waiting, running, position} while stale builds are being rebuilt. */
+const rebuildText = r => (!r ? null : `Rebuilding stale layers: ${r.current} of ${r.total} builds current`
+  + `${r.running ? `, ${r.running} running` : ''}${r.waiting ? `, ${r.waiting} queued${r.position ? ` (first at position ${r.position})` : ''}` : ''}.`);
 /** `/files/tools/preview/cache/layers/<race>/<bare build id>/<slot>.glb` -> the build id (the item does not carry it separately). */
 const idFromUrl = url => /\/layers\/[^/]+\/([^/?#]+)\/[^/?#]+(?:[?#].*)?$/.exec(String(url || ''))?.[1] ?? null;
 
-/** The Amount shown when none was saved for a set / race / group and the build has no inside curve (user 2026-11-28; otherwise the automatic one). */
-export const DEFAULT_AMOUNT = 0;
-
-/** Amount groups of a set kind: [[group, label]]. Outfit sets have one (two with separate shoes), armour sets a body and a gloves-and-boots slider.
- *  `shoulders`: the race's shown outfit / torso layer has the second morph target `fill_shoulders` (the gnome's shoulder + neck region, user
- *  2026-12-03, DESIGN_PHASE3.md L; `item.amount_groups[race]`): a Shoulders slider right under the outfit's / body's. */
-export const SHOULDERS = ['shoulders', 'Shoulders'];
-export const groupsFor = (kind, shoes = false, shoulders = false) => (kind === 'outfit'
-  ? [['outfit', shoes ? 'Outfit' : 'Amount'], ...(shoulders ? [SHOULDERS] : []), ...(shoes ? [['shoes', 'Shoes']] : [])]
-  : [['body', 'Body'], ...(shoulders ? [SHOULDERS] : []), ['limbs', 'Gloves & boots']]);
-/** Which Amount group a layer slot belongs to (an outfit's lower_leg.* / foot.* are its shoes; an armour's hand-fitted gloves lower_arm_handfit.* are limbs). */
-export const groupOfSlot = (slot, kind = 'armour') => (kind === 'outfit' ? (/^(lower_leg|foot)\./.test(slot) ? 'shoes' : 'outfit')
-  : slot === 'outfit' ? 'outfit' : slot === 'torso' ? 'body' : slot.startsWith('lower_') ? 'limbs' : null);
 /** The glove variant slots of the Fit glove hands choice: the plain slot each replaces (tools/layers: lower_arm_handfit.r/.l). */
 export const HAND_FIT_SLOTS = { 'lower_arm.r': 'lower_arm_handfit.r', 'lower_arm.l': 'lower_arm_handfit.l' };
 /** ... and the boot variant slots of the Fit boot feet choice (tools/layers: lower_leg_footfit.r/.l). */
@@ -101,6 +116,30 @@ export const SHOE_JOINS = {
   ankle: { label: 'Ankle', above: 'outfit_above_ankle', low: 'foot' },
   knee: { label: 'Knee', above: 'outfit_above_knee', low: 'lower_leg' },
 };
+/** Where an outfit's arm ends join it (tools/layers ARM_END_SLOTS): the label of each join of the Hands box. */
+export const HAND_JOINS = { wrist: 'Wrist', elbow: 'Elbow' };
+/** "Wrist · game hands" / "Elbow · own hands". */
+export const handsText = choice => (!choice ? '' : `${HAND_JOINS[choice.join] ?? choice.join} · ${choice.game ? 'game hands' : 'own hands'}`);
+/**
+ * The arm-end layers shown with an outfit layer that ends at the elbows: [[slot, 'own' | 'bare'], ...] for choice {join, game}, the unit build's
+ * slots `own` and the race's bare slots `bare` (the same rule as tools/preview/v2/catalog.py hand_pieces).
+ */
+export function handPieces(choice, own, bare) {
+  const out = [];
+  for (const s of ['r', 'l']) {
+    const fore = `forearm_gen.${s}`;
+    const hand = `hand_gen.${s}`;
+    if (choice.game && choice.join === 'elbow') {
+      if (`lower_arm.${s}` in bare) out.push([`lower_arm.${s}`, 'bare']);
+      continue;
+    }
+    if (fore in own) out.push([fore, 'own']);
+    if (choice.game && `hand.${s}` in bare) out.push([`hand.${s}`, 'bare']);
+    else if (hand in own) out.push([hand, 'own']);
+    else if (`hand.${s}` in bare) out.push([`hand.${s}`, 'bare']);
+  }
+  return out;
+}
 /** "Ankle · own shoes" / "Knee · barefoot" / "Ankle · shoes of <set>". */
 export const shoesText = (choice, title = null) => (!choice ? '' : `${SHOE_JOINS[choice.join]?.label ?? choice.join} · ${
   choice.source === 'own' ? 'own shoes' : choice.source === 'bare' ? 'barefoot' : `shoes of ${title || pretty(String(choice.source).slice(4))}`}`);
@@ -183,6 +222,7 @@ async function showComposite(modal, host, { readOnly }) {
   const amounts = {};                               // race -> {group: 0..100}, the local copy of the saved Amount
   const shoePicks = {};                             // race -> {join, source}: the shoe choice made here (saved in the background)
   const fitPicks = { hand_fit: {}, foot_fit: {} };  // key -> race -> true | false: the Fit glove hands / Fit boot feet choice made here (saved in the background)
+  const handPicks = {};                             // race -> {join: auto | wrist | elbow, game}: the Hands choice made here (saved in the background)
   const layerLists = new Map();                     // race -> GET /api/v2/layers response (possibly out of date: see listState)
   const listState = new Map();                      // race -> {sig, stale, pending}: what the kept list was read for (listCurrent)
   let prefetchGen = 0;                              // bumped to stop a running background prefetch
@@ -253,6 +293,17 @@ async function showComposite(modal, host, { readOnly }) {
     const hint = h('div', { class: 'hint' });
     return [key, { input, label, text, hint, box: h('div', { class: 'pick-box', hidden: true }, h('h3', { text: w.title }), ...(readOnly ? [text] : [label]), hint) }];
   }));
+  // outfit hands: Game hands checkbox and the join (Aligned), the approved choice as text (Completed)
+  const gameInput = h('input', { type: 'checkbox', onchange: () => { pickHands({ ...handForm(race), game: gameInput.checked }); focusDialog(); } });
+  const gameLabel = h('label', { class: 'check' }, gameInput, 'Game hands');
+  const handJoinPicker = stepper('Join', {
+    title: 'Where the arm ends join the outfit: at the wrist (the game hands, the outfit\'s own forearms) or at the elbow (the game forearms and hands)',
+    onPick: value => pickHands({ ...handForm(race), join: value }),
+  });
+  const handHint = h('div', { class: 'hint' });
+  const handText = h('div', { class: 'amount-row' });
+  const handBox = h('div', { class: 'pick-box', hidden: true }, h('h3', { text: 'Hands' }),
+    ...(readOnly ? [handText] : [gameLabel, handJoinPicker.node, handHint]));
   const toggles = viewToggles(viewer);
   // "Base outline": the race's bare game-body layers drawn as lines over the composition (remembered, on by default)
   let outlineOn = !!storage.get('aligned.outline', true);
@@ -266,7 +317,7 @@ async function showComposite(modal, host, { readOnly }) {
   });
   toggles.nodes.push(h('label', { class: 'check', title: 'Draw the base body this race is aligned to as a line outline' }, outlineInput, 'Base outline'));
   const notes = h('div', { class: 'layer-notes' });
-  side.append(...[amountBox, shoeBox, readOnly ? null : pickBox, fitUi.hand_fit.box, fitUi.foot_fit.box, h('div', { class: 'toggles' }, ...toggles.nodes),
+  side.append(...[amountBox, shoeBox, handBox, readOnly ? null : pickBox, fitUi.hand_fit.box, fitUi.foot_fit.box, h('div', { class: 'toggles' }, ...toggles.nodes),
     h('div', { class: 'hint', text: 'Hold Space: every layer at Amount 0.' }), notes].filter(Boolean));
 
   // ---- bottom bar ------------------------------------------------------------------------------------------
@@ -291,21 +342,32 @@ async function showComposite(modal, host, { readOnly }) {
   /** The server sends automatic Amounts (an app restarted since 2026-12-02, and the set approved in 3D). */
   const autoApi = () => !!item?.auto_amount && Object.keys(item.auto_amount).length > 0;
   /** The saved Amount (pipeline_v2.json), else the automatic one, else DEFAULT_AMOUNT. */
-  const savedAmount = (r, group) => item?.decisions?.amount?.[r]?.[group] ?? autoEntry(r, group)?.value ?? DEFAULT_AMOUNT;
+  const savedAmount = (r, group) => savedOf(item?.decisions?.amount?.[r], group) ?? autoEntry(r, group)?.value ?? DEFAULT_AMOUNT;
   /** Nothing saved and nothing moved here: the slider shows the automatic (or default) value. */
-  const isAuto = (r, group) => amounts[r]?.[group] == null && item?.decisions?.amount?.[r]?.[group] == null;
+  const isAuto = (r, group) => amounts[r]?.[group] == null && savedOf(item?.decisions?.amount?.[r], group) == null;
   const pct = x => `${Math.round(x * 100)}%`;
   /** Races worst fit first (the share of garment inside the body at Amount 0); the server's order without scores. */
   const fitScore = r => item?.fit_scores?.[r]?.score ?? null;
   const raceOrder = () => [...raceList()].sort((a, b) => (fitScore(b) ?? -1) - (fitScore(a) ?? -1));
-  const approvedAmount = (r, group) => {
-    const frozen = item?.decisions?.aligned_approval?.amount?.[r];
-    // an approval from before the shoulder split has no Shoulders value: the region moved with the main slider then (catalog.frozen_amount)
-    if (group === 'shoulders' && frozen && frozen.shoulders == null) return frozen[kind() === 'outfit' ? 'outfit' : 'body'];
-    return frozen?.[group];
-  };
+  // (an approval from before the shoulder split / the gloves-boots split / the radial morphs: amount_groups.js approvedOf, catalog.frozen_amount)
+  const approvedAmount = (r, group) => approvedOf(item?.decisions?.aligned_approval?.amount?.[r], group, kind());
+  /** The server's Amount groups of a race (`item.amount_groups[race]`), or null (before the 3D approval, an older server). */
+  const serverGroups = r => item?.amount_groups?.[r] ?? null;
+  const hasGroup = (r, group) => (serverGroups(r) || []).includes(group);
   /** The race has the Shoulders slider (its shown main layer has the `fill_shoulders` target; the server's `amount_groups`). */
-  const shouldersOf = r => (item?.amount_groups?.[r] || []).includes('shoulders');
+  const shouldersOf = r => hasGroup(r, 'shoulders');
+  /** The slider rows of a race: [[group, label]] (amount_groups.js groupRows). */
+  const rowsOf = r => groupRows(kind(), { shoes: kind() === 'outfit' ? !!shoesInfo(r) : false, groups: serverGroups(r), legs: `lower_leg.r` in bareOf(r) });
+  /** The same for the approval map: an outfit sends `shoes` for every race when the server knows the group (also a race without the slider). */
+  const sentGroups = r => groupRows(kind(), { shoes: shoesApi(), groups: serverGroups(r), legs: `lower_leg.r` in bareOf(r) }).map(([group]) => group);
+  /**
+   * {morphs: {target: weight}} of a glove / boot / knee-shoe layer for the radial morph group `group` (glove_size | boot_tops): this race's
+   * slider when it has one, else `own` (another set's own value from the layer list, 0..100), else nothing (the target stays at 0).
+   */
+  const limbMorphs = (r, group, own = null) => {
+    const value = hasGroup(r, group) ? amountOf(r, group) : own;
+    return typeof value === 'number' ? { morphGroup: group, morphs: { [MORPH_GROUPS[group]]: value / 100 } } : {};
+  };
   const amountOf = (r, group) => (readOnly ? (approvedAmount(r, group) ?? savedAmount(r, group)) : (amounts[r]?.[group] ?? savedAmount(r, group)));
   const setAmount = (r, group, value) => { (amounts[r] ??= {})[group] = value; };
   // (armour pieces only: an outfit's lower_leg.* layers are its knee-join shoes, offered in the outfits' own Shoes dropdown)
@@ -329,6 +391,21 @@ async function showComposite(modal, host, { readOnly }) {
     if (source.startsWith('set:') && layerLists.has(r) && !shoeDonors(r, join).some(l => `set:${l.set}` === source)) source = 'own';
     if (source === 'own' && !info.joins[join].own) source = 'bare';
     return { join, source };
+  };
+  // ---- outfit hands ----
+  /** The server knows the Hands box (an app restarted since 2026-12-03): only then is it shown and args.hands sent. */
+  const handsApi = () => kind() === 'outfit' && item?.hands != null;
+  /** {auto, saved, choice, frozen, own, bare_hands, pieces} of a race whose outfit build has the hand joins, else null (an older build, a mirrored unit). */
+  const handsInfo = r => (handsApi() ? item.hands[r] ?? null : null);
+  /** The Hands box's own form of a race: {join: auto | wrist | elbow, game} (what was picked here, else the saved one, else the default). */
+  const handForm = r => handPicks[r] ?? handsInfo(r)?.saved ?? { join: 'auto', game: true };
+  /** The hands choice shown for a race: {join: wrist | elbow, game} (Completed: the approved one), or null = no hand joins. */
+  const handChoice = r => {
+    const info = handsInfo(r);
+    if (!info) return null;
+    if (readOnly) return info.frozen ?? info.choice;
+    const form = handPicks[r];
+    return form ? { join: form.join === 'auto' ? info.auto.join : form.join, game: form.game } : info.choice;
   };
   // ---- armour glove hand fit / boot foot fit (key = 'hand_fit' | 'foot_fit') ----
   /** The server knows the control (an app restarted since 2026-12-01): only then is it shown and args.<key> sent. */
@@ -359,6 +436,11 @@ async function showComposite(modal, host, { readOnly }) {
     : ['torso', ...LIMBS.filter(l => hasLimb(l.limb)).flatMap(l => [`${l.limb}.l`, `${l.limb}.r`])]);
   /** The shoe slots the composition must show too, whatever they come from (own, another set, bare). */
   const shoeSlots = () => (kind() === 'outfit' && shoeChoice(race) ? ['l', 'r'].map(s => `${SHOE_JOINS[shoeChoice(race).join].low}.${s}`) : []);
+  /** The arm-end slots of the shown hands choice: [[slot, 'own' | 'bare']] (none without the hand joins). */
+  const armSlots = (r = race) => {
+    const b = item?.builds?.[keyOf(r, 'outfit')];
+    return kind() === 'outfit' && handChoice(r) && usable(b) ? handPieces(handChoice(r), b.slots, bareOf(r)) : [];
+  };
   const idOf = module => build(module)?.build_id ?? null;
   /** Every unit of every race of the set, as the approval needs them: [[key, build]]. */
   const allUnitBuilds = () => raceList().flatMap(r => modulesOf().map(m => [keyOf(r, m), item?.builds?.[keyOf(r, m)]]));
@@ -396,6 +478,17 @@ async function showComposite(modal, host, { readOnly }) {
     if (kind() === 'outfit') {
       const b = build('outfit');
       const choice = shoeChoice(race);
+      // the arm ends shown with an outfit layer that ends at the elbows (the Hands box): own ones move with the outfit's Amount
+      const arms = () => {
+        if (!usable(b) || !handChoice(race)) return;
+        for (const [slot, source] of handPieces(handChoice(race), b.slots, bare)) {
+          if (source === 'own') out.push({ key: slot, url: b.slots[slot], ...own(), group: 'outfit', morph: amountOf(race, 'outfit') / 100, own: true });
+          else bareLayer(slot);
+        }
+        if (handChoice(race).game && handChoice(race).join === 'wrist' && !handsInfo(race)?.bare_hands) {
+          notes.push(`No bare hand layers for ${pretty(race)} (built before the hand joins): the outfit's own hands as a fallback. Use Rebuild.`);
+        }
+      };
       if (usable(b) && choice && b.slots[SHOE_JOINS[choice.join].above]) {
         // the outfit above the join + the shoes below it
         const { above, low, label } = SHOE_JOINS[choice.join];
@@ -405,10 +498,12 @@ async function showComposite(modal, host, { readOnly }) {
           const slot = `${low}.${side}`;
           const found = donor ? (layerLists.get(race)?.layers || []).find(l => l.set === donor && l.kind === 'outfit' && l.slot === slot) : null;
           if (choice.source === 'own' && b.slots[slot]) {
-            out.push({ key: slot, url: b.slots[slot], ...own(), group: 'shoes', morph: amountOf(race, 'shoes') / 100, own: true });
+            out.push({ key: slot, url: b.slots[slot], ...own(), group: 'shoes', morph: amountOf(race, 'shoes') / 100, own: true,
+              ...(low === 'lower_leg' && b.metrics?.boot_top?.[slot] ? limbMorphs(race, 'boot_tops') : {}) });
           } else if (found) {
-            // another set's shoe: moved by THIS set's shoes Amount (user 2026-11-28), not the donor's
-            out.push({ key: slot, url: found.url, set: found.set, title: found.title, group: 'shoes', morph: amountOf(race, 'shoes') / 100, donor: true });
+            // another set's shoe: moved by THIS set's shoes Amount (user 2026-11-28), not the donor's; its boot tops keep the donor's own value
+            out.push({ key: slot, url: found.url, set: found.set, title: found.title, group: 'shoes', morph: amountOf(race, 'shoes') / 100, donor: true,
+              ...(found.amount_boot_tops != null ? { morphs: { [MORPH_GROUPS.boot_tops]: found.amount_boot_tops / 100 } } : {}) });
           } else if (bare[slot]) {
             bareLayer(slot, choice.source !== 'bare');
             if (choice.source !== 'bare') notes.push(`The chosen shoes are not published for ${pretty(race)} at the ${label.toLowerCase()}: barefoot as a fallback.`);
@@ -416,11 +511,13 @@ async function showComposite(modal, host, { readOnly }) {
             notes.push(`No bare ${low === 'foot' ? 'foot' : 'lower leg'} layers for ${pretty(race)} (built before the shoe joins): use Rebuild.`);
           }
         }
+        arms();
       } else if (usable(b) && b.slots.outfit) {
         if (!readOnly && shoesApi() && !shoesInfo(race) && hasLimb('lower_leg')) {
           notes.push(`The outfit of ${pretty(race)} was built before the shoe joins: one layer, no separate shoes. Use Rebuild.`);
         }
         out.push({ key: 'outfit', url: b.slots.outfit, ...own(), group: 'outfit', morph: amountOf(race, 'outfit') / 100, ...shoulderMorph(b, 'outfit', race), own: true });
+        arms();
       } else {
         notes.push(`No published outfit build for ${pretty(race)} (${b?.status || 'none'}): showing the bare body as a fallback.`);
         for (const slot of ['torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r']) bareLayer(slot, true);
@@ -429,7 +526,9 @@ async function showComposite(modal, host, { readOnly }) {
     }
     const armour = build('body_armor');
     if (usable(armour) && armour.slots.torso) {
-      out.push({ key: 'torso', url: armour.slots.torso, ...own(), group: 'body', morph: amountOf(race, 'body') / 100, ...shoulderMorph(armour, 'torso', race), own: true });
+      out.push({ key: 'torso', url: armour.slots.torso, ...own(), group: 'body', morph: amountOf(race, 'body') / 100, ...shoulderMorph(armour, 'torso', race), own: true,
+        // Knee size: the knee cops of a plate set whose torso has the `knee_cop` target
+        ...(armour.metrics?.[MORPH_GROUPS.knee_size]?.torso ? limbMorphs(race, 'knee_size') : {}) });
     } else {
       bareLayer('torso', true);
       notes.push(`No published body armour build for ${pretty(race)} (${armour?.status || 'none'}): bare torso as a fallback.`);
@@ -445,13 +544,19 @@ async function showComposite(modal, host, { readOnly }) {
         // Fit boot feet: the same for the own boot of a race with legs (the pair lower_leg_footfit.r/.l)
         const variant = limb === 'lower_arm' && fitUsed('hand_fit', race) ? HAND_FIT_SLOTS[slot]
           : limb === 'lower_leg' && fitUsed('foot_fit', race) ? FOOT_FIT_SLOTS[slot] : null;
+        const group = limbGroup(serverGroups(race), limb);            // gloves | boots (limbs on a server from before the split)
+        const morphGroup = LIMB_MORPH_GROUP[limb];                    // glove_size | boot_tops
         if (choice === 'own' && usable(gear) && gear.slots[slot]) {
-          out.push({ key: slot, url: variant && gear.slots[variant] ? gear.slots[variant] : gear.slots[slot], ...own(), group: 'limbs', morph: amountOf(race, 'limbs') / 100, own: true });
+          const shown = variant && gear.slots[variant] ? variant : slot;
+          out.push({ key: slot, url: gear.slots[shown], ...own(), group, morph: amountOf(race, group) / 100, own: true,
+            ...(gear.metrics?.[MORPH_GROUPS[morphGroup]]?.[shown] ? limbMorphs(race, morphGroup) : {}) });
           continue;
         }
         const found = donor && donorLayers(limb).length ? (layerLists.get(race).layers.find(l => l.set === donor && l.slot === slot)) : null;
         if (found) {
-          out.push({ key: slot, url: found.url, set: found.set, title: found.title, group: null, morph: (found.amount ?? 100) / 100, donor: true });
+          // another set's piece: its own Amount; its Slim gloves / Boot tops target follows THIS race's slider when it has one, else the donor's value
+          out.push({ key: slot, url: found.url, set: found.set, title: found.title, group: null, morph: (found.amount ?? 100) / 100, donor: true,
+            ...(found[`amount_${morphGroup}`] != null ? limbMorphs(race, morphGroup, found[`amount_${morphGroup}`]) : {}) });
         } else {
           bareLayer(slot, choice === 'own');
           if (choice === 'own') notes.push(`No published ${limb === 'lower_arm' ? 'gloves' : 'boots'} for ${pretty(race)}: bare fallback.`);
@@ -478,9 +583,8 @@ async function showComposite(modal, host, { readOnly }) {
     }));
     if (races.includes(race)) raceSelect.value = race;
     // sliders: bound to the set, race and epoch they were drawn for; the poll keeps them while one is being dragged
-    const withShoes = !!shoesInfo(race);
-    const withShoulders = shouldersOf(race);
-    const sliderKey = `${item?.id}|${race}|${kind()}|${withShoes}|${withShoulders}|${sliderEpoch}`;
+    const groupRowsNow = rowsOf(race);
+    const sliderKey = `${item?.id}|${race}|${kind()}|${groupRowsNow.map(([group]) => group).join(',')}|${sliderEpoch}`;
     if (!readOnly && amountBox.dataset.key === sliderKey) {
       if (!dragging) {
         for (const input of amountBox.querySelectorAll('input[type=range]')) {
@@ -494,16 +598,18 @@ async function showComposite(modal, host, { readOnly }) {
       const owner = { setId: item?.id, race, epoch: sliderEpoch };
       markRows = [];
       const live = () => !!item && owner.setId === item.id && owner.race === race && owner.epoch === sliderEpoch && host.isCurrent();
-      const rows = groupsFor(kind(), withShoes, withShoulders).map(([group, label]) => {
+      const rows = groupRowsNow.map(([group, label]) => {
         const value = amountOf(race, group);
         const out = h('span', { class: 'val', text: `${value}%` });
         if (readOnly) {
           const approved = approvedAmount(race, group);
           const saved = savedAmount(race, group);
-          const changed = approved != null && approved !== saved;
-          return h('div', { class: 'amount-row' }, h('label', { text: label }), out, changed ? h('span', { class: 'changed', title: 'The Amount was changed after the approval: approve it again from Aligned', text: `amount changed: now ${saved}%` }) : null);
+          // (a group the approval is older than, with nothing saved since: its automatic value is not a change; catalog._approved_before)
+          const changed = approved != null && approved !== saved
+            && !(approvedBefore(item?.decisions?.aligned_approval?.amount?.[race], group) && savedOf(item?.decisions?.amount?.[race], group) == null);
+          return h('div', { class: 'amount-row', title: TITLES[group] || '' }, h('label', { text: label }), out, changed ? h('span', { class: 'changed', title: 'The Amount was changed after the approval: approve it again from Aligned', text: `amount changed: now ${saved}%` }) : null);
         }
-        const input = h('input', { type: 'range', min: 0, max: 100, step: 1, value, 'aria-label': `${label} amount`, dataset: { group, race } });
+        const input = h('input', { type: 'range', min: 0, max: 100, step: 1, value, 'aria-label': `${label} amount`, title: TITLES[group] || '', dataset: { group, race } });
         input.onpointerdown = () => { dragging = true; };
         input.oninput = () => {
           if (input.disabled || !live()) return;
@@ -523,7 +629,7 @@ async function showComposite(modal, host, { readOnly }) {
         const mark = h('span', { class: 'auto-mark' });
         const reset = button('auto', () => { if (live()) resetAmount(owner.setId, owner.race, group); focusDialog(); }, 'auto-reset', '');
         markRows.push({ race, group, mark, reset });
-        return h('div', { class: 'amount-row' }, h('label', { text: label }), input, out, mark, reset);
+        return h('div', { class: 'amount-row' }, h('label', { text: label, title: TITLES[group] || '' }), input, out, mark, reset);
       });
       amountBox.replaceChildren(h('h3', { text: readOnly ? 'Approved Amount' : 'Amount' }), ...rows);
       updateMarks();
@@ -541,6 +647,7 @@ async function showComposite(modal, host, { readOnly }) {
     pickBox.hidden = kind() === 'outfit';
     ownButton.disabled = donors.gloves === 'own' && donors.boots === 'own';
     drawShoes();
+    drawHands();
     for (const key of Object.keys(FITS)) drawFit(key);
     // buttons
     updateApprove();
@@ -555,6 +662,24 @@ async function showComposite(modal, host, { readOnly }) {
       const entry = autoEntry(r, group);
       const auto = isAuto(r, group);
       const known = autoApi();
+      if (group in MORPH_GROUPS && !entry) {
+        // Slim gloves has no automatic value (0 = as built); a Boot tops slot without a curve the same: no mark, the reset goes back to 0
+        mark.textContent = '';
+        mark.classList.remove('missing');
+        mark.title = '';
+        reset.hidden = auto;
+        reset.textContent = NO_AUTO.includes(group) ? 'reset' : 'auto';
+        reset.title = `Back to ${DEFAULT_AMOUNT}% (as built)`;
+        continue;
+      }
+      if (group === 'boot_tops') {
+        mark.textContent = !known ? '' : auto ? 'auto' : '';
+        mark.classList.remove('missing');
+        mark.title = !known || !auto ? '' : `Automatic: ${entry.value}% - as built, ${pct(entry.share_at_0)} of the boot above the knee is inside the thigh (${entry.from_slot} needs the most). Move the slider to save your own value.`;
+        reset.hidden = !known || auto;
+        reset.title = `Back to the automatic value (${entry.value}%)`;
+        continue;
+      }
       mark.textContent = !known ? '' : auto ? (entry ? 'auto' : 'rebuild for auto') : '';
       mark.classList.toggle('missing', auto && known && !entry);
       mark.title = !known || !auto ? '' : entry
@@ -590,6 +715,34 @@ async function showComposite(modal, host, { readOnly }) {
     autoButton.title = `Back to the automatic choice: ${shoesText(auto)}${auto.reason ? ` (${auto.reason})` : ''}`;
     autoHint.textContent = `Auto: ${shoesText(auto)}${isAuto ? ' (shown)' : ''}${auto.reason ? ` - ${auto.reason}` : ''}`;
     autoHint.title = auto.reason || '';
+  }
+
+  /** The Hands box of the shown race: the Game hands checkbox and the join (Aligned) or the approved choice as text (Completed). */
+  function drawHands() {
+    const info = handsInfo(race);
+    const choice = info ? handChoice(race) : null;
+    handBox.hidden = !info || !choice;
+    if (!info || !choice) return;
+    if (readOnly) {
+      const now = info.choice;
+      const changed = info.frozen && (now.join !== info.frozen.join || now.game !== info.frozen.game);
+      handText.replaceChildren(h('span', { text: handsText(choice) }),
+        changed ? h('span', { class: 'changed', title: 'The hands were changed after the approval: approve it again from Aligned', text: ` hands changed: now ${handsText(now)}` }) : '');
+      return;
+    }
+    const form = handForm(race);
+    const auto = info.auto;
+    gameInput.checked = form.game;
+    gameLabel.title = gameInput.title = form.game
+      ? `The game's ${choice.join === 'elbow' ? 'forearms and hands (from the elbow)' : 'hands (from the wrist; the outfit\'s own forearms)'}. Untick for the outfit's own fitted arm ends`
+      : 'The outfit\'s own fitted forearms and hands. Tick for the game\'s hands';
+    handJoinPicker.set([['auto', `Auto (${HAND_JOINS[auto.join]})`], ...Object.entries(HAND_JOINS)], form.join, { disabled: !form.game });
+    handJoinPicker.select.title = auto.reason ? `Auto: ${HAND_JOINS[auto.join]} - ${auto.reason}` : '';
+    const missing = form.game && choice.join === 'wrist' && !info.bare_hands;
+    handHint.textContent = missing ? 'The bare layers of this race have no hands (built before the hand joins): rebuild them.'
+      : !form.game ? 'The outfit\'s own arm ends (the join only matters with Game hands).'
+        : `Auto: ${HAND_JOINS[auto.join]}${auto.reason ? ` - ${auto.reason}` : ''}`;
+    handHint.title = auto.reason || '';
   }
 
   /** The Glove hands / Boot feet box of the shown race: the Fit checkbox (Aligned) or the approved value as text (Completed). No box without the
@@ -637,6 +790,8 @@ async function showComposite(modal, host, { readOnly }) {
       const noFit = raceList().filter(r => fitInfo(key, r) && fitOn(key, r) && !fitInfo(key, r).available);
       if (noFit.length) return `${w.control} is on for ${noFit.map(pretty).join(', ')}, but its published ${w.gear} have no ${w.pair}: rebuild, or untick it`;
     }
+    const noHands = raceList().filter(r => handChoice(r)?.game && handChoice(r).join === 'wrist' && !handsInfo(r).bare_hands);
+    if (noHands.length) return `Game hands at the wrist for ${noHands.map(pretty).join(', ')}, but the bare layers have no hands: rebuild them, or untick Game hands`;
     if (approving && !ignoreApproving) return 'Approving...';
     if (!composition.ok) return composition.reason;
     return null;
@@ -655,6 +810,7 @@ async function showComposite(modal, host, { readOnly }) {
     nodes.push(...rebuilt.map(text => h('div', { class: 'warn', text })));
     if (!composition.ok && !composition.loading && !readOnly) nodes.push(h('div', { class: 'warn error', text: `Approve is off: ${composition.reason}` }));
     nodes.push(...extra.map(text => h('div', { class: 'warn', text })));
+    if (item?.rebuild) nodes.push(h('div', { class: 'layer-row', text: rebuildText(item.rebuild) }));
     for (const f of failures) nodes.push(h('div', { class: 'warn error', text: `Not loaded: ${f.key} (${f.url}): ${f.error}` }));
     for (const entry of composed) {
       const info = infoByKey[entry.key];
@@ -671,9 +827,13 @@ async function showComposite(modal, host, { readOnly }) {
       if (ps?.edits?.faces) lines.push(`label edits: ${ps.edits.faces} faces`);
       if (ps?.status === 'running' && ['running', 'starting'].includes(b.task?.state)) lines.push(`post-select: ${ps.step || 'running'}`);
       for (const w of ps?.warnings || []) nodes.push(h('div', { class: 'warn', text: `${pretty(module)}: post-select: ${w}` }));
-      if (b.status === 'stale') nodes.push(h('div', { class: 'warn', text: `${pretty(module)}: built with older layer code. Use Rebuild.` }));
+      if (b.status === 'stale') {
+        const why = b.stale_reason && b.stale_reason !== 'code or inputs changed since the build' ? b.stale_reason : 'built with older layer code';
+        const where = queueText(b.queue);
+        nodes.push(h('div', { class: 'warn', text: `${pretty(module)}: ${why}. ${where ? `Rebuild ${where}.` : taskActive(b) ? 'Rebuilding.' : 'Not queued: use Rebuild.'}` }));
+      }
       if (b.status === 'failed') nodes.push(h('div', { class: 'warn error', text: `${pretty(module)}: build failed${b.error ? ' - ' + b.error : ''}` }));
-      if (b.task && b.task.state !== 'failed') lines.push(`rebuild ${b.task.state}${b.task.elapsed != null ? ` ${Math.round(b.task.elapsed)}s` : ''}`);
+      if (b.task && b.task.state !== 'failed') lines.push(`rebuild ${b.task.state}${b.queue?.state === 'queued' ? ` #${b.queue.position}/${b.queue.of}` : ''}${b.task.elapsed != null ? ` ${Math.round(b.task.elapsed)}s` : ''}`);
       if (b.task?.state === 'stalled') nodes.push(h('div', { class: 'warn error', text: `${pretty(module)}: the build is stalled (Queue tab: Kill & retry)` }));
       if (b.task?.state === 'failed' && b.status !== 'failed') {
         nodes.push(h('div', { class: 'warn error', text: `${pretty(module)}: rebuild failed${b.task.error || b.error ? ' - ' + (b.task.error || b.error) : ''}; the older build is still shown` }));
@@ -688,6 +848,12 @@ async function showComposite(modal, host, { readOnly }) {
       const title = (layerLists.get(race)?.layers || []).find(l => `set:${l.set}` === c.source)?.title ?? null;
       nodes.push(h('div', { class: 'layer-row', title: shoesInfo(race)?.auto?.reason || '', text: `Shoes: ${shoesText(c, title)}${shoesInfo(race)?.saved || shoePicks[race] ? '' : ' (auto)'}` }));
     }
+    if (handChoice(race)) {
+      const form = readOnly ? null : handForm(race);
+      nodes.push(h('div', { class: 'layer-row', title: handsInfo(race)?.auto?.reason || '', text: `Hands: ${handsText(handChoice(race))}${form && form.join === 'auto' ? ' (auto join)' : ''}` }));
+    } else if (kind() === 'outfit' && !readOnly && handsApi() && usable(build('outfit')) && !build('outfit')?.metrics?.hands) {
+      nodes.push(h('div', { class: 'layer-row', text: 'Hands: the outfit\'s own (built before the hand joins: rebuild for hand joins)' }));
+    }
     for (const [key, w] of Object.entries(FITS)) {
       if (!fitUsed(key, race)) continue;
       const detail = fitDetail(key, fitInfo(key, race));
@@ -696,12 +862,16 @@ async function showComposite(modal, host, { readOnly }) {
     const bareState = bareInfo(race);
     if (bareState) {
       const text = `Bare layers of ${pretty(race)}: ${bareState.status}${bareState.build_id ? ' · ' + bareState.build_id : ''}${bareState.task ? ` · ${bareState.task.state}` : ''}`;
-      if (bareState.status === 'stale') nodes.push(h('div', { class: 'warn', text: `${text}: built with older layer code. Use Rebuild.` }));
+      if (bareState.status === 'stale') {
+        const where = queueText(bareState.queue);
+        nodes.push(h('div', { class: 'warn', text: `${text}: built with older layer code. ${where ? `Rebuild ${where}.` : 'Not queued: use Rebuild.'}` }));
+      }
       else if (bareState.status === 'failed' || bareState.task?.state === 'failed') nodes.push(h('div', { class: 'warn error', text: `${text}: rebuild failed${bareState.error ? ' - ' + bareState.error : ''}` }));
       else nodes.push(h('div', { class: 'layer-row', text }));
     }
     for (const r of raceList().filter(r => r !== race && bareInfo(r)?.status === 'stale')) {
-      nodes.push(h('div', { class: 'warn', text: `Bare layers of ${pretty(r)}: stale: built with older layer code. Select that race and use Rebuild, or Rebuild stale in the Queue tab.` }));
+      const where = queueText(bareInfo(r)?.queue);
+      nodes.push(h('div', { class: 'warn', text: `Bare layers of ${pretty(r)}: stale: built with older layer code. ${where ? `Rebuild ${where}.` : 'Not queued: select that race and use Rebuild, or Rebuild stale in the Queue tab.'}` }));
     }
     if (item?.not_converted?.length) nodes.push(h('div', { class: 'layer-row', text: 'Not converted: ' + item.not_converted.map(n => pretty(n.race)).join(', ') }));
     notes.replaceChildren(h('h3', { text: 'Layers' }), ...nodes);
@@ -710,12 +880,15 @@ async function showComposite(modal, host, { readOnly }) {
   /** Show (or hide) the outline of every bare layer of the shown race; the viewer ignores the same urls again. */
   function applyOutline() {
     // (the bare foot.* layers are the feet of the lower_leg.* layers again: one outline is enough)
-    viewer.setOutline(outlineOn && race ? Object.entries(bareOf(race)).filter(([slot]) => !slot.startsWith('foot.')).map(([, url]) => url) : []);
+    viewer.setOutline(outlineOn && race ? Object.entries(bareOf(race)).filter(([slot]) => !slot.startsWith('foot.') && !slot.startsWith('hand.')).map(([, url]) => url) : []);
   }
 
   function applyAmounts() {
     for (const entry of composed) {
-      if (entry.group) viewer.setLayerMorph(entry.key, amountOf(race, entry.group) / 100, entry.shoulders ? amountOf(race, 'shoulders') / 100 : null);
+      // (a layer with a radial morph: this race's slider when it has one, else the weight the layer was composed with - a donor's own)
+      const extra = entry.morphGroup && hasGroup(race, entry.morphGroup) ? { [MORPH_GROUPS[entry.morphGroup]]: amountOf(race, entry.morphGroup) / 100 } : undefined;
+      if (entry.group) viewer.setLayerMorph(entry.key, amountOf(race, entry.group) / 100, entry.shoulders ? amountOf(race, 'shoulders') / 100 : null, extra);
+      else if (extra) viewer.setLayerMorph(entry.key, entry.morph, null, extra);
     }
   }
 
@@ -775,7 +948,7 @@ async function showComposite(modal, host, { readOnly }) {
     const urls = [];
     for (const r of near) {
       for (const layer of computeLayers(r, r === race ? donors : { gloves: 'own', boots: 'own' }).layers) urls.push(layer.url);
-      for (const [slot, url] of Object.entries(bareOf(r))) if (!slot.startsWith('foot.')) urls.push(url);    // the Base outline
+      for (const [slot, url] of Object.entries(bareOf(r))) if (!slot.startsWith('foot.') && !slot.startsWith('hand.')) urls.push(url);    // the Base outline
     }
     const todo = [...new Set(urls)].filter(url => url && !hasGlb(url));
     const worker = async () => {
@@ -791,7 +964,11 @@ async function showComposite(modal, host, { readOnly }) {
       const entry = layers.find(l => l.key === slot);
       return !entry || (slot !== 'head' && !entry.own) || result.info[slot]?.url !== entry.url;
     });
-    // the shoes may be another set's or bare, but both must be on screen
+    // the shoes may be another set's or bare, and the arm ends own or bare, but all must be on screen (own ones from this set)
+    missing.push(...armSlots().filter(([slot, source]) => {
+      const entry = layers.find(l => l.key === slot);
+      return !entry || (source === 'own' && !entry.own) || result.info[slot]?.url !== entry.url;
+    }).map(([slot]) => slot));
     missing.push(...shoeSlots().filter(slot => {
       const entry = layers.find(l => l.key === slot);
       return !entry || result.info[slot]?.url !== entry.url;
@@ -855,7 +1032,9 @@ async function showComposite(modal, host, { readOnly }) {
       const result = await api.amount({ id: setId, race: r, group, value, rev: item.rev });
       if (typeof result?.rev === 'number') item.rev = result.rev;
       invalidateLists();                              // (the lists carry this set's Amounts)
-      item.decisions.amount = { ...(item.decisions.amount || {}), [r]: { ...(item.decisions.amount?.[r] || {}), [group]: value } };
+      // the server's own map when it sends one (the first Gloves / Boots save also turns an older `limbs` value into the two)
+      if (result?.amount && typeof result.amount === 'object') item.decisions.amount = result.amount;
+      else item.decisions.amount = { ...(item.decisions.amount || {}), [r]: { ...(item.decisions.amount?.[r] || {}), [group]: value } };
       if (host.isCurrent() && item.id === setId && race === r) updateMarks();
     }).catch(async error => {
       if (!error.conflict) toast(`Amount not saved: ${error.message}`);
@@ -869,6 +1048,11 @@ async function showComposite(modal, host, { readOnly }) {
     const forget = () => {
       if (amounts[r]) delete amounts[r][group];
       const groups = { ...(item.decisions.amount?.[r] || {}) };
+      if (groups.limbs != null && (group === 'gloves' || group === 'boots')) {   // like the server: the old value stays with the other one
+        const other = group === 'gloves' ? 'boots' : 'gloves';
+        if (groups[other] == null) groups[other] = groups.limbs;
+        delete groups.limbs;
+      }
       delete groups[group];
       item.decisions.amount = { ...(item.decisions.amount || {}), [r]: groups };
     };
@@ -905,6 +1089,28 @@ async function showComposite(modal, host, { readOnly }) {
       if (!shoePicks[owner.race] && host.isCurrent() && item.id === owner.setId && race === owner.race) render();
     }).catch(async error => {
       if (!error.conflict) toast(`Shoes not saved: ${error.message}`);
+      await reload();
+    });
+    render();
+  }
+
+  /** Show a Hands choice ({join: auto | wrist | elbow, game}) for the shown race now and save it in the background (the default clears the saved one). */
+  function pickHands(next) {
+    if (readOnly || !handsInfo(race)) return;
+    const owner = { setId: item.id, race };
+    const form = { join: next.join, game: !!next.game };
+    handPicks[race] = form;
+    const isDefault = form.join === 'auto' && form.game;
+    enqueue(async () => {
+      const result = await api.hands({ id: owner.setId, race: owner.race, join: isDefault ? null : form.join, game: form.game, rev: item.rev });
+      if (typeof result?.rev === 'number') item.rev = result.rev;
+      invalidateLists();                              // (the lists carry each outfit's hands choice)
+      if (result?.hands) item.decisions.hands = result.hands;
+      if (result?.state && item.id === owner.setId && item.hands) item.hands[owner.race] = result.state;
+      if (handPicks[owner.race] === form) delete handPicks[owner.race];          // saved: the item says the same now
+      if (host.isCurrent() && race === owner.race) drawControls();
+    }).catch(async error => {
+      if (!error.conflict) toast(`Hands not saved: ${error.message}`);
       await reload();
     });
     render();
@@ -960,6 +1166,7 @@ async function showComposite(modal, host, { readOnly }) {
       generation++;
       for (const key of Object.keys(amounts)) delete amounts[key];   // the saved values are the truth again
       for (const key of Object.keys(shoePicks)) delete shoePicks[key];
+      for (const key of Object.keys(handPicks)) delete handPicks[key];
       for (const picks of Object.values(fitPicks)) for (const key of Object.keys(picks)) delete picks[key];
       if (!raceList().includes(race)) race = raceList().includes(carry.race) ? carry.race : raceList()[0] ?? null;
       // a race whose builds changed has a new raceSig: its kept list is read again (the shown one now, the others in prefetchAll)
@@ -1018,9 +1225,10 @@ async function showComposite(modal, host, { readOnly }) {
   async function sendBack() {
     try {
       await api.action(item.id, 'unapprove', { rev: item.rev, args: { to: '3d' } });
-      toast('Sent back to 3D');
+      toast('Sent back to 3D: paint, then approve again (only what changed is built again)');
       await refresh().catch(() => {});
-      host.openIn?.('3d');
+      // user 2026-12-04: straight into the 3D modal of this set, on the race shown here, in Paint mode (main.js host.openIn handoff)
+      host.openIn?.('3d', { race, paint: true });
       return;
     } catch (error) {
       if (!error.conflict) toast(`Back to 3D failed: ${error.message}`);
@@ -1029,15 +1237,21 @@ async function showComposite(modal, host, { readOnly }) {
     await reload();
   }
 
-  /** The Amount of every race the set needs, as the server stores it: {race: {outfit, shoes} | {body, limbs}} (every group of the kind,
-   *  also for a race that shows no shoes slider; `shoes` only for a server that knows the group; + `shoulders` for a race that has it). */
+  /** The Amount of every race the set needs, as the server stores it: {race: {outfit, shoes} | {body, gloves, boots}} (every group of the
+   *  kind, also for a race that shows no shoes slider; `shoes` only for a server that knows the group; no `boots` for a race without legs;
+   *  + `shoulders` / `glove_size` / `boot_tops` for a race that has them: the server's `amount_groups`). */
   function amountMap() {
-    return Object.fromEntries(raceList().map(r => [r, Object.fromEntries(groupsFor(kind(), shoesApi(), shouldersOf(r)).map(([group]) => [group, amountOf(r, group)]))]));
+    return Object.fromEntries(raceList().map(r => [r, Object.fromEntries(sentGroups(r).map(group => [group, amountOf(r, group)]))]));
   }
 
   /** The shoe choice of every race that has shoe joins, as shown: {race: {join, source}} (null for a server without the Shoes control). */
   function shoesMap() {
     return shoesApi() ? Object.fromEntries(raceList().filter(r => shoesInfo(r)).map(r => [r, { ...shoeChoice(r) }])) : null;
+  }
+
+  /** The hands choice of every race with the hand joins, as shown: {race: {join: wrist | elbow, game}} (null for a server without the Hands box). */
+  function handsMap() {
+    return handsApi() ? Object.fromEntries(raceList().filter(r => handsInfo(r)).map(r => [r, { ...handChoice(r) }])) : null;
   }
 
   /** The Fit glove hands / Fit boot feet value (`key`) of every race with the control, as shown: {race: true | false} (null for a server without it). */
@@ -1104,7 +1318,7 @@ async function showComposite(modal, host, { readOnly }) {
       let refused = null;
       const result = await host.actThenAdvance(card, 'approve', {   // no await between the check above and the request
         rev: item.rev,
-        args: { amount: amountMap(), builds: sent.builds, bare: sent.bare, ...(shoesMap() ? { shoes: shoesMap() } : {}), ...Object.fromEntries(Object.keys(FITS).filter(key => Object.keys(fitMap(key) || {}).length).map(key => [key, fitMap(key)])) },
+        args: { amount: amountMap(), builds: sent.builds, bare: sent.bare, ...(shoesMap() ? { shoes: shoesMap() } : {}), ...(handsMap() ? { hands: handsMap() } : {}), ...Object.fromEntries(Object.keys(FITS).filter(key => Object.keys(fitMap(key) || {}).length).map(key => [key, fitMap(key)])) },
         onError: error => { refused = error; },
       });
       if (!result && refused?.conflict && host.isCurrent()) await explainRefusal(sent, refused);
