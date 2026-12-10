@@ -1494,14 +1494,19 @@ def rebuild_set(root: Path, set_name: str, rev: object, args: dict) -> dict:
     return {'ok': True, 'undo': None, 'queued': queued, 'actions': actions}
 
 
-def unapprove_set(root: Path, set_name: str, rev: object, info: dict, args: dict) -> dict:
+def unapprove_set(root: Path, set_name: str, rev: object, info: dict | None, args: dict) -> dict:
     """`unapprove`: 3d (building) / aligned -> 3d clears lod_approval; completed -> aligned clears aligned_approval; any step that clears
     aligned_approval also revokes ready.json. ONE transaction (rev checked before anything is renamed; review F7). Queued tasks of the set are
     cancelled afterwards (best effort: the reconcile step cancels whatever has no matching approval); running ones finish once."""
-    default = {'aligned': '3d', 'completed': 'aligned'}.get(info['stage']) or ('3d' if info['locked'] else None)
-    target = args.get('to') if isinstance(args.get('to'), str) else default
-    if target not in ('3d', 'aligned') or default is None:
-        raise ValueError(f'{set_name} is in {info["stage"]}; nothing to send back')
+    if info is None:       # explicit target, no fresh derivation (set_action's fast path): decisions.send_back refuses "no approval to clear"
+        target = args.get('to')
+        if target not in ('3d', 'aligned'):
+            raise ValueError(f'Cannot send {set_name} back to {target}')
+    else:
+        default = {'aligned': '3d', 'completed': 'aligned'}.get(info['stage']) or ('3d' if info['locked'] else None)
+        target = args.get('to') if isinstance(args.get('to'), str) else default
+        if target not in ('3d', 'aligned') or default is None:
+            raise ValueError(f'{set_name} is in {info["stage"]}; nothing to send back')
     data = decisions.send_back(root, set_name, rev, target)
     cancelled = 0
     if target == '3d':
@@ -1523,8 +1528,12 @@ def trash_action(root: Path, verb: str, set_name: str) -> dict:
 
 def set_action(root: Path, verb: str, set_name: str, rev: object, args: dict) -> dict:
     set_trash.refuse_trashed(root, set_name, 'changing it')    # 409 `trashed` (a trashed set is no set for derive_one)
-    info = catalog.derive_one(root, set_name)          # the set must exist BEFORE anything is created or locked
-    if not info:
+    # Back to 3D / Back to Aligned with an explicit target skips the fresh derivation before the lock (user 2026-12-10: the button was slow):
+    # send_back checks everything it needs (decisions readable, rev, an approval to clear) under the set lock, and the set exists when its
+    # decisions file does. The one derivation AFTER the change (the answer's `stage`) stays.
+    fast = verb == 'unapprove' and args.get('to') in ('3d', 'aligned') and decisions.path_of(root, set_name).is_file()
+    info = None if fast else catalog.derive_one(root, set_name)          # the set must exist BEFORE anything is created or locked
+    if not fast and not info:
         raise catalog.NotFound(f'Unknown set {set_name}')
     if rev is None:
         raise ValueError('rev is required for set verbs')
@@ -1555,7 +1564,7 @@ def set_action(root: Path, verb: str, set_name: str, rev: object, args: dict) ->
         return _finish_set(root, verb, set_name, result)
     elif verb == 'rebuild':
         return _finish_set(root, verb, set_name, rebuild_set(root, set_name, rev, args))
-    else:     # unapprove: see unapprove_set
+    else:     # unapprove: see unapprove_set (info is None on the fast path: the target is explicit)
         data = unapprove_set(root, set_name, rev, info, args)
         extra = {'cancelled': data.pop('_cancelled'), 'revoked': data.pop('_revoked')}
         undo = lambda new: None                                                        # noqa: E731

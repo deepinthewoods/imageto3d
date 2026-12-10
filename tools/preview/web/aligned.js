@@ -61,7 +61,7 @@
 // id of every unit, the bare build id of every race, the amounts) and a 409 (changed / stale / rev) reloads, lists what changed and
 // stays on the set. Sliders belong to the race and set they were drawn for (disabled synchronously when the race changes).
 // The item is polled while ANY build or rebuild task of the set is queued / running / stalled.
-// Back to 3D (user 2026-12-04): clears the 3D approval and opens the set's 3D modal on the race shown here, in Paint mode (host.openIn handoff);
+// Back to 3D (user 2026-12-04): clears the 3D approval; since 2026-12-10 it closes this dialog at once and a toast button "Open in 3D" opens the 3D modal on the race shown here, in Paint mode (host.openIn handoff);
 // approving there again rebuilds only what changed (a repainted unit shows as stale with its reason until its rebuild is published).
 // Approve (phase 3 re-check R1): the click captures the composition generation (bumped on every compose / item replacement / race change)
 // and the exact displayed ids; after the pending Amount saves it ABORTS (no POST, "the view changed - check it and approve again", a fresh
@@ -1313,18 +1313,23 @@ async function showComposite(modal, host, { readOnly }) {
   }
 
   async function sendBack() {
+    const open = { race, paint: true };
     try {
-      await api.action(item.id, 'unapprove', { rev: item.rev, args: { to: '3d' } });
-      toast('Sent back to 3D: paint, then approve again (only what changed is built again)');
-      await refresh().catch(() => {});
-      // user 2026-12-04: straight into the 3D modal of this set, on the race shown here, in Paint mode (main.js host.openIn handoff)
-      host.openIn?.('3d', { race, paint: true });
-      return;
+      await api.action(item.id, 'unapprove', { rev: item.rev, args: { to: '3d' }, quiet: true });
     } catch (error) {
-      if (!error.conflict) toast(`Back to 3D failed: ${error.message}`);
+      if (error.code === 'busy') toast('Back to 3D: this set is busy (being written by another process); try again in a moment', { ms: 15000 });
+      else if (error.conflict) toast(error.stale ? 'Changed elsewhere; reloaded' : error.message);
+      else toast(`Back to 3D failed: ${error.message}`);
+      refresh().catch(() => {});
+      await reload();
+      return;
     }
+    // user 2026-12-10: no waiting for the state to be read again and no 3D modal popping up minutes later: close this dialog at once, the
+    // tabs update in the background, and the 3D modal (on the race shown here, in Paint mode; main.js host.openIn handoff) opens only on the click
+    if (host.isCurrent()) modal.close();
+    toast('Sent back to 3D: paint, then approve again (only what changed is built again)',
+      { action: { label: 'Open in 3D', run: () => host.openIn?.('3d', open) }, ms: 20000 });
     refresh().catch(() => {});
-    await reload();
   }
 
   /** The Amount of every race the set needs, as the server stores it: {race: {outfit, shoes} | {body, gloves, boots}} (every group of the
