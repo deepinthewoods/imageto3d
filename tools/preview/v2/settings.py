@@ -37,6 +37,7 @@ DEFAULTS = {
     # colab = the Pixal3D-on-Google-Colab manager (tools/pixal3d_colab_pipeline/DESIGN.md): off until the user enables it
     'services': {'supervisor': True, 'views': True, 'convert': True, 'colab': False},
     'view_parallel': 8,
+    'image_backend': 'codex',           # view_batch.py image generation backend: 'codex' (Codex built-in imagegen) | 'gemini' (Gemini via Antigravity CLI)
     'tripo': 'off',
     'layer_workers_present': 1,
     'layer_workers_away': 4,
@@ -75,6 +76,7 @@ BOOL_KEYS = ('colab_downloads',)
 # auto_pixal3d = Tripo first, Pixal3D when it runs out (`--fallback pixal3d`); pixal3d_colab = Pixal3D on Google Colab GPUs (`--backend
 # pixal3d_colab`, prepaid compute units; the `colab` service submits, scales and downloads). The key keeps its name `tripo` (user, 2026-11-26).
 TRIPO_MODES = ('off', 'auto', 'pixal3d', 'auto_pixal3d', 'pixal3d_colab')
+IMAGE_BACKENDS = ('codex', 'gemini')
 REDUCE_LOCATIONS = ('local', 'colab_cpu')
 LAYER_LOCATIONS = ('local', 'colab', 'auto')
 WINDOW_RE = re.compile(r'^([01]?\d|2[0-3]):[0-5]\d-([01]?\d|2[0-3]):[0-5]\d$')
@@ -123,6 +125,8 @@ def _problem(key: str, value) -> str | None:
         return None if isinstance(value, bool) else f'{key} must be true or false'
     if key == 'tripo':
         return None if value in TRIPO_MODES else f'tripo must be one of {list(TRIPO_MODES)}'
+    if key == 'image_backend':
+        return None if value in IMAGE_BACKENDS else f'image_backend must be one of {list(IMAGE_BACKENDS)}'
     if key == 'reduce_location':
         return None if value in REDUCE_LOCATIONS else f'reduce_location must be one of {list(REDUCE_LOCATIONS)}'
     if key == 'layer_location':

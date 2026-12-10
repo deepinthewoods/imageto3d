@@ -570,6 +570,19 @@ def concept_card(mroot: Path, folder: str, monster: str, concept: dict, entry: d
         badges.append({'text': f'from {entry["from"]}', 'tone': 'info'})
     if facts['next_variant'] == 'main' and stage in ('concepts', 'provisional', 'archive'):
         badges.append({'text': 'new monster', 'tone': 'info'})
+    if stage == 'provisional':
+        key = concept['key']
+        fdir = concept['png'].parent
+        found = sum(1 for v in EXTRA_VIEWS if (fdir / f'{key}-{v}.png').is_file())
+        if found == 0 and isinstance(entry, dict) and entry.get('variant'):
+            vdir = mroot / 'pipeline' / monster / 'views' / str(entry['variant'])
+            found = sum(1 for v in EXTRA_VIEWS if (vdir / f'{v}.png').is_file())
+        if found >= len(EXTRA_VIEWS):
+            badges.append({'text': 'views generated', 'tone': 'ok'})
+        elif found > 0:
+            badges.append({'text': f'views {found}/{len(EXTRA_VIEWS)}', 'tone': 'info'})
+        else:
+            badges.append({'text': 'no views', 'tone': ''})
     return {'id': concept_id(folder, concept['key']), 'type': 'monster', 'kind': 'monster', 'name': f'{monster} {concept["key"]}',
             'title': f'{monster} · {concept["key"]}', 'stage': stage, 'thumbnail': murl(mroot, concept['png'], concept['mtime']),
             'thumbnail_kind': None, 'model': None, 'races': [], 'badges': badges,

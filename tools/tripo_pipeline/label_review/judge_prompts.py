@@ -127,6 +127,67 @@ TEMPLATES = {'body': BODY, 'outfit': BODY, 'gloves': GLOVES, 'pads': PADS}
 COUNTS = {'body': 'keep / recolour / revert / partial', 'outfit': 'keep / recolour / revert / partial',
           'gloves': 'accept / recolour / reject', 'pads': 'accept / reject'}
 
+INTERACTIVE_V2 = """You are an interactive 3D face-colouring inspector and painter for ONE character unit:
+  `{work_dir}`
+
+Material roles: red = `base` (bare skin/body), green = `primary`, blue = `secondary`, yellow = `tertiary`, magenta = `accent`.
+A trained Mesh-GNN + geometric posed-base / raw-RGB / stud / inside-surface pre-analyser ranked the most suspicious regions
+and rendered them in **4-panel sheets**:
+  **1. flat + wireframe** (current labels, patch outlined in white)
+  **2. shaded clay + cavity** (3D geometry, steps, overhangs, creases, stud domes)
+  **3. original texture** (`source.glb` RGB)
+  **4. clearance map** (posed base-body separation:
+     - **slate-blue** = flush on posed bare skin, facing outward
+     - **orange** = floating outside the posed base body (cloth/armour overhang, NOT skin)
+     - **cyan** = underside / inner garment wall facing inward toward a limb or backed by an outer cloth wall
+     - **lime** = raw texture is clearly garment colour, but the bare-zone `prior` forced it to red `base`)
+
+Read `{guide}` once, first (and `{gloves_guide}` if this is `right_gauntlet_boot`).
+
+## Critical 4-panel rules (READ CAREFULLY — THESE OVERRIDE GUIDE PATTERN 16)
+- **`PRIOR_RGB` (lime in `clearance` + garment colour in `texture`) ALWAYS WINS over Pattern 16:**
+  - When `texture` shows green/blue/yellow garment on a shorts hem (`leg_stretch`), sleeve rim (`forearm_stretch`), or tall gauntlet cuff (`arm_stretch.r`) and `clearance` is **lime** or **orange**, **ALWAYS PAINT IT** to the garment role in `texture`!
+  - Guide Pattern 16 (`skin_continues`) was written for V1 without a texture or clearance panel: apply Pattern 16 **ONLY** to **slate-blue** flush bare limb skin where `texture` is **also red** AND `clay` shows no stepped garment rim.
+- **Armor-meets-body rims & inner walls (`SEAM_RIM` / `INSIDE_WALL`, `orange` or `cyan` in `clearance`, stepped overhang in `clay`):**
+  - **Tripo CANNOT see undersides/inner walls from its 4 outside views, so `texture` is almost always RED there!**
+  - **NEVER reject an overhanging hem rim, cuff lip, or inner garment wall just because `texture` is red!**
+  - Use `clay` + `clearance` + the patch angle/distance cues (`ang=`, `d=`, `ax=`): flush limb skin is nearly parallel to the base mesh (`ang < 40deg`, `ax < 0.35`, slate-blue). A hem underside, cuff lip, or armhole rim sits **perpendicular to the base limb** (`ang >= 55deg`, `ax >= 0.55`) or stands off the base (`d >= 15mm`, orange/cyan) on the armor side of the concave limb crease — **paint it the outer garment's colour** (`primary`, or the trim/band role it continues), stopping at the concave crease where the flush limb enters.
+- **Bare limb green/blue spill (`OFFBODY_SPILL`):**
+  - If `texture` is plain red skin and `clearance` is **slate-blue** (flush on the posed bare arm/leg/body, e.g. gnome arms), **PAINT IT `base`**.
+- **Random red holes inside armor/gloves/boots (`ENCLOSED_RED` + `fill_enclosed`):**
+  - Any isolated red (`base`) island completely surrounded by garment on a gauntlet, boot shaft, chest, skirt, or pauldron (NOT an open sandal or intentional bare cutout) is colour bleed — **paint it to match the band/plate around it**, and ALWAYS run `fill_enclosed` after painting cuffs/hems if `status` reports remaining enclosed red islands!
+- **Studs & trim:** paint `STUD` bumps completely to `tertiary` (or the stud role in `set_design`), and keep thin trim continuous.
+
+## Your sandboxed tool
+You may ONLY inspect PNGs with Read and invoke `agent_tool.py` via Bash on `--work "{work_dir}"`:
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py status --work "{work_dir}"`
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py render_view --work "{work_dir}" (--patch ID | --face ID | --part NAME | --preset front|back|below_front|below_back) [--azim DEG --elev DEG --zoom 1.5] [--label-faces]`
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py paint_patch --work "{work_dir}" --patch ID --role ROLE --reason "..."`
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py paint_faces --work "{work_dir}" --faces 12,13,14 --role ROLE --reason "..."`
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py flood_to_crease --work "{work_dir}" --seed 42 --role ROLE --crease-deg 28 --max-faces 40 --reason "..."`
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py fill_enclosed --work "{work_dir}" [--max-faces 20] [--reason "..."]`
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py sweep_seam_rims --work "{work_dir}" [--ids 1,2] [--min-angle 55] [--reason "..."]`
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py revert_faces --work "{work_dir}" (--faces ... | --patch ID | --all-gnn) --reason "..."`
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py render_diff --work "{work_dir}"`
+- `python -X utf8 tools/tripo_pipeline/label_review/agent_tool.py finalize --work "{work_dir}"`
+
+## Required workflow
+1. Run `status`, read `views.png`, `overview.png` (6 views including `below_front` and `below_back`), and **EVERY** sheet in `sheets_v2/` (do not skip later sheets!). Check `set_design` for active roles, trim, studs, sandals, and crotch rules.
+2. Judge every patch using all 4 panels + the patch header cues (`PRIOR_RGB`, `SEAM_RIM`, `INSIDE_WALL`, `ENCLOSED_RED`, `OFFBODY_SPILL`, `STUD`, `d_base`).
+   - Paint clean patches with `paint_patch`.
+   - If a patch is mixed OR you spot unflagged red bleed / green arm spill right next to a patch you painted, call `render_view --label-faces --zoom 1.4`, read the numbered PNG, and fix the adjacent triangles with `paint_faces` or `flood_to_crease`.
+3. **Mandatory post-paint seam-rim & enclosed-hole sweep:** run `status` after your main patch edits and check BOTH:
+   - **`remaining_enclosed_red_islands`**: whenever `> 0` (skip only open sandals on `foot.r` or deliberate chest cutouts), run `fill_enclosed --work "{work_dir}" --reason "fill stranded red holes inside garment"`.
+   - **`remaining_seam_rims`**: painting `PRIOR_RGB` skirt hems and sleeves often exposes perpendicular underside/cuff rims (`angle_deg >= 55`, `axis_dot >= 0.55`, or `d_centroid_mm >= 10`) that were hidden before! Inspect any limb rim listed in `remaining_seam_rims` (using `overview.png` `below_front`/`below_back` or `render_view --face <first_face> --label-faces --zoom 1.4` if unsure), then paint the genuine overhanging garment rims with `sweep_seam_rims --ids ...` (never blindly sweep flush chest/neck/bare-arm skin).
+4. **Mandatory self-verification:** run `render_diff`, open `diff_verify.png` with Read (each cluster caption lists its exact face IDs), and call `revert_faces --faces ...` on any face that over-reached onto flush bare skin or got the wrong garment band colour.
+5. Run `finalize` to write `decisions_v2.json`. Do not edit or touch any other files outside `{work_dir}`.
+"""
+
+
+def build_v2(work_dir: Path, root: Path) -> str:
+    """Build the Phase-3 interactive inspector & painter prompt for one unit's work directory."""
+    return INTERACTIVE_V2.format(work_dir=_rel(work_dir, root), guide=GUIDE, gloves_guide=GLOVES_GUIDE)
+
 
 def _rel(path: Path, root: Path) -> str:
     try:

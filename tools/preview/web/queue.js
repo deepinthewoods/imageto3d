@@ -160,7 +160,7 @@ export function mountQueue(container) {
     return h('div', { class: 'queue-row' + (attention ? ' failed' : ''), dataset: { id: task.id, state: task.state } },
       h('span', { class: 'q-id', text: `#${task.id}` }),
       h('span', { class: 'q-lane', text: task.lane || '' }),
-      h('span', { class: 'q-what' }, h('b', { text: task.set ? pretty(task.set) : '' }), task.unit ? ` ${pretty(task.unit)}` : ''),
+      h('span', { class: 'q-what' }, h('b', { text: task.set ? pretty(task.set) : '' }), task.unit ? ` ${pretty(task.unit)}` : '', task.variant === 'hand' ? ' · hand-aligned arms' : ''),
       h('span', { class: 'q-state' }, badge(task.state, TONE[task.state] || ''), task.attempts > 1 ? ` attempt ${task.attempts}` : '',
         task.step ? ` ${task.step}` : ''),          // a label review's step: preparing / judging k/N / applying
       h('span', { class: 'q-time', text: duration(task.elapsed) }),

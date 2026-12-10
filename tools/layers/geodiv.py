@@ -938,6 +938,17 @@ ARM_FIT_ELBOW_SKIN = 0.5      # the generated elbow is read from the label borde
                               # and bending the arm to it turned up to 61 faces) ...
 ARM_FIT_ELBOW_TRUST = 0.03    # ... and lies within this x the body height of the elbow the game arm's own bend predicts; otherwise that prediction
                               # (the game arm turned and scaled about the shoulder so its hand is on the generated hand) is the generated elbow
+# The HAND-ANCHORED variant (user 2026-12-10, `fit_outfit_arms(..., anchor='hand')`; optional, a build of its own: build.py `arm_align`). The
+# normal fit anchors on the faces LABELLED hand, and on a wide sleeve that label also holds the sleeve end hanging round the hand
+# (african_tribal_outfit_05 human_male: 803 cm2 labelled hand.r, 405 cm2 of it bare skin, the label's centre 77 mm below the bare hand's), so
+# the bare hand ends up 60 mm above the game hand. The variant anchors on the VISIBLE hand: the bare skin of the arm's end (`_visible_hand`).
+ARM_FIT_ANCHORS = ('label', 'hand')
+ARM_FIT_HAND_MIN_FACES = 3    # hand anchor: a side whose bare hand has fewer skin faces ...
+ARM_FIT_HAND_MIN_AREA = 0.15  # ... or less bare skin than this x the game hand's area ...
+ARM_FIT_HAND_MIN_LEN = 0.25   # ... or shows less than this x the game hand's length is fitted the normal way (`hand_fallback` says why)
+ARM_FIT_HAND_FULL = 0.85      # a bare hand at least this x the game hand's length is the whole hand: centre onto centre. A shorter one is partly
+                              # inside the sleeve: its centre goes onto the centre of the game hand's END of the same length (like for like)
+ARM_FIT_HAND_SAMPLES = 4000   # ... measured on this many area-weighted samples of the game hand (fixed seed)
 
 
 def _area_centroid(V, F):
@@ -989,12 +1000,75 @@ def _arm_game_joints(body, side, rig=None):
     return J0, J1, J2, _area_centroid(body.V, body.F[body.part == h]), src
 
 
-def fit_outfit_arms(m, body, rig_heads=None):
+def _visible_hand(m, arm, f, h, J0, Hg, body, area):
+    """The VISIBLE generated hand of one arm for the hand anchor: (None, why) when there is too little of it, else (dict, None) with
+      faces   mask of the bare skin faces of the arm's end: the skin faces labelled hand, plus the skin connected to them (through skin, on
+              the forearm + hand labels), no further from the tip than the game hand is long (a bare forearm is not the hand; a hand whose
+              wrist end was labelled forearm is whole)
+      centre  their area centre;  target = where it belongs on the game hand (its centre; for a hand partly inside the sleeve the centre of
+              the game hand's end of the same length)
+      reach   the centre past the hand's wrist edge (where the skin ends towards the elbow), along the shoulder -> hand line
+      length, game_length, visible (= length / game_length, at most 1), wrist (the centre of the wrist edge: of `near`, its vertices),
+      tip_dir (wrist edge -> centre, unit)
+    `arm` = the arm's face mask, `f` / `h` = the forearm / hand part ids, `J0` = the game shoulder, `Hg` = the game hand's centre."""
+    seed = arm & (m.part == h) & (m.role == SKIN)
+    gh = body.F[body.part == h]
+    garea = float(np.linalg.norm(np.cross(body.V[gh[:, 1]] - body.V[gh[:, 0]], body.V[gh[:, 2]] - body.V[gh[:, 0]]), axis=1).sum()) / 2.
+    if seed.sum() < ARM_FIT_HAND_MIN_FACES:
+        return None, f'the generated hand has {int(seed.sum())} bare skin faces (need {ARM_FIT_HAND_MIN_FACES})'
+    ug = (Hg - J0) / max(float(np.linalg.norm(Hg - J0)), 1e-9)
+    tg = (body.V[np.unique(gh)] - J0) @ ug
+    Lg = float(tg.max() - tg.min())                                     # the game hand's length along the shoulder -> hand line
+    um = _area_centroid(m.V, m.F[seed]) - J0
+    um /= max(float(np.linalg.norm(um)), 1e-9)
+    skin = arm & np.isin(m.part, [f, h]) & (m.role == SKIN)
+    lab = components(len(m.F), face_adjacency(m.F, skin), skin)
+    skin &= np.isin(lab, np.unique(lab[seed]))
+    t = (m.V - J0) @ um
+    tip = float(t[np.unique(m.F[seed])].max())
+    faces = skin & (t[m.F].mean(1) >= tip - Lg)
+    if area[faces].sum() < ARM_FIT_HAND_MIN_AREA * garea:
+        return None, f'the generated hand shows {area[faces].sum() * 1e4:.0f} cm2 of bare skin (need {ARM_FIT_HAND_MIN_AREA:.0%} of the game hand, {garea * 1e4:.0f} cm2)'
+    tv = t[np.unique(m.F[faces])]
+    edge = max(float(tv.min()), tip - Lg)
+    length = tip - edge
+    if length < ARM_FIT_HAND_MIN_LEN * Lg:
+        return None, f'the generated hand shows {length * 1000:.0f} mm of its length (need {ARM_FIT_HAND_MIN_LEN:.0%} of the game hand, {Lg * 1000:.0f} mm)'
+    centre = _area_centroid(m.V, m.F[faces])
+    target = Hg
+    if length < ARM_FIT_HAND_FULL * Lg:                                  # partly inside the sleeve: the game hand's end of the same length
+        S = _surface_samples(body.V[gh], ARM_FIT_HAND_SAMPLES, 0)
+        ts = (S - J0) @ ug
+        part = S[ts >= tg.max() - length]
+        if len(part) >= 10:
+            target = part.mean(0)
+    vi = np.unique(m.F[faces])
+    near = vi[t[vi] <= edge + 0.15 * length]
+    wrist = m.V[near].mean(0) if len(near) else centre - (float((centre - J0) @ um) - edge) * um
+    d = centre - wrist
+    return {'faces': faces, 'centre': centre, 'target': target, 'reach': float((centre - J0) @ um) - edge, 'length': length, 'game_length': Lg,
+            'visible': min(1., length / max(Lg, 1e-9)), 'wrist': wrist, 'tip_dir': d / max(float(np.linalg.norm(d)), 1e-9), 'near': near}, None
+
+
+def fit_outfit_arms(m, body, rig_heads=None, anchor='label'):
     """Fit both generated arms of an outfit module `m` onto the game arms (see the section comment); `m.V` is changed in place. `rig_heads`
     = {bone name: head position} of the race's rig (the shoulder joints), or None. Returns notes {status: 'ok' | 'skipped', reason?, sides: {l, r:
     per side {status, reason?, elbow_from, joints_mm {before, after} (generated elbow / hand centre minus the game's), upper {angle_deg, stretch},
     fore {angle_deg, stretch}, capped [names], hand_offset_mm {before, after} (generated hand centre to the game's), moved_vertices,
-    moved_mm_max, faces_turned}}}."""
+    moved_mm_max, faces_turned}}}.
+    `anchor` 'label' (default: everything as before, the notes too) | 'hand' (user 2026-12-10, the optional hand-aligned variant): the hand
+    that is put on the game hand is the VISIBLE one, the bare skin of the arm's end (`_visible_hand`), not the faces labelled hand: its area
+    centre goes onto the game hand's centre and its wrist edge so onto the game wrist ring (the forearm is measured up to that edge; the hand
+    itself is never stretched). The caps, the stretch limits, the weights and `faces_turned` are the same. A side with too little bare hand
+    skin is fitted the normal way. The notes then also carry `mode: 'hand'` and per side `mode` ('hand' | 'label'), `hand_fallback` (why a
+    side was fitted the normal way), `hand_skin` {faces, area_cm2, length_mm, game_length_mm, visible, target ('centre' | 'end')},
+    `hand_offset_mm` / `joints_mm.*.hand` of the VISIBLE hand against its target, `label_hand_offset_mm` {before, after} (the faces labelled
+    hand against the game hand's centre: what the normal fit brings to 0), `wrist_edge_mm` {before, after} (the visible hand's wrist edge
+    past the game wrist ring along the game forearm; for a hand partly in its sleeve: past where that edge belongs on the game hand) and
+    `hand_dir_deg` {before, after} (the visible hand's direction against the game hand's)."""
+    if anchor not in ARM_FIT_ANCHORS:
+        raise ValueError(f'anchor must be one of {ARM_FIT_ANCHORS}, got {anchor!r}')
+    by_hand = anchor == 'hand'
     H = float(body.H)
     pn = body.part_names
     mm = 1000.
@@ -1028,6 +1102,16 @@ def fit_outfit_arms(m, body, rig_heads=None):
             sides[side] = {'status': 'skipped', 'reason': f'the generated hand has {int(hand.sum())} faces (need {ARM_FIT_MIN_HAND_FACES})'}
             continue
         Hm = _area_centroid(m.V, m.F[hand])
+        Hlab, Hg_all, vis, extra = Hm, Hg, None, {}
+        if by_hand:                                                       # the hand anchor: the visible hand instead of the faces labelled hand
+            vis, why_not = _visible_hand(m, arm, f, h, J0, Hg, body, area)
+            if vis is None:
+                extra = {'mode': 'label', 'hand_fallback': why_not}
+            else:
+                extra = {'mode': 'hand', 'hand_skin': {'faces': int(vis['faces'].sum()), 'area_cm2': round(float(area[vis['faces']].sum()) * 1e4, 1),
+                                                       'length_mm': round(vis['length'] * mm, 1), 'game_length_mm': round(vis['game_length'] * mm, 1),
+                                                       'visible': round(vis['visible'], 3), 'target': 'centre' if vis['target'] is Hg else 'end'}}
+                hand, Hm, Hg = vis['faces'], vis['centre'], vis['target']
         # the generated elbow: the section of the arm through the centre of its arm_stretch | forearm_stretch label border, across the arm
         va = set(m.F[arm & (m.part == a)].ravel().tolist())
         vb = set(m.F[arm & np.isin(m.part, [f, h])].ravel().tolist())
@@ -1071,6 +1155,8 @@ def fit_outfit_arms(m, body, rig_heads=None):
         u2g, u2m = (Hg - E) / max(Dg, 1e-9), (Hm - J1m) / max(Dm, 1e-9)
         wg = float((J2g - J1g) @ ((Hg - J1g) / max(L2gw, 1e-9)))          # the game wrist along the elbow -> hand line
         reach = L2gw - wg                                                 # the hand centre past the wrist (kept as it is)
+        if vis is not None:                                               # the hand anchor: the VISIBLE hand's centre past its own wrist edge, so
+            reach = min(vis['reach'], Dm)                                 # the forearm is what lies before that edge and the edge lands on the ring
         L2m = Dm - reach
         if L2m < ARM_FIT_MIN_FORE * wg or wg < 1e-3:
             sides[side] = {'status': 'skipped', 'reason': f'the generated forearm is too short ({L2m * mm:.0f} mm, the game one {wg * mm:.0f} mm)'}
@@ -1100,7 +1186,7 @@ def fit_outfit_arms(m, body, rig_heads=None):
         Tf = _bone_map(P, J1m, u2m, L2m, R2, k2, E)
         new = P + w_arm[mv, None] * ((1 - w_f)[:, None] * Tu + w_f[:, None] * Tf - P)
         moved = np.linalg.norm(new - P, axis=1)
-        note = {'elbow_from': elbow_from, **({'elbow_why': why} if why else {}), 'shoulder_from': j0_from,
+        note = {**extra, 'elbow_from': elbow_from, **({'elbow_why': why} if why else {}), 'shoulder_from': j0_from,
                 'joints_mm': {'before': {'elbow': [round(float(x) * mm, 1) for x in J1m - J1g], 'hand': [round(float(x) * mm, 1) for x in Hm - Hg]}},
                 'upper': {'angle_deg': round(d1, 2), 'stretch': round(k1, 3)}, 'fore': {'angle_deg': round(d2, 2), 'stretch': round(k2, 3)},
                 'capped': capped, 'moved_vertices': int((moved > 1e-7).sum()), 'moved_mm_max': round(float(moved.max()) * mm, 1) if len(moved) else 0.}
@@ -1109,6 +1195,8 @@ def fit_outfit_arms(m, body, rig_heads=None):
             continue
         Vn[mv] = Vn[mv] + (new - P)                                       # each side from the ORIGINAL positions (the arms never share a vertex
         sides[side] = note | {'status': 'ok', '_hand': hand, '_hg': Hg, '_moved': mv[moved > 1e-7]}   # that both move: the torso between them stays)
+        if by_hand:
+            sides[side]['_lab'] = (arm & (m.part == h), Hlab, Hg_all, vis, J1g, J2g)
     if np.any(Vn != V0):
         m.V = Vn
     n0 = np.cross(V0[m.F[:, 1]] - V0[m.F[:, 0]], V0[m.F[:, 2]] - V0[m.F[:, 0]])
@@ -1119,12 +1207,29 @@ def fit_outfit_arms(m, body, rig_heads=None):
             continue
         hand, Hg, own = note.pop('_hand'), note.pop('_hg'), note.pop('_moved')
         Hm1 = _area_centroid(m.V, m.F[hand])
+        if '_lab' in note:                                                # the hand anchor's own measures (see the doc)
+            lab_hand, Hlab, Hg_all, vis, J1g, J2g = note.pop('_lab')
+            note['label_hand_offset_mm'] = {'before': round(float(np.linalg.norm(Hlab - Hg_all)) * mm, 1),
+                                            'after': round(float(np.linalg.norm(_area_centroid(m.V, m.F[lab_hand]) - Hg_all)) * mm, 1)}
+            if vis is not None:
+                ax = (Hg_all - J1g) / max(float(np.linalg.norm(Hg_all - J1g)), 1e-9)       # the game forearm -> hand line
+                gd_ = (Hg_all - J2g) / max(float(np.linalg.norm(Hg_all - J2g)), 1e-9)      # the game hand's direction (wrist ring -> centre)
+                vi = np.unique(m.F[hand])
+                t0, t1 = (V0[vi] - J2g) @ ax, (m.V[vi] - J2g) @ ax
+                shift = (1. - vis['visible']) * vis['game_length']       # a hand partly in its sleeve: its edge belongs this far past the ring
+                note['wrist_edge_mm'] = {'before': round((float(t0.min()) - shift) * mm, 1), 'after': round((float(t1.min()) - shift) * mm, 1)}
+                d1 = Hm1 - (m.V[vis['near']].mean(0) if len(vis['near']) else Hm1 - vis['tip_dir'])   # (the same wrist-edge vertices as before the fit)
+                d1 /= max(float(np.linalg.norm(d1)), 1e-9)
+                note['hand_dir_deg'] = {'before': round(float(np.degrees(np.arccos(np.clip(vis['tip_dir'] @ gd_, -1., 1.)))), 1),
+                                        'after': round(float(np.degrees(np.arccos(np.clip(d1 @ gd_, -1., 1.)))), 1)}
         note['hand_offset_mm'] = {'before': round(float(np.linalg.norm(np.array(note['joints_mm']['before']['hand']))), 1),
                                   'after': round(float(np.linalg.norm(Hm1 - Hg)) * mm, 1)}
         note['joints_mm']['after'] = {'hand': [round(float(x) * mm, 1) for x in Hm1 - Hg]}
         note['faces_turned'] = int((turned & np.isin(m.F, own).any(1)).sum())
     ok = [s for s, n in sides.items() if n.get('status') == 'ok']
     out = {'status': 'ok' if ok else 'skipped', 'sides': sides, 'faces_turned': int(turned.sum())}
+    if by_hand:
+        out['mode'] = 'hand'
     if not ok:
         out['reason'] = '; '.join(f"{s}: {n.get('reason')}" for s, n in sides.items())
     return out

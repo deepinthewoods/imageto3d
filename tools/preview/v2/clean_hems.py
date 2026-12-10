@@ -157,6 +157,10 @@ def _save(root, set_name: str, unit: dict, lod: str, rec: dict | None, faces: di
             'base_updated_at': (rec or {}).get('updated_at'), 'faces': faces, 'marks': list((rec or {}).get('marks') or [])}
     if (rec or {}).get('lips'):
         body['lips'] = rec['lips']
+    if (rec or {}).get('yellow_edges'):
+        ye = rec['yellow_edges']
+        kept = [i for i in (ye.get('faces') or []) if isinstance(i, int) and faces.get(str(i)) == 'tertiary']
+        body['yellow_edges'] = {'strength': ye.get('strength'), 'faces': kept}
     return paint_labels.save(root, body)
 
 
@@ -275,3 +279,16 @@ def undo(root, data: dict) -> dict:
         guard.write_atomic(out_dir(root, set_name) / RUN_FILE, (json.dumps(record, indent=1) + '\n').encode())
     catalog.invalidate()
     return {'ok': True, 'set': set_name, 'undone': record['undone'], 'clean_hems': status(root, catalog.derive_one(root, set_name) or info)}
+
+
+if __name__ == '__main__':
+    import sys
+    _here = Path(__file__).resolve().parent
+    for _p in (_here.parent, _here):
+        if str(_p) not in sys.path:
+            sys.path.insert(0, str(_p))
+    if len(sys.argv) < 2:
+        print('usage: clean_hems.py <set_name>', file=sys.stderr)
+        sys.exit(2)
+    res = run(_here.parents[2], {'set': sys.argv[1]})
+    print(json.dumps({'ok': res.get('ok'), 'set': res.get('set'), 'totals': res.get('totals')}), flush=True)

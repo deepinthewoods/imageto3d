@@ -69,8 +69,9 @@ except ImportError:                                   # the app server's python:
     np = None
     HAVE_NUMERIC = False
 
-VERSION = 'colour-lod-20261129a'
+VERSION = 'colour-lod-20261206a'
 RECORD_VERSION = 1
+DEFAULT_LEVELS = ('0p4c',)            # user decision 2026-12-06: compute 0.4% smooth+cleanup by default; other percentages requested on demand
 LOCK_NAME = '.colour_lod.lock'
 REEXEC_ENV = 'COLOUR_LOD_REEXEC'
 SOURCES = ('texture', 'symmetry', 'prior', 'neighbours', 'off_body', 'riser', 'mirrored')       # face_labels.SOURCES
@@ -97,9 +98,23 @@ PARAMS = {
     # back when the texture is clear, they connect to the garment and they lie within release_max_dist (normalised units, height 2).
     'release_prior': True,
     'release_min_share': .5,         # the face's texture vote for its garment role (0..1, of its 3 texture points)
-    'release_max_dist': .08,         # 4 % of the height from the existing garment
+    'release_max_dist': .24,         # 12 % of height through connected garment-coloured faces (covers knee-length shorts & tall cuffs)
+    'release_allow_unseen': False,   # Phase 1 option: also release prior-forced faces adjacent to garment when neighbour crease is smooth
+    # User decision 2026-12-06: smooth manifold attribute-guided QEM (no border_ridge spike, asymmetric weights scaled to err)
+    # followed by Stage-2 constrained cleanup (mesh_cleanup.py) is the standard LOD method for new conversions and rebuilds.
+    # Legacy 'sections' (per-region locked simplification) and 'budget_qem' remain available via CLI flags / params.
+    'simplify_mode': 'attr_qem',
+    'attr_weight': 0.05,
+    'attr_base_mult': 1.2,           # smooth attr_qem / budget_qem: weight multiplier (x err) for base/primary/secondary
+    'attr_trim_mult': 4.5,           # smooth attr_qem / budget_qem: weight multiplier (x err) for tertiary/accent (yellow/trim)
+    'attr_ridge_mult': 0.0,          # 0.0 = smooth probabilities only (no tiny-triangle ridge spike)
+    'budget_target': None,           # optional [lo, hi] wearable triangles for budget_qem (None = per-module default in sf.BUDGET_BANDS)
+    'stage2_cleanup': True,          # Stage-2 constrained short-edge collapse + same-role quality edge flips (mesh_cleanup.py)
 }
-LEGACY_PARAMS = {'crisp_roles': None, 'crisp_base': True}    # left out of the freshness key at these values: older levels stay fresh
+LEGACY_PARAMS = {'crisp_roles': None, 'crisp_base': True, 'release_allow_unseen': False,
+                 'simplify_mode': 'sections', 'attr_weight': 0.05,
+                 'attr_base_mult': 1.2, 'attr_trim_mult': 4.5, 'attr_ridge_mult': 0.0,
+                 'budget_target': None, 'stage2_cleanup': False}    # left out of the freshness key at these values: older levels stay fresh
 
 
 class Failed(RuntimeError):
@@ -535,7 +550,7 @@ def mesh_checks(V, F):
             'degenerate_faces': int((a <= 1e-14).sum()), 'duplicate_faces': int(dup)}
 
 
-def reduce_level(v, f, lab, fraction, hp, n_roles, params=None, reg=None):
+def reduce_level(v, f, lab, fraction, hp, n_roles, params=None, reg=None, role_names=None, module=None):
     """One colour level from the cleaned high-poly mesh. v: (smoothed) positions, f, lab: faces and their role (0 = base); hp: dict of the
     per-high-poly-face arrays (cent, area, part, src, rgb, off_dist, off_thr; positions of the ORIGINAL mesh); n_roles = garment roles K;
     reg: the section id per high-poly face (region_labels; default = the role, every colour border kept). A face of a region that holds
@@ -546,11 +561,39 @@ def reduce_level(v, f, lab, fraction, hp, n_roles, params=None, reg=None):
     p = dict(PARAMS, **(params or {}))
     if reg is None:
         reg = lab
+    if role_names is None:
+        role_names = ['base', 'primary', 'secondary', 'tertiary', 'accent'][:n_roles + 1]
+        while len(role_names) < n_roles + 1:
+            role_names.append(f'role_{len(role_names)}')
     t0 = time.monotonic()
-    faces_by, rinfo, v_lv = sf.reduce_sections(v, f, reg, fraction, {} if p['smooth_reduced_border'] else None, True)
-    regions = sorted(faces_by)
-    F_all = np.concatenate([faces_by[l] for l in regions])
-    role = np.concatenate([np.full(len(faces_by[l]), l, np.int64) for l in regions])        # the region id until the roles are voted below
+    mode = p.get('simplify_mode', 'sections')
+    if mode == 'attr_qem':
+        err = 2.0 * fraction
+        rw = sf.asymmetric_role_weights(role_names, err, base_mult=float(p.get('attr_base_mult', 1.2)),
+                                        trim_mult=float(p.get('attr_trim_mult', 4.5)))
+        F_all, merr = sf.simplify_with_role_attributes(
+            v, f, lab, n_roles + 1, err, attr_weight=float(p.get('attr_weight', 0.05)),
+            role_weights=rw, ridge_mult=float(p.get('attr_ridge_mult', 0.0)))
+        rinfo = {'mode': 'attr_qem', 'role_weights': [round(x, 5) for x in rw], 'ridge_mult': float(p.get('attr_ridge_mult', 0.0)), 'meshopt_error': merr}
+        v_lv = v
+        regions = [0]
+        reg_used = np.zeros(len(f), np.int64)
+        role = np.zeros(len(F_all), np.int64)
+    elif mode == 'budget_qem':
+        target = p.get('budget_target') or sf.BUDGET_BANDS.get(module or '', (1200, 1850))
+        F_all, rinfo = sf.simplify_budget_guided(
+            v, f, lab, n_roles + 1, role_names, target_wear=target,
+            base_mult=float(p.get('attr_base_mult', 1.2)), trim_mult=float(p.get('attr_trim_mult', 4.5)))
+        v_lv = v
+        regions = [0]
+        reg_used = np.zeros(len(f), np.int64)
+        role = np.zeros(len(F_all), np.int64)
+    else:
+        faces_by, rinfo, v_lv = sf.reduce_sections(v, f, reg, fraction, {} if p['smooth_reduced_border'] else None, True)
+        regions = sorted(faces_by)
+        F_all = np.concatenate([faces_by[l] for l in regions])
+        role = np.concatenate([np.full(len(faces_by[l]), l, np.int64) for l in regions])        # the region id until the roles are voted below
+        reg_used = reg
     # a sliver of one region folded onto its neighbour leaves the same triangle in both, wound opposite ways (a zero-volume pocket: the
     # border runs along two of its edges on one side and along the third on the other): both go, like cancel_pairs inside a region, and
     # the mesh is closed again. Other duplicates cannot be told apart by the exporter: the first is kept. Zero-area faces carry nothing.
@@ -581,7 +624,7 @@ def reduce_level(v, f, lab, fraction, hp, n_roles, params=None, reg=None):
     mixed_regions = {}
     for l in regions:
         tsel = np.flatnonzero(region == l)
-        hsel = np.flatnonzero(reg == l)
+        hsel = np.flatnonzero(reg_used == l)
         if not len(tsel) or not len(hsel):
             continue
         rv, tri_of = sf.cover_votes(tris[tsel], hp['cent'][hsel], hp['area'][hsel], lab[hsel], n_roles + 1)
@@ -610,6 +653,16 @@ def reduce_level(v, f, lab, fraction, hp, n_roles, params=None, reg=None):
     if empty.any() and (~empty).any():
         near = np.flatnonzero(~empty)[cKDTree(cen[~empty]).query(cen[empty])[1]]
         part[empty], src[empty], rgb[empty], off[empty] = part[near], src[near], rgb[near], off[near]
+    cleanup_info = None
+    if p.get('stage2_cleanup'):
+        import mesh_cleanup
+        cres = mesh_cleanup.cleanup_mesh(V, F, role=role, height=2.0)
+        V, F, role = cres.V, cres.F, cres.role
+        par = cres.parent
+        part, src, rgb, off, count, nsum, empty = part[par], src[par], rgb[par], off[par], count[par], nsum[par], empty[par]
+        tris = V[F]
+        n = len(F)
+        cleanup_info = cres.info
     # the high-poly area per role under every reduced face, regions ignored: the honest vote share (mixed only along the borders)
     votes, _ = sf.cover_votes(tris, hp['cent'], hp['area'], lab, n_roles + 1)
     tot = votes.sum(1)
@@ -632,6 +685,8 @@ def reduce_level(v, f, lab, fraction, hp, n_roles, params=None, reg=None):
                    'dropped_duplicate_or_degenerate_faces': dropped, 'cancelled_pockets': pockets, 'faces_without_highpoly_cover': int(empty.sum()),
                    'faces_against_highpoly_normal': int(against.sum()), 'area_share_against_highpoly_normal': float(a[against].sum() / max(a.sum(), 1e-20)),
                    'border_mixing': {**mixing, 'own_role_area_share': own}}
+    if cleanup_info is not None:
+        out['info']['stage2_cleanup'] = cleanup_info
     if mixed_regions:
         out['info']['merged_regions'] = mixed_regions
     return out
@@ -909,7 +964,7 @@ def level_fresh(red, lv, key):
 
 # ----------------------------------------------------------------------------------------------- the whole module
 
-def run(module_dir, levels=lod_levels.COLOUR, force=False, params=None, out_dir=None):
+def run(module_dir, levels=DEFAULT_LEVELS, force=False, params=None, out_dir=None):
     """Make the colour levels of one module. Returns the result dict of the last stdout line (status ok); raises Failed.
     out_dir: write the level files and their colour_lods.json there instead of <module>/reduced/ (trials; nothing in the module changes)."""
     t0 = time.monotonic()
@@ -973,9 +1028,10 @@ def _run_locked(module_dir, red, levels, force, p, t0, out_dir=None):
     tmp.mkdir()
     try:
         built = {}
+        role_names = ['base'] + list(pal.roles)
         for lv in todo:
             t = time.monotonic()
-            L = reduce_level(v_s, f, lab, lod_levels.fraction(lv), hp, K, p, reg)
+            L = reduce_level(v_s, f, lab, lod_levels.fraction(lv), hp, K, p, reg, role_names=role_names, module=M['module'])
             wv, wf, wat, winfo = wearable_from_level(L['V'], L['F'], L['role'], L['part'], L['src'], M['module'], M['part_names'], M['plane'], M['footwear'])
             built[lv] = {'L': L, 'wearable': (wv, wf, wat, winfo), 'seconds': time.monotonic() - t}
             say(f'COLOUR_LOD level {lv}: {len(L["F"])} triangles, wearable {len(wf)} ({built[lv]["seconds"]:.1f}s)')
@@ -1152,27 +1208,35 @@ def edited_wearable(module_dir, work, lv):
     labels = module_dir / 'wearcut' / 'labels.npz'
     prep = work / 'wearcut' / 'prep' / 'prep.npz'
     try:
-        if not (edits_file.is_file() and labels.is_file() and prep.is_file()):
-            raise FileNotFoundError('edit file, wearcut/labels.npz or the shadow prep.npz is missing')
-        import label_edits
-        with np.load(labels, allow_pickle=False) as z:
-            lz = {k: z[k] for k in z.files}
-        with np.load(prep, allow_pickle=False) as z:
-            hv, hf = z['v'].astype(np.float64), z['f'].astype(np.int64)
-            hp_parent = z['remove_parent'].astype(np.int64) if 'remove_parent' in z.files else None
-        if hp_parent is not None:           # `remove` paint (label_edits.remove_from_prep): the shadow's high-poly mesh lost faces and got
-            n_before = len(lz['label'])     # fill faces; the module's per-face label arrays follow by the parent face
-            lz = {k: (a[hp_parent] if a.ndim >= 1 and len(a) == n_before and k not in ('part_names', 'source_names') else a) for k, a in lz.items()}
-            if len(lz['label']) != len(hf):
-                raise ValueError(f'wearcut/labels.npz has {len(lz["label"])} faces, the shadow prep {len(hf)}')
-        override = label_edits.make_override(edits_file, log=lambda *a, **k: say(' '.join(str(x) for x in a)))
-        res = override({'v': hv, 'f': hf, 'lab': lz['label'].astype(np.int64), 'pal': pal, 'out_dir': work / 'wearcut'})
-        lz['label'] = np.asarray(res['lab']).astype(np.int8)
-        out = work / 'wearcut' / 'labels.npz'
-        with open(str(out) + f'.tmp-{os.getpid()}', 'wb') as handle:
-            np.savez_compressed(handle, **lz)
-        replace(str(out) + f'.tmp-{os.getpid()}', out)
-        rec['label_edits'] = res.get('info')
+        if not edits_file.is_file():
+            # Stage-2 cleanup shadow with no paint edits: copy original high-poly labels if present.
+            if labels.is_file():
+                out = work / 'wearcut' / 'labels.npz'
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(labels, out)
+                rec['label_edits'] = {'note': 'no paint edits; copied original wearcut/labels.npz'}
+        else:
+            if not (labels.is_file() and prep.is_file()):
+                raise FileNotFoundError('wearcut/labels.npz or the shadow prep.npz is missing')
+            import label_edits
+            with np.load(labels, allow_pickle=False) as z:
+                lz = {k: z[k] for k in z.files}
+            with np.load(prep, allow_pickle=False) as z:
+                hv, hf = z['v'].astype(np.float64), z['f'].astype(np.int64)
+                hp_parent = z['remove_parent'].astype(np.int64) if 'remove_parent' in z.files else None
+            if hp_parent is not None:           # `remove` paint (label_edits.remove_from_prep): the shadow's high-poly mesh lost faces and got
+                n_before = len(lz['label'])     # fill faces; the module's per-face label arrays follow by the parent face
+                lz = {k: (a[hp_parent] if a.ndim >= 1 and len(a) == n_before and k not in ('part_names', 'source_names') else a) for k, a in lz.items()}
+                if len(lz['label']) != len(hf):
+                    raise ValueError(f'wearcut/labels.npz has {len(lz["label"])} faces, the shadow prep {len(hf)}')
+            override = label_edits.make_override(edits_file, log=lambda *a, **k: say(' '.join(str(x) for x in a)))
+            res = override({'v': hv, 'f': hf, 'lab': lz['label'].astype(np.int64), 'pal': pal, 'out_dir': work / 'wearcut'})
+            lz['label'] = np.asarray(res['lab']).astype(np.int8)
+            out = work / 'wearcut' / 'labels.npz'
+            with open(str(out) + f'.tmp-{os.getpid()}', 'wb') as handle:
+                np.savez_compressed(handle, **lz)
+            replace(str(out) + f'.tmp-{os.getpid()}', out)
+            rec['label_edits'] = res.get('info')
     except Exception as error:  # noqa: BLE001 - the alignment then reads the labelled LOD instead
         rec['warnings'].append(f'the high-poly labels were not updated with the edits: {type(error).__name__}: {error}')
     rec['seconds'] = round(time.monotonic() - t0, 1)
@@ -1186,15 +1250,23 @@ def main(argv=None):
     if not HAVE_NUMERIC:
         return reexec(argv)
     portable.utf8_environment()
-    ap = argparse.ArgumentParser(description='Colour-guided LODs (0p4c / 0p2c / 0p1c) of one module.')
+    ap = argparse.ArgumentParser(description='Smooth attribute-QEM + Stage-2 cleanup LODs (default 0p4c) of one module.')
     ap.add_argument('module_dir')
-    ap.add_argument('--levels', default=','.join(lod_levels.COLOUR), help='comma separated colour levels (default all four)')
+    ap.add_argument('--levels', default=','.join(DEFAULT_LEVELS), help='comma separated colour levels (default 0p4c)')
     ap.add_argument('--force', action='store_true', help='make the levels again although their inputs and parameters are unchanged')
     ap.add_argument('--edited-wearable', metavar='SHADOW', help='post_select.py: rebuild the wearable of --lod in this shadow module from its edited level')
     ap.add_argument('--lod', help='with --edited-wearable: the colour level')
-    ap.add_argument('--crisp-roles', help='comma separated garment roles whose colour borders are kept; the other garment roles are reduced '
-                    'colour-blind together. Default: tertiary (yellow). "all" = every role keeps its borders (the 2026-11-29 levels)')
-    ap.add_argument('--merge-base', action='store_true', help='with --crisp-roles: reduce the base (bare body) together with the merged roles too')
+    ap.add_argument('--sections', action='store_true', help='legacy mode: per-region locked simplification (reduce_sections) instead of smooth attr_qem')
+    ap.add_argument('--crisp-roles', help='with --sections: comma separated garment roles whose colour borders are kept. Default: tertiary (yellow). "all" = every role')
+    ap.add_argument('--merge-base', action='store_true', help='with --sections --crisp-roles: reduce the base together with the merged roles too')
+    ap.add_argument('--attr-qem', action='store_true', help='single-pass smooth manifold attribute-guided QEM (default)')
+    ap.add_argument('--budget-qem', action='store_true', help='budget-guided smooth attribute-guided QEM')
+    ap.add_argument('--budget-target', help='with --budget-qem: target wearable triangle band LO,HI (e.g. 1200,1850)')
+    ap.add_argument('--attr-weight', type=float, default=0.05, help='with --attr-qem: uniform fallback role attribute weight (default 0.05)')
+    ap.add_argument('--base-mult', type=float, default=1.2, help='with --attr-qem/--budget-qem: weight mult (x err) for base/primary/secondary')
+    ap.add_argument('--trim-mult', type=float, default=4.5, help='with --attr-qem/--budget-qem: weight mult (x err) for tertiary/accent')
+    ap.add_argument('--cleanup', dest='cleanup', action='store_true', default=None, help='enable Stage-2 mesh cleanup (default on)')
+    ap.add_argument('--no-cleanup', dest='cleanup', action='store_false', help='disable Stage-2 mesh cleanup')
     ap.add_argument('--out-dir', help='write the levels and their colour_lods.json here instead of <module>/reduced/ (trials)')
     try:
         a = ap.parse_args(argv)
@@ -1213,12 +1285,28 @@ def main(argv=None):
             print(json.dumps(jsonable({'status': 'ok', 'wearable': rec})), flush=True)
             return 0
         params = {}
+        if a.sections:
+            params['simplify_mode'] = 'sections'
         if a.crisp_roles:
             params['crisp_roles'] = None if a.crisp_roles == 'all' else [x for x in a.crisp_roles.split(',') if x]
         if a.merge_base:
             if a.crisp_roles == 'all':
                 raise Failed('--merge-base cannot be used with --crisp-roles all')
             params['crisp_base'] = False
+        if a.attr_qem:
+            params['simplify_mode'] = 'attr_qem'
+            params['attr_weight'] = float(a.attr_weight)
+            params['attr_base_mult'] = float(a.base_mult)
+            params['attr_trim_mult'] = float(a.trim_mult)
+        if a.budget_qem:
+            params['simplify_mode'] = 'budget_qem'
+            params['attr_base_mult'] = float(a.base_mult)
+            params['attr_trim_mult'] = float(a.trim_mult)
+            if a.budget_target:
+                lo, hi = [int(x) for x in a.budget_target.split(',', 1)]
+                params['budget_target'] = [lo, hi]
+        if a.cleanup is not None:
+            params['stage2_cleanup'] = bool(a.cleanup)
         result = run(module_dir, [x for x in a.levels.split(',') if x], a.force, params or None, a.out_dir)
     except Failed as error:
         print(json.dumps({'status': 'failed', 'error': str(error)}), flush=True)

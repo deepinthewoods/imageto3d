@@ -15,6 +15,11 @@ builder recorded at publication; phase 3 re-check R3). The validation is cached 
 certification (`verify_bytes`) rehashes the slot bytes uncached. A damaged pointer is not published (status `damaged` when a pointer exists); the
 builder repairs it from build.json under its publish lock (status `current`) or builds a fresh generation.
 
+VARIANT BUILDS (user 2026-12-10, the hand-aligned arm fit; tools/layers/README.md "Hand-aligned arm fit"): an unmirrored outfit unit can have a
+SECOND publication beside its normal one, built with `--arm-align hand`: pointer `layers/current_<lod>__hand.json`, build id `<lod>__hand-<fp12>`,
+its own fingerprint and failure file. Every function below that reads a unit's publication takes `variant` (None = the normal build, exactly as
+before; HAND = that one); the two never share a pointer, a task key (`layer_key`) or a stale mark (`stale_key`).
+
 Bare layers live under the PROJECT ROOT (`<root>/tools/preview/cache/layers/<race>/`, re-check R13): a fixture root never reads or writes the real
 repository's cache, and the dispatcher passes that folder to the builder as `--out`.
 """
@@ -230,12 +235,27 @@ def edits_active(module: Path, lod: str) -> bool:
     return isinstance(data, dict) and isinstance(data.get('faces'), dict) and bool(data['faces'])
 
 
+def cleanup_meta(module: Path, lod: str) -> dict | None:
+    """Opt-in Stage-2 mesh cleanup marker `<module>/post_select/stage2_cleanup_lod_<lod>.json` when enabled."""
+    data = read_json(Path(module) / 'post_select' / f'stage2_cleanup_lod_{lod}.json')
+    return data if isinstance(data, dict) and data.get('enabled') is True else None
+
+
+def cleanup_active(module: Path, lod: str) -> bool:
+    return cleanup_meta(module, lod) is not None
+
+
+def cleanup_away_only(module: Path, lod: str) -> bool:
+    meta = cleanup_meta(module, lod)
+    return bool(meta and meta.get('away_only'))
+
+
 def build_source(module: Path, lod: str) -> Path:
-    """The folder the layer build reads for (module, lod) (tools/tripo_pipeline/post_select.py, 2026-11-27): while label edits are active the
-    edited SHADOW module `<project>/post_select/lod_<lod>/<set>/<job>/<race>/<module>` (label_edits.shadow_dir; the defaults are never
+    """The folder the layer build reads for (module, lod) (tools/tripo_pipeline/post_select.py, 2026-11-27): while label edits or Stage-2 cleanup
+    are active the SHADOW module `<project>/post_select/lod_<lod>/<set>/<job>/<race>/<module>` (label_edits.shadow_dir; the defaults are never
     rewritten), else the module folder itself. The layers are published in `<module>/layers` either way."""
     module = Path(module)
-    if not edits_active(module, lod):
+    if not (edits_active(module, lod) or cleanup_active(module, lod)):
         return module
     resolved = module.resolve()
     return resolved.parents[4] / 'post_select' / f'lod_{lod}' / Path(*resolved.parts[-4:])
@@ -266,26 +286,30 @@ def edits_problem(module: Path, lod: str) -> str | None:
     KNIFE CUTS (user 2026-12-04) are stored in the same edits file (`cuts`, tools/tripo_pipeline/label_edits.py), so a new, changed or undone
     cut changes this sha256 like a repaint and makes exactly that unit stale; no second file to compare."""
     want = edits_sha256(module, lod)
-    if want is None:
+    want_cleanup = cleanup_active(module, lod)
+    if want is None and not want_cleanup:
         return None
     record = read_json(Path(module) / 'post_select' / f'lod_{lod}.json')
     if not record:
-        return 'label edits not applied yet (repainted since the build)'
+        return 'stage-2 cleanup not applied yet' if want_cleanup and want is None else 'label edits not applied yet (repainted since the build)'
     key = record.get('key') if isinstance(record.get('key'), dict) else {}
-    if key.get('edits_sha256') != want:
+    if want is not None and key.get('edits_sha256') != want:
         return 'label edits changed since the build (repainted)'
+    if want_cleanup and not key.get('stage2_cleanup'):
+        return 'stage-2 cleanup not applied yet'
     if record.get('status') not in POST_SELECT_OK:
-        return f'label edits not applied yet (post-select step {record.get("status") or "unknown"})'
+        return f'post-select step not applied yet ({record.get("status") or "unknown"})'
     return None
 
 
-def build_problem(module: Path, lod: str, ptr: dict | None = None) -> str | None:
+def build_problem(module: Path, lod: str, ptr: dict | None = None, variant: str | None = None) -> str | None:
     """Why the published build of (module, lod) is not current (None = it is): no publication, a changed fingerprint (code, game body, align, LOD
-    file, manifest, Mirror choice) or label edits it does not carry (`edits_problem`). `ptr` = an already read valid pointer."""
-    ptr = ptr if ptr is not None else pointer_at(module, lod)
+    file, manifest, Mirror choice) or label edits it does not carry (`edits_problem`). `ptr` = an already read valid pointer. `variant`: the
+    unit's variant build (HAND) instead of its normal one."""
+    ptr = ptr if ptr is not None else pointer_at(module, lod, variant=variant)
     if not ptr:
         return 'not built'
-    if ptr.get('fingerprint') != fingerprint_module(module, lod):
+    if ptr.get('fingerprint') != fingerprint_module(module, lod, variant):
         return STALE_INPUTS
     return edits_problem(module, lod)
 
@@ -302,30 +326,65 @@ def mirror_spec(module: Path) -> str | None:
     return build.mirror_spec(build.mirror_choice(Path(module)))
 
 
-def source_fingerprint(module: Path, lod: str) -> str:
+HAND = 'hand'                          # the hand-aligned variant build of an unmirrored outfit unit (build.py ARM_ALIGN, `--arm-align hand`)
+VARIANTS = (HAND,)
+
+
+def variant_ok(variant: object) -> str | None:
+    """`variant` checked: None (the normal build) or one of VARIANTS. ValueError for anything else."""
+    if variant is None:
+        return None
+    if variant not in VARIANTS:
+        raise ValueError(f'unknown build variant {variant!r}')
+    return str(variant)
+
+
+def pointer_name(lod: str, variant: str | None = None) -> str:
+    """`current_<lod>.json`, or the variant build's own pointer `current_<lod>__hand.json`."""
+    build = lb()
+    return build.pointer_name(build.variant_tag(lod, variant_ok(variant)))
+
+
+def variant_possible(module: Path) -> bool:
+    """The unit of module folder `module` can have the hand-aligned variant build: an outfit module without a Mirror choice (a mirrored unit
+    has its Mirror hand join; `build.py --arm-align` refuses both). Whether the race has arms is the build's own business (`metrics.hands`)."""
+    return Path(module).name == 'outfit' and mirror_spec(module) is None
+
+
+def stale_key(set_name: str, unit: str, variant: str | None = None) -> str:
+    """The key of a unit build in stale.json `units`: `<set>/<race>/<module>`, a variant build's `<set>/<race>/<module>#hand`."""
+    return f'{set_name}/{unit}' + (f'#{variant}' if variant else '')
+
+
+def source_fingerprint(module: Path, lod: str, variant: str | None = None) -> str:
     """The builder's fingerprint of (module, lod) as it would build it NOW, uncached: the build source (module or shadow) with the unit's Mirror
-    choice. A changed choice is another fingerprint, so layers built with the old one are stale."""
+    choice. A changed choice is another fingerprint, so layers built with the old one are stale. `variant` HAND: the fingerprint of the unit's
+    hand-aligned variant build (never with a Mirror choice)."""
+    if variant_ok(variant):
+        return lb().fingerprint_module(build_source(module, lod), lod, arm_align=variant)
     spec = mirror_spec(module)
     return lb().fingerprint_module(build_source(module, lod), lod, spec) if spec else lb().fingerprint_module(build_source(module, lod), lod)
 
 
-def module_expect(module: Path, lod: str) -> dict:
+def module_expect(module: Path, lod: str, variant: str | None = None) -> dict:
     """What a pointer of the module dir `module` at `lod` must say: the builder's own identity of its build source (repo-relative path, else
     absolute posix): the module, or its edited shadow (build_source); and the unit's Mirror choice as build.json records it (`mirror`: the spec,
     absent = None for an unmirrored build; user 2026-11-29). A build made with ANOTHER choice is not a build of this unit any more
     (`other mirror`): it is never shown or approved, and the unit is built again, like a build of another source."""
     module = Path(module)
-    return {'kind': module.name, 'race': module.parent.name, 'module': lb()._rel(build_source(module, lod)), 'lod': lod, 'mirror': mirror_spec(module)}
+    # `arm_align` (user 2026-12-10): absent = None on every normal build, 'hand' on the variant build; a pointer of the one never passes as the other
+    return {'kind': module.name, 'race': module.parent.name, 'module': lb()._rel(build_source(module, lod)), 'lod': lod, 'mirror': mirror_spec(module),
+            'arm_align': variant_ok(variant)}
 
 
-def module_snapshot(module: Path, lod: str, fresh: bool = False) -> tuple[dict | None, str | None]:
-    """`snapshot` of the module dir's `layers/current_<lod>.json`."""
-    return snapshot(Path(module) / 'layers', f'current_{lod}.json', module_expect(module, lod), fresh)
+def module_snapshot(module: Path, lod: str, fresh: bool = False, variant: str | None = None) -> tuple[dict | None, str | None]:
+    """`snapshot` of the module dir's `layers/current_<lod>.json` (`variant` HAND: of `layers/current_<lod>__hand.json`)."""
+    return snapshot(Path(module) / 'layers', pointer_name(lod, variant), module_expect(module, lod, variant), fresh)
 
 
-def pointer_at(module: Path, lod: str, fresh: bool = False) -> dict | None:
-    """The published build of the module dir `module` at `lod` (`layers/current_<lod>.json`), or None."""
-    return module_snapshot(module, lod, fresh)[0]
+def pointer_at(module: Path, lod: str, fresh: bool = False, variant: str | None = None) -> dict | None:
+    """The published build of the module dir `module` at `lod` (`layers/current_<lod>.json`; `variant`: the variant build's pointer), or None."""
+    return module_snapshot(module, lod, fresh, variant)[0]
 
 
 def module_pointer(root: Path, model_set: str, job: str, race: str, module: str, lod: str) -> dict | None:
@@ -402,17 +461,17 @@ def _inputs_module(module: Path, lod: str) -> list[Path]:
              red / f'lod_error_{lod}.glb', red / f'lod_error_{lod}_colors.npz', red / 'manifest.json', red / 'colour_lods.json'])   # (colour levels' record: stamp only)
 
 
-def fingerprint_module(module: Path, lod: str) -> str:
+def fingerprint_module(module: Path, lod: str, variant: str | None = None) -> str:
     """`build.fingerprint_module` of the build source (build_source: the module, or its edited shadow), cached by the mtimes / sizes of every
-    file it hashes (the hashing reads several MB per call)."""
+    file it hashes (the hashing reads several MB per call). `variant` HAND: the fingerprint of the hand-aligned variant build."""
     module = Path(module).resolve()
     stamps = tuple(_stamp(p) for p in _inputs_module(module, lod))
-    key = ('module', str(module), lod)
+    key = ('module', str(module), lod) + ((variant_ok(variant),) if variant else ())
     with _FP_LOCK:
         hit = _FP.get(key)
         if hit and hit[0] == stamps:
             return hit[1]
-    fp = source_fingerprint(module, lod)
+    fp = source_fingerprint(module, lod, variant)
     with _FP_LOCK:
         _FP[key] = (stamps, fp)
     return fp
@@ -486,9 +545,10 @@ def source_glb(module: Path, lod: str) -> Path:
 
 # ---------------------------------------------------------------------------------------------------------------------- task keys
 
-def layer_key(set_name: str, unit: str, lod: str, job: str, glb_sha256: str, fingerprint: str | None = None) -> str:
-    """`layers:S:race/module:lod:job:<glb sha12>` (+ `:<fp12>` for a rebuild of a stale / unpublished unit: the fingerprint changed, so the key does)."""
-    key = f'layers:{set_name}:{unit}:{lod}:{job}:{glb_sha256[:12]}'
+def layer_key(set_name: str, unit: str, lod: str, job: str, glb_sha256: str, fingerprint: str | None = None, variant: str | None = None) -> str:
+    """`layers:S:race/module:lod:job:<glb sha12>` (+ `:<fp12>` for a rebuild of a stale / unpublished unit: the fingerprint changed, so the key does).
+    A variant build's task has its own key: the LOD part is the builder's variant tag (`0p2__hand`)."""
+    key = f'layers:{set_name}:{unit}:{lb().variant_tag(lod, variant_ok(variant))}:{job}:{glb_sha256[:12]}'
     return f'{key}:{fingerprint[:12]}' if fingerprint else key
 
 
@@ -586,9 +646,11 @@ def bare_build(race: str, snap: tuple[dict | None, str | None], tasks: list[dict
     return record
 
 
-def _failure_text(out_root: Path, lod: str, module_tail: str, task_error: str | None) -> str | None:
-    """The newest failure text: `layers/last_failure.json` when it is about this LOD and module, else the task's own error."""
-    fail = read_json(out_root / 'last_failure.json')
+def _failure_text(out_root: Path, lod: str, module_tail: str, task_error: str | None, variant: str | None = None) -> str | None:
+    """The newest failure text: `layers/last_failure.json` (a variant build: its own `last_failure__hand.json`) when it is about this LOD and
+    module, else the task's own error."""
+    build = lb()
+    fail = read_json(out_root / build.failure_name(build.variant_tag(lod, variant)))
     if isinstance(fail, dict) and fail.get('lod') == lod and isinstance(fail.get('module'), str) and fail['module'].endswith(module_tail):
         text = str(fail.get('error') or '')
         if text:
@@ -596,11 +658,18 @@ def _failure_text(out_root: Path, lod: str, module_tail: str, task_error: str | 
     return (task_error or None) and str(task_error)[-600:]
 
 
-def task_matches(task: dict, approved: dict, gen: str | None) -> bool:
-    """A layers task belongs to the CURRENT approval of its unit (re-check R11): same job, LOD and source digest, and the same approval generation
-    (`approval_gen` column, written whenever `actions._ensure` queues the row for an approval). An older approval's attempt never matches."""
+def task_variant(task: dict) -> str | None:
+    """The variant a layers task builds (`args.arm_align`: 'hand'), None for a unit's normal build."""
     args = task.get('args') if isinstance(task.get('args'), dict) else {}
-    return (args.get('lod') == approved.get('lod') and args.get('job') == approved.get('job') and bool(approved.get('glb_sha256'))
+    return args.get('arm_align') or None
+
+
+def task_matches(task: dict, approved: dict, gen: str | None, variant: str | None = None) -> bool:
+    """A layers task belongs to the CURRENT approval of its unit (re-check R11): same job, LOD and source digest, and the same approval generation
+    (`approval_gen` column, written whenever `actions._ensure` queues the row for an approval). An older approval's attempt never matches.
+    `variant`: only the tasks of that build of the unit (None = its normal build: a variant build's task never counts for it)."""
+    args = task.get('args') if isinstance(task.get('args'), dict) else {}
+    return (task_variant(task) == variant and args.get('lod') == approved.get('lod') and args.get('job') == approved.get('job') and bool(approved.get('glb_sha256'))
             and args.get('glb_sha256') == approved.get('glb_sha256') and gen is not None and task.get('approval_gen') == gen)
 
 
@@ -622,21 +691,23 @@ def post_select_brief(module: Path, lod: str | None) -> dict | None:
 
 
 def unit_build(root: Path, set_name: str, key: str, unit: dict, approved: dict, tasks: list[dict], stale: dict, now: float,
-               stall: int = STALL_DEFAULT, gen: str | None = None) -> dict:
+               stall: int = STALL_DEFAULT, gen: str | None = None, variant: str | None = None) -> dict:
     """The `item.builds[key]` record of one approved unit. `tasks` = the set's layer tasks of this unit (any state), newest first; only those of
-    the current approval (`task_matches`, generation `gen`) count. The pointer is read ONCE (re-check R2): status, id and slot URLs come from it."""
+    the current approval (`task_matches`, generation `gen`) count. The pointer is read ONCE (re-check R2): status, id and slot URLs come from it.
+    `variant` HAND: the same record for the unit's hand-aligned variant build (its own pointer, tasks, stale mark and failure file; the
+    record then says `variant: 'hand'`)."""
     race, module, model_set, job = unit['race'], unit['module'], unit['model_set'], unit['job']
     lod = approved.get('lod')
     mod = module_dir(root, model_set, job, race, module)
-    ptr, problem = module_snapshot(mod, lod) if lod else (None, NO_POINTER)
+    ptr, problem = module_snapshot(mod, lod, variant=variant) if lod else (None, NO_POINTER)
     pinned = approved.get('glb_sha256')
     changed = bool(lod and pinned) and cached_sha256(source_glb(mod, lod)) != pinned
-    mine = [t for t in tasks if task_matches(t, approved, gen)]
+    mine = [t for t in tasks if task_matches(t, approved, gen, variant)]
     active = next((t for t in mine if t['state'] in ACTIVE_STATES + ('queued',)), None)
     newest = mine[0] if mine else None
     out_root = mod / 'layers'
     record = {'status': 'none', 'build_id': None, 'lod': lod, 'slots': {}, 'warnings': [], 'metrics': {}, 'error': None, 'task': None,
-              'stale_reason': None, 'post_select': post_select_brief(mod, lod)}
+              'stale_reason': None, 'post_select': post_select_brief(mod, lod)} | ({'variant': variant} if variant else {})
     if lod and not pinned:
         # an older pin without the source digest: nothing can be built or certified for it (re-check R10)
         record |= {'status': NEEDS_REVIEW, 'error': 'approved before source digests were recorded; send the set back to 3D and approve it again'}
@@ -650,7 +721,7 @@ def unit_build(root: Path, set_name: str, key: str, unit: dict, approved: dict, 
     elif ptr:
         # stale: the stale scan's mark (code / inputs), or, checked live (cheap: one small file hash and one record read), label edits the
         # build does not carry (a repaint after Back to 3D, user 2026-12-04; edits_problem)
-        marked = stale.get(f'{set_name}/{key}')
+        marked = stale.get(stale_key(set_name, key, variant))
         why = edits_problem(mod, lod)
         if not why and isinstance(marked, dict) and marked.get('build_id') == ptr['build_id'] and marked.get('kind') != 'edits':   # (edits: live)
             why = str(marked.get('reason') or STALE_INPUTS)
@@ -665,7 +736,7 @@ def unit_build(root: Path, set_name: str, key: str, unit: dict, approved: dict, 
         record |= {'status': DAMAGED, 'error': f'the published build is not valid: {problem}'[:600]}
     elif newest and newest['state'] == 'failed':
         record['status'] = 'failed'
-        record['error'] = _failure_text(out_root, lod, f'{model_set}/{job}/{race}/{module}', newest.get('error'))
+        record['error'] = _failure_text(out_root, lod, f'{model_set}/{job}/{race}/{module}', newest.get('error'), variant)
     elif newest and newest['state'] == 'cancelled' and newest.get('cancel_gen') == gen:
         record |= {'status': CANCELLED, 'error': 'cancelled in the queue; Rebuild (or Retry in the queue) builds it'}
     task = active or newest

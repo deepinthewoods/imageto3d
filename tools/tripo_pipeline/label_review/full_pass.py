@@ -82,6 +82,10 @@ HEARTBEAT_S = 60.0
 JUDGE_TOOLS = 'Read,Write,Glob,Grep'
 JUDGE_ARGS = ['-p', '--tools', JUDGE_TOOLS, '--allowedTools', JUDGE_TOOLS, '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
               '--strict-mcp-config', '--no-session-persistence', '--output-format', 'text']
+# Phase-3 interactive v2 judge: Read PNGs + Bash restricted to agent_tool.py
+JUDGE_TOOLS_V2 = 'Read,Bash'
+JUDGE_ARGS_V2 = ['-p', '--tools', JUDGE_TOOLS_V2, '--allowedTools', JUDGE_TOOLS_V2, '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
+                 '--strict-mcp-config', '--no-session-persistence', '--output-format', 'text']
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
@@ -382,8 +386,17 @@ class FullPass:
     def __init__(self, set_id: str, *, root: Path = ROOT, app: str = APP, judge_model: str = 'sonnet', judges: int = 4, per_judge: int = 3,
                  steps=STEPS, prepare_only: bool = False, apply_only: bool = False, run_id: str | None = None, resume: bool = False,
                  judge_retries: int = 1, judge_timeout: float = 60 * 60.0, top: int | None = None, claude: str | None = None,
-                 force_stage: bool = False, chain: str = 'auto', only=None, run=None, judge=None, item=None, out=None) -> None:
+                 force_stage: bool = False, chain: str = 'auto', only=None, engine: str = 'v1',
+                 prepare_on: str = 'local', colab_runtime: str = 'L4,T4,CPU-HM', colab_workers: int = 6,
+                 no_claude: bool = False, clean_hems: bool = False,
+                 run=None, judge=None, item=None, out=None) -> None:
         self.set = set_id
+        self.engine = engine if engine in ('v1', 'v2') else 'v1'
+        self.prepare_on = prepare_on if prepare_on in ('local', 'colab') else 'local'
+        self.colab_runtime = colab_runtime
+        self.colab_workers = max(1, int(colab_workers))
+        self.no_claude = bool(no_claude)
+        self.clean_hems = bool(clean_hems)
         self.root = Path(root)
         self.app = app
         self.judge_model = judge_model
@@ -855,7 +868,37 @@ class FullPass:
         finally:
             set_lock.release()
 
+    def run_clean_hems(self) -> None:
+        """Optional pre-pass (--clean-hems): run tools/preview/v2/clean_hems.py on the set at its selected LODs before prepare/judging (non-fatal)."""
+        st = self.step_state('clean_hems')
+        if st.get('applied') and self.resumed:
+            return
+        self.check_set()
+        self.step('clean hems')
+        script = self.root / 'tools' / 'preview' / 'v2' / 'clean_hems.py'
+        py = self.py
+        try:
+            import portable
+            for cand in portable.venv_python_candidates():
+                if Path(cand).is_file():
+                    py = [str(cand), '-X', 'utf8']
+                    break
+        except Exception:
+            pass
+        code, text = self._run(py + [str(script), self.set], self.dir / 'logs' / 'clean_hems.log')
+        tail = text.strip().splitlines()[-1] if text.strip() else f'exit {code}'
+        self.say(f'clean hems: {tail}')
+        if code == 0:
+            st['applied'] = now_iso()
+            st['summary'] = tail[:300]
+            self.save()
+
     def work(self) -> None:
+        if self.clean_hems and not self.apply_only:
+            self.run_clean_hems()
+        if self.engine == 'v2':
+            self.work_v2()
+            return
         first = [s for s in self.steps if s in ('body', 'gloves')]
         first = [s for s in first if not (self.resumed and self.step_state(s).get('applied'))]
         pads = 'pads' in self.steps and not (self.resumed and self.step_state('pads').get('applied'))
@@ -924,6 +967,145 @@ class FullPass:
             st['applied'] = now_iso()
             self.say(f'chain rings: {st["faces"]} ring wall faces set to the ring colour on '
                      f'{sum(1 for r in rows if r.get("posted") is True)} unit(s)')
+        self.save()
+
+    def work_v2(self) -> None:
+        """Phase-3 interactive v2 review: 1 set_design pass -> Mesh-GNN + 3-panel init per unit ->
+        1 focused tool-using Claude agent per unit -> apply.py --v2 --apply."""
+        design_path = self.dir / 'set_design.json'
+        if not self.apply_only and not (self.resumed and design_path.is_file()):
+            self.step('v2: set design spec' + (' (no Claude)' if self.no_claude else ''))
+            sd_argv = self.py + [self.script('set_design.py'), self.set, '--model', self.judge_model, '--out', str(design_path)]
+            if self.no_claude:
+                sd_argv.append('--no-llm')
+            self._run(sd_argv, self.dir / 'logs' / 'set_design.log')
+        v2_dirs: list[tuple[dict, Path]] = []
+        for u in self.units:
+            wdir = out_root(self.root) / u['model_set'] / u['job'] / u['race'] / u['module'] / f"lod_{u['lod']}" / 'v2_work'
+            v2_dirs.append((u, wdir))
+            step_key = 'gloves' if u['module'] == GLOVES_MODULE else 'body'
+            rec = self.record(step_key, u['race'], u['module'], wdir, u['lod'])
+            rec.update({'kind': 'v2', 'job': u['job']})
+        if not self.apply_only:
+            # Phase-4 cross-race canonical consensus per module (read-only across all races of this set)
+            cr_priors: dict[tuple[str, str], Path] = {}
+            try:
+                import common as _C
+                import cross_race as _CR
+                import numpy as _np
+                by_mod: dict[str, dict[str, _C.Lod]] = {}
+                for u in self.units:
+                    md = self.root / 'models' / u['model_set'] / u['job'] / u['race'] / u['module']
+                    if (md / 'reduced' / f"lod_error_{u['lod']}.glb").is_file():
+                        by_mod.setdefault(u['module'], {})[u['race']] = _C.Lod(md, u['lod'])
+                cr_dir = self.dir / 'cross_race'
+                cr_dir.mkdir(parents=True, exist_ok=True)
+                for mod_name, lods_map in by_mod.items():
+                    if len(lods_map) < 2:
+                        continue
+                    cons = _CR.consensus_for_set(lods_map)
+                    for r_name, rec_c in cons.items():
+                        p_npz = cr_dir / f'{r_name}__{mod_name}.npz'
+                        _np.savez_compressed(p_npz, prior=rec_c['prior'], outlier_score=rec_c['outlier_score'])
+                        cr_priors[(r_name, mod_name)] = p_npz
+            except Exception as exc:  # noqa: BLE001 - optional enrichment, never fatal
+                self.say(f'v2 cross-race consensus skipped: {exc}')
+            todo_prep = [(u, wdir) for u, wdir in v2_dirs if not (self.resumed and (wdir / 'draft.json').is_file())]
+            if todo_prep and self.prepare_on == 'colab' and not self.no_claude:
+                self.step(f'v2 preparing {len(todo_prep)} units on Colab ({self.colab_runtime}, {self.colab_workers} workers)')
+                m_path = self.dir / 'colab_prep_manifest.json'
+                m_data = {
+                    'set': self.set,
+                    'set_design': str(design_path) if design_path.is_file() else None,
+                    'cross_race': {f'{r}/{m}': str(p) for (r, m), p in cr_priors.items()},
+                    'units': [{**u, 'work_dir': str(wdir)} for u, wdir in todo_prep],
+                }
+                write_atomic(m_path, m_data)
+                argv = self.py + [self.script('colab_runner.py'), 'prepare-v2', str(m_path),
+                                  '--runtime', self.colab_runtime, '--workers', str(self.colab_workers)]
+                if self.top:
+                    argv += ['--top', str(self.top)]
+                code, text = self._run(argv, self.dir / 'logs' / 'prepare_v2_colab.log')
+                if code != 0:
+                    self.fail(f'v2 colab prepare failed (exit {code}): {text.strip()[-300:]}')
+            elif todo_prep:
+                with self.prepare_lock():
+                    for k, (u, wdir) in enumerate(todo_prep, 1):
+                        self.step(f'v2 {"auto" if self.no_claude else "preparing"} {k}/{len(todo_prep)} ({u["race"]}/{u["module"]})')
+                        md = self.root / 'models' / u['model_set'] / u['job'] / u['race'] / u['module']
+                        argv = self.py + [self.script('agent_tool.py'), 'init', str(md), '--lod', u['lod'], '--work', str(wdir)]
+                        if self.no_claude:
+                            argv.append('--no-render')
+                        if design_path.is_file():
+                            argv += ['--set-design', str(design_path)]
+                        if (u['race'], u['module']) in cr_priors:
+                            argv += ['--cross-race-prior', str(cr_priors[(u['race'], u['module'])])]
+                        if self.top:
+                            argv += ['--top', str(self.top)]
+                        code, text = self._run(argv, self.dir / 'logs' / 'prepare_v2.log')
+                        if code != 0:
+                            self.fail(f'v2 init {u["race"]}/{u["module"]}: exit {code}: {text.strip()[-200:]}')
+            if self.no_claude:
+                for k, (u, wdir) in enumerate(v2_dirs, 1):
+                    if not (wdir / 'draft.json').is_file() or (self.resumed and (wdir / 'decisions_v2.json').is_file()):
+                        continue
+                    self.step(f'v2 auto {k}/{len(v2_dirs)} ({u["race"]}/{u["module"]})')
+                    code2, text2 = self._run(self.py + [self.script('agent_tool.py'), 'auto_apply', '--work', str(wdir)],
+                                             self.dir / 'logs' / 'auto_apply_v2.log')
+                    if code2 != 0:
+                        self.fail(f'v2 auto_apply {u["race"]}/{u["module"]}: exit {code2}: {text2.strip()[-200:]}')
+            if self.prepare_only:
+                return
+            self.check_set()
+            pending = [] if self.no_claude else [(u, w) for u, w in v2_dirs if (w / 'draft.json').is_file() and not (w / 'decisions_v2.json').is_file()]
+            if pending:
+                argv_v2 = find_claude(self.claude) + ['--model', self.judge_model] + (['--effort', JUDGE_EFFORT] if JUDGE_EFFORT else []) + JUDGE_ARGS_V2
+                runner = self._judge or (lambda prompt, n: claude_judge(prompt, argv_v2, self.judge_timeout, self.root))
+                self.step(f'v2 judging 0/{len(pending)}')
+                done = 0
+                with ThreadPoolExecutor(max_workers=self.judges) as pool:
+                    futs = {}
+                    for u, wdir in pending:
+                        self.judge_n += 1
+                        prompt = judge_prompts.build_v2(wdir, self.root)
+                        jdir = self.dir / 'judges'
+                        jdir.mkdir(parents=True, exist_ok=True)
+                        (jdir / f'judge_{self.judge_n}.prompt.md').write_text(prompt, encoding='utf-8')
+                        futs[pool.submit(runner, prompt, self.judge_n)] = (self.judge_n, u, wdir)
+                    waiting = set(futs)
+                    while waiting:
+                        finished, waiting = wait(waiting, timeout=HEARTBEAT_S, return_when=FIRST_COMPLETED)
+                        if not finished:
+                            self.beat()
+                        for fut in finished:
+                            done += 1
+                            jn, u, wdir = futs[fut]
+                            code, reply, err = fut.result()
+                            (self.dir / 'judges' / f'judge_{jn}.md').write_text(reply or '(no reply)', encoding='utf-8')
+                            self.state['judges'].append({'n': jn, 'kind': 'v2', 'dirs': [wdir.as_posix()], 'exit': code,
+                                                         'error': err.strip()[-300:] if code != 0 else None, 'run': self.tag})
+                            self.step(f'v2 judging {done}/{len(pending)}')
+        self.check_set()
+        self.step('v2 applying')
+        for u, wdir in v2_dirs:
+            step_key = 'gloves' if u['module'] == GLOVES_MODULE else 'body'
+            rec = self.state['units'][f'{step_key}:{u["race"]}/{u["module"]}']
+            if not (wdir / 'decisions_v2.json').is_file() and (wdir / 'draft.json').is_file():
+                # Safety net: if a judge painted into draft.json and forgot `finalize`, finalize it now
+                self._run(self.py + [self.script('agent_tool.py'), 'finalize', '--work', str(wdir)],
+                          self.dir / 'logs' / 'apply_v2.log')
+            if not (wdir / 'decisions_v2.json').is_file():
+                rec['error'] = 'no decisions_v2.json'
+                self.fail(f'v2 {u["race"]}/{u["module"]}: no decisions_v2.json')
+                continue
+            code, text = self._run(self.py + [self.script('apply.py'), str(wdir), '--v2', '--apply', '--app', self.app],
+                                   self.dir / 'logs' / 'apply_v2.log')
+            if code != 0:
+                rec['error'] = f'apply failed (exit {code}): {text.strip()[-200:]}'
+                self.fail(f'v2 apply {u["race"]}/{u["module"]}: {rec["error"]}')
+            else:
+                done_rec = read_json(wdir / 'applied_v2.json') or {}
+                rec['applied'] = {'posted': True, 'at': done_rec.get('at'), 'agent_changed_faces': done_rec.get('agent_faces_added', 0)}
         self.save()
 
     def prepare_lock(self):
@@ -1003,6 +1185,18 @@ def main(argv=None) -> int:
     ap.add_argument('--chain', choices=CHAIN_MODES, default='auto',
                     help='chain_rings.py after the body step: auto = only for a set whose id says chain_mail (default)')
     ap.add_argument('--units', help='review only these units: race/module[:lod],race/module[:lod] (user 2026-11-29: re-review changed LODs)')
+    ap.add_argument('--engine', choices=('v1', 'v2'), default='v1',
+                    help='v1 = legacy static patch quiz (default); v2 = Phase-2 Mesh-GNN + Phase-3 interactive 4-panel agent_tool')
+    ap.add_argument('--prepare-on', choices=('local', 'colab'), default='local',
+                    help='v2 only: run agent_tool.py init locally or in parallel on a Colab GPU/CPU runtime (zero local CPU lag)')
+    ap.add_argument('--colab-runtime', default='L4,T4,CPU-HM',
+                    help='Colab runtime preference order for --prepare-on colab (default: L4,T4,CPU-HM)')
+    ap.add_argument('--colab-workers', type=int, default=6,
+                    help='parallel init workers on the single Colab runtime (default: 6)')
+    ap.add_argument('--no-claude', action='store_true',
+                    help='v2 only: skip Blender sheets and Claude judges; run fast automatic GNN + geometric + raw-RGB + fill_enclosed pass only')
+    ap.add_argument('--clean-hems', action='store_true',
+                    help='run clean_hems.py on the set at its selected LODs before prepare/judging (non-fatal)')
     a = ap.parse_args(argv)
     try:
         only = parse_units(a.units)
@@ -1016,7 +1210,9 @@ def main(argv=None) -> int:
         return 2
     job = FullPass(a.set, app=a.app.rstrip('/'), judge_model=a.judge_model, judges=a.judges, per_judge=a.per_judge, steps=steps,
                    prepare_only=a.prepare_only, apply_only=a.apply_only, run_id=a.run_id, resume=a.resume, judge_retries=a.judge_retries,
-                   judge_timeout=a.judge_timeout * 60.0, top=a.top, claude=a.claude, force_stage=a.force_stage, chain=a.chain, only=only)
+                   judge_timeout=a.judge_timeout * 60.0, top=a.top, claude=a.claude, force_stage=a.force_stage, chain=a.chain, only=only,
+                   engine=a.engine, prepare_on=a.prepare_on, colab_runtime=a.colab_runtime, colab_workers=a.colab_workers,
+                   no_claude=a.no_claude, clean_hems=a.clean_hems)
     try:
         verdict = job.run()
     except Refused as exc:

@@ -11,7 +11,7 @@ original) with the geometry code unchanged; see `PIPELINE_V2_PLAN.md` section 6 
 
 | Module | Slots it builds (all REQUIRED) |
 | --- | --- |
-| `outfit` | `outfit` (everything below the neck); on a body with legs also `outfit_above_knee` and `outfit_above_ankle` (required) and the shoes `lower_leg.l/.r`, `foot.l/.r` (OPTIONAL: see "Outfit shoes"); since 2026-12-03 (contract 3) the outfit layers of an unmirrored unit end at the elbows and its arm ends `forearm_gen.r/.l`, `hand_gen.r/.l` are OPTIONAL slots of their own (see "Outfit hand joins") |
+| `outfit` | `outfit` (everything below the neck); on a body with legs also `outfit_above_knee` and `outfit_above_ankle` (required) and the shoes `lower_leg.l/.r`, `foot.l/.r` (OPTIONAL: see "Outfit shoes"); since 2026-12-03 (contract 3) the outfit layers of an unmirrored unit end at the elbows and its arm ends `forearm_gen.r/.l`, `hand_gen.r/.l` are OPTIONAL slots of their own, and since 2026-12-10 (contract 4) so are their reflections for the other side `forearm_gen_fromr.l`, `hand_gen_fromr.l`, `forearm_gen_froml.r`, `hand_gen_froml.r` (see "Outfit hand joins") |
 | `body_armor` | `torso` |
 | `right_gauntlet_boot` | `lower_arm.l`, `lower_arm.r`, `lower_leg.l`, `lower_leg.r` (the `.l` ones mirrored from the right, JSON `mirrored_from_right: true`); a race whose game body has no leg slots (gnome, decided by `layers.slots()`, not by name) needs only `lower_arm.l/.r` |
 | bare (per race) | `head`, `torso`, `lower_arm.l/.r`, `lower_leg.l/.r`, `foot.l/.r` (legs / feet only where the body has them), `hand.l/.r` (contract 3): the game body's own faces (no `fill` morph) |
@@ -116,6 +116,46 @@ Ten other outfits of other races: hand 5-43 -> 3-38 mm, 0-1 faces turned. The ar
 construction); the vertex-mean measure keeps 10-30 mm on low-poly hands (it weighs where the vertices are, the game hand's are on its fingers), and
 the gnome hands keep a chamfer of 10-30 mm (the generated gnome hand is a different shape: the fit moves it, it does not reshape it).
 
+## Hand-aligned arm fit (user 2026-12-10; `geodiv.fit_outfit_arms(anchor='hand')`, `build.py --arm-align hand`)
+
+An OPTIONAL second build of an unmirrored outfit unit, made only on demand (the Aligned modal's **Align arms by hand** checkbox, per race,
+default off). The normal arm fit (section above) anchors on the centre of every face LABELLED hand. On a wide sleeve the label reaches into the
+sleeve end, so that centre lies well inside the sleeve and the fit pulls the arm until the sleeve end sits on the game hand: the bare hand ends
+up too high (african_tribal_outfit_05_sahel_indigo_farmer human_male 0p2: 803 cm2 labelled `hand.r`, 405 cm2 of it skin; the label centre is
+77 mm from the bare hand's; the bare hand was 9 mm from the game hand BEFORE the fit and `hand_gen.r` 88 mm from it after).
+
+The variant runs the same two-bone fit with another anchor:
+
+- **The visible hand** (`geodiv._visible_hand`): the bare skin faces labelled hand, plus the skin connected to them through skin on the
+  forearm + hand labels, no further from the fingertips than the game hand is long (a bare forearm is not the hand).
+- Its area centre goes onto the game hand's centre. A hand partly inside its sleeve (less than `ARM_FIT_HAND_FULL` = 85 % of the game hand's
+  length visible) goes onto the centre of the game hand's END of the same length instead, so its wrist edge is not pulled out to the ring.
+- The forearm bone ends at the visible hand's wrist edge, so that edge lands on the wrist ring; the hand moves rigidly as before.
+- Unchanged: the caps (`ARM_FIT_MAX_DEG` 35 degrees, `ARM_FIT_STRETCH` 0.8 - 1.25), the blend at the shoulder, `faces_turned`, the elbow
+  estimate, everything after the fit (cuffs, hand joins, arm ends, elbow seam, mirrored arm ends).
+- **Fallback per side:** a side with too little bare hand (fewer than `ARM_FIT_HAND_MIN_FACES` = 3 skin faces, less than
+  `ARM_FIT_HAND_MIN_AREA` = 15 % of the game hand's area, or less than `ARM_FIT_HAND_MIN_LEN` = 25 % of its length) is fitted the normal way;
+  its note says why (`hand_fallback`, `mode: "label"`).
+
+`metrics.arm_fit` of the variant has `mode: "hand"` and per side `mode`, `hand_skin` {faces, area_cm2, length_mm, game_length_mm, visible,
+target centre | end}, `hand_offset_mm` {before, after} (now the VISIBLE hand's centre against its target), `label_hand_offset_mm` {before,
+after} (the labelled hand, what the normal fit brings to 0), `wrist_edge_mm` and `hand_dir_deg` {before, after}. The normal build's notes are
+exactly what they were (no `mode` key).
+
+**Storage.** The option is a build input: `fingerprint_module(..., arm_align='hand')` adds `arm_align=hand` (nothing without it), the build id
+is `<lod>__hand-<fp12>`, and the pointer is `layers/current_<lod>__hand.json` BESIDE `current_<lod>.json`, which a variant build never
+reads, replaces or deletes (its failure file is `last_failure__hand.json`). `build.json` records `arm_align: "hand"`. Only unmirrored `outfit`
+modules: another module, or `--mirror` with `--arm-align`, fails before anything is written. `restamp.py` reads the variant pointers as
+entries of their own (`arm_align`), and the stale scan reads one only while its race's choice is on.
+
+**Known limits (2026-12-10).** Measured on three units (both builds each): african_tribal_05 human_male 0p2: `hand_gen.r` 88 -> 7 mm from
+game `hand.r` (whole layer; height exact), elbow seam 0.00 mm in both; a tight sleeve (african_ceremonial_04 human_female 0p4) is the same
+build to within 0.3 mm; a robe whose labelled hand already IS the bare hand (wizard_robes_03 orc_male 0p4) gains nothing (25 -> 41 mm right,
+24 -> 28 mm left). On a very low-poly hand the wrist seam's fold relax (`snap_to_rings`, `FOLD_RELAX_ITERS`) could shrink `hand_gen` once the
+hand sits on the ring (african_tribal_05 `hand_gen.l`: 113 of 391 cm2 left). In this variant only, the `hand_gen` slots (own and mirrored)
+therefore drop the fold relax when it would leave the layer under `RELAX_KEEP_AREA` (90 %) of its area (slot notes `seams.fold_relax_dropped`;
+african_tribal_05 `hand_gen.l` keeps 342 cm2, 3.3 mm from game `hand.l`). Normal builds never use the guard.
+
 ## Outfit hand joins (user 2026-12-03; `layers.HAND_JOINS`, `ARM_END_SLOTS`, `arm_garment`, `hand_evidence`, `pick_hands`)
 
 The arm ends of an outfit are layers of their own, like its shoes, so the app can show the game's hands (the user: "do both, with a checkbox to
@@ -138,28 +178,72 @@ The app composes (`tools/preview/v2/catalog.py hand_pieces`, the Hands box; DESI
 | Game hands, Elbow | the bare `lower_arm.r/.l` (the game forearm + hand) |
 | own hands (Game hands off) | own `forearm_gen.r/.l` + own `hand_gen.r/.l` (the join does not matter) |
 
+With **Arm ends from** Right / Left (below) the own pieces of the other side are that arm's reflections instead (`forearm_gen_fromr.l` for
+`forearm_gen.l`, and so on); the game pieces are the same.
+
 so a combination of a shoe join and a hand join never needs an outfit layer of its own (3 outfit layers on a body with legs, as before, plus 4
 small arm-end layers; the bare layers gain `hand.r/.l`, like `foot.r/.l` for Barefoot). Each side is cut from its own side (an outfit keeps both
-hands bare: nothing is mirrored); a slot without faces (a long sleeve covering the whole forearm: the sleeve stays with the outfit) is simply
+hands bare: these four slots are never mirrored; the reflections are four more slots, "Arm ends from" below); a slot without faces (a long sleeve covering the whole forearm: the sleeve stays with the outfit) is simply
 skipped, so there is **no pair rule** for these slots (`build.ARM_END_LIMBS`). A slot the layer code cannot build is dropped with a warning (the app
 then shows the game piece). The seams meet exactly: the outfit's elbow seam, both seams of `forearm_gen` and the bare pieces share the game ring's
 vertices at both Amount ends (checked on the scratch builds below: 5/5, 10/10, 11/11, 17/17 ring vertices wherever skin reaches the ring).
 
 **Which garment goes with an arm end** (`arm_garment`; colour pieces, as `join_garment` for the shoes): a piece with at least `JOIN_WHOLE`
-(50 %) of its area on one side's forearm + hand goes with that side, whole (with `hand_gen` when at least half of it is on the hand); every other
-piece stays with the outfit, whole (a bodice, a skirt, a sleeve in the colour of the dress that is mostly body). Cuffs, bands and bracelets mostly
-on the forearm go with `forearm_gen` (shown with the Wrist join and with own hands; the Elbow join shows the game forearm instead, without them).
+(50 %) of its area on one side's forearm + hand goes with that side, whole; a piece that does not reach a forearm stays with the outfit, whole (a
+bodice, a skirt). Cuffs, bands and bracelets go with `forearm_gen` (shown with the Wrist join and with own hands; the Elbow join shows the game
+forearm instead, without them).
+
+**Cuffs stay with the forearm, decided for both sides together** (user report 2026-12-10; `HAND_WHOLE` = 0.8, `ARM_PAIR_NEAR` = 0.08,
+`_mirror_pairs`; `notes.arm_pieces`, `notes.hand_pairs`): an arm-end piece goes with `hand_gen` only when at least `HAND_WHOLE` of its area is on
+the hand (a ring, a hand wrap); anything that crosses the wrist line stays with `forearm_gen`, so `hand_gen` is the bare hand plus the pieces
+almost all on it. Two arm-end pieces of the same colour, one per side, whose centres are each other's nearest across the game body's mirror
+plane and within `ARM_PAIR_NEAR` x the body height there, are a left / right pair and are decided from the MEAN of their two hand shares, so a
+symmetric design never ends up `forearm_gen` on one side and `hand_gen` on the other. Before, the limit was half of the piece's arm-end share,
+per side: african_tribal_outfit_05_sahel_indigo_farmer human_male has the same yellow cuff across both wrists, 47 % of it on the right hand and
+53 % on the left, so the right cuff went to `forearm_gen.r` and the left one to `hand_gen.l`, which Game hands at the wrist hides: the left cuff
+was missing. 30 of the 467 outfit builds had such a left / right mismatch.
 
 **Sleeves are divided** (user report 2026-12-05, `SLEEVE_SPLIT`, `SLEEVE_SPLIT_MIN` = 0.10; `notes.sleeves_split` = `{r, l}`): a piece with at
 least `JOIN_WHOLE` of its area on one side's arm (upper arm + forearm + hand) AND at least `SLEEVE_SPLIT_MIN` on the upper arm AND at least
-`SLEEVE_SPLIT_MIN` on forearm + hand is a SLEEVE and is cut per face by the body part each face carries: forearm faces go to `forearm_gen.<s>`,
-hand faces to `hand_gen.<s>`, everything else (upper arm, stray parts) stays with the outfit. The whole-piece rule above left a full-length sleeve
+`SLEEVE_SPLIT_MIN` on forearm + hand is a SLEEVE and is divided at the elbow (per face by the body part each face carries until 2026-12-10; on the elbow plane since, "The elbow
+border of a divided sleeve" below): forearm faces go to `forearm_gen.<s>`,
+hand faces too (since 2026-12-10: a sleeve end past the wrist line stays with the forearm; `hand_gen.<s>` before), everything else (upper arm,
+stray parts) stays with the outfit. The whole-piece rule above left a full-length sleeve
 on whichever side of the 50 % threshold it happened to fall (noble_outfit_01_norman_bliaut_lord orc_female, two identical blue sleeves: right
 46 % forearm + hand / 51 % upper arm stayed whole in the outfit, with `forearm_gen.r` empty, so the sleeve was end-capped where the generated cuff
 ended and the game hand sat detached and at an angle; left 50.3 % / 48.1 % went whole to `forearm_gen.l`, which then spanned the elbow up to the
 shoulder and took the upper sleeve with it). Now both sleeves end in the outfit at the elbow ring and `forearm_gen` carries the forearm sleeve cut
 on the elbow and wrist rings (scratch build 2026-12-05: `forearm_gen.r/.l` z 0.80-1.22, both arms built, 0 boundary edges, no warnings). A cuff
 or band that does not cross the elbow (under 10 % upper arm) keeps the whole-piece rule.
+
+**Sleeves that are one piece with the body are divided too** (user report 2026-12-10, `BODY_SLEEVE_SPLIT`, `BODY_SLEEVE_MIN` = 0.10;
+`notes.body_sleeves_split` = `{r, l}`): a piece that is neither an arm-end piece nor a sleeve by the rules above (a robe or coat whose sleeves
+are one colour piece with its body: not mostly on one arm) but whose area on a side's forearm + hand is at least `BODY_SLEEVE_MIN` of the
+module's whole forearm surface on that side is cut per face on that side: its forearm and hand faces go to `forearm_gen.<s>`, the rest stays
+with the outfit. Before, such a sleeve stayed in the outfit layers down to the wrist (the same report: the robe is one primary piece of
+18,228 cm2 with about 1,000 cm2 on each forearm), so the outfit layers did not end at the elbow rings, and at the Elbow join the game forearm
+ran inside the sleeve and poked through it. Now Game hands at the elbow shows the bare game forearm with no sleeve round it, and Game hands at
+the wrist looks as before at Amount 0 (outfit + `forearm_gen` are the whole sleeve). A few stray faces labelled forearm (under `BODY_SLEEVE_MIN`:
+a skirt by a hanging hand) stay with the outfit. `BODY_SLEEVE_SPLIT = False` switches the rule off.
+
+**Arm ends from the other side** (user 2026-12-10, `MIRRORED_ARM_ENDS`, `ARM_END_MIRRORED`; `metrics.hands.mirrored` = `{slot: built | why
+not}`): the two generated arms of an outfit are often not the same (one cuff drawn better than the other), so every unit with the hand joins
+also builds the reflection of each arm end as four more OPTIONAL slots, and the app's **Arm ends from** control (Own / Right / Left, per race,
+in the Hands box) picks without a rebuild:
+
+| Slot | What it is | Worn on |
+| --- | --- | --- |
+| `forearm_gen_fromr.l` / `hand_gen_fromr.l` | the RIGHT arm's `forearm_gen.r` / `hand_gen.r`, reflected | the left arm (Arm ends from: Right) |
+| `forearm_gen_froml.r` / `hand_gen_froml.r` | the LEFT arm's `forearm_gen.l` / `hand_gen.l`, reflected | the right arm (Arm ends from: Left) |
+
+Each is the same cut as its source on the module reflected across the game body's sagittal plane (`gd.mirror_mesh` on `fit_lab.mirror_plane`:
+the mirror step of the outfit shoes and the armour boots), with the source's garment faces and the game parts of the side it is worn on, so
+its seams are snapped onto that side's own elbow / wrist rings like any arm end. `mirrored_from_right: true` / `mirrored_from_left: true` and
+`mirror_of` in the slot JSON; build.json `metrics.mirrored_from_right` lists the `_fromr.l` slots with the left shoes, `metrics.mirrored_from_left`
+the `_froml.r` ones. Each on its own, no pair rule; a source without faces has no reflection either. Only for unmirrored units on a body with
+whole arms (a mirrored unit has its Mirror hand join). The app (`catalog.hand_pieces`): with Right the left arm's own pieces are the `_fromr.l`
+slots, with Left the right arm's are the `_froml.r` slots; the choice only matters while own arm ends are shown (Game hands at the wrist: the
+forearms; Game hands off: forearms and hands). Agents never set it on the user's behalf.
 
 **The default join** (`hand_evidence` -> `pick_hands`, build.json `metrics.hands = {active, join, reason, evidence, pieces}`; the app's Join Auto shows
 it, `reason` is its tooltip): **Elbow** when BOTH generated forearms are at least `HAND_ELBOW_SKIN` (75 %) bare skin (short sleeves: the game forearm
@@ -173,6 +257,61 @@ welded hands, `metrics.hands = {active: false, reason}`; the app shows no Hands 
 **Contract 3** (`build.CONTRACT`): `optional_slots('outfit', race)` adds `forearm_gen.r/.l` and `hand_gen.r/.l` on a body with both whole arms
 (`build.body_arm_sides`); `required_slots('bare', race)` adds `hand.l/.r` where the body has hands. A contract-2 build (outfit layers with their
 own hands, bare layers without `hand.*`) stays a valid publication; the app shows it as before ("rebuild for hand joins").
+
+**Contract 4** (2026-12-10): `optional_slots('outfit', race)` adds the four mirrored arm ends on the same bodies (`build.ARM_END_MIRROR_SLOTS`,
+no pair rule). A contract-3 build (no mirrored arm ends) stays a valid publication; the app then offers no Arm ends from control.
+
+**Scratch builds** (2026-12-10, `--cpu`, into a temporary folder, the post-select source of the published LOD): african_tribal_outfit_05
+human_male 0p2 (120 s): all eight arm-end slots built, 0 boundary edges in every layer, no warning; the two cuffs are a pair
+(hand shares 47 % / 53 %, mean 49.5 %): both with `forearm_gen` (863 / 694 cm2 of yellow in `forearm_gen.r` / `.l`, none in the outfit layers or
+`hand_gen`); the robe is divided on both sides (`body_sleeves_split` 1 / 1; 1,403 / 1,484 cm2 of sleeve in `forearm_gen.r` / `.l`).
+colonial_warm_outfit_33_batavia_tutup_jas human_male 0p4c (published: `forearm_gen.r` 'no garment in this slot', `forearm_gen.l` 740 cm2 of
+sleeve): now 719 / 740 cm2, the right one by the body-sleeve rule and the left one by the sleeve rule, all eight slots built, 0 boundary edges.
+(Those two builds were made with the per-face division; the elbow border was then changed, next paragraph.)
+
+**The elbow border of a divided sleeve** (user 2026-12-10; `ELBOW_CUT`, `elbow_planes`, `cut_at_plane`, `elbow_cut`; `ELBOW_SEAM`, `ElbowSeam`;
+`load.arm_garment.elbow_cut`, slot notes `elbow_seam`). Measured before: every layer has its own Amount fill, so the vertices the outfit layer
+and `forearm_gen` share where a sleeve is divided moved apart along the slider (22 mm at Amount 100 on african_tribal_05 human_male, 55 mm on
+the published noble_outfit_01 orc_female build of the 2026-12-05 sleeve rule), and on colonial_warm_33 human_male 0p4c they were 8.5 mm apart
+already at Amount 0. Three rules close it:
+- **Cut on the elbow plane.** A divided sleeve (both rules above) is no longer divided per face by body part (a zigzag where the labels happen
+  to change) but on the PLANE of the game body's elbow ring (the plane fitted to the `arm_stretch | forearm_stretch` border vertices, normal
+  towards the hand): in the loaded module, before any layer is cut, the divided pieces' faces on that arm (by body part: upper arm, forearm,
+  hand) that cross the plane are split there, the way `select_layer` splits skin at a seam (a vertex within `ELBOW_CUT_SNAP_MM` = 3 mm of the
+  plane is put on it instead; every other face on a split edge is split at the same vertex, so the module stays welded). Beyond the plane ->
+  `forearm_gen.<s>`, before it -> the outfit. Both layers so end on one straight border with the same vertices.
+- **Nothing moves the border at Amount 0** (`build_layer(..., hold=)`). The 8.5 mm were the ring snap's follow rows (`ROW_FRACS`): in
+  `forearm_gen` the little skin at the elbow is moved onto the ring and the neighbouring vertices follow by 50 % / 20 %, the sleeve's border
+  among them; the outfit layer has no such skin there, so its copy stayed. Held vertices are never a seam vertex, never in a follow row, and
+  fixed for the Amount-0 wall clearance.
+- **One Amount move for the border in every layer.** The full `outfit` layer is built first and RECORDS its own move of every border vertex;
+  `outfit_above_knee`, `outfit_above_ankle` and `forearm_gen.<s>` then TAKE that move on the same vertices (found by position), the difference
+  to their own fill fading out over `ELBOW_SEAM_BLEND_MM` = 60 mm along the layer's garment (skin that does not move - rings, seam bands,
+  caps - is never touched). Not pinned: the border moves by the outfit layer's fill (up to 21 / 53 / 44 mm on the three units below), so a
+  tight sleeve inside the arm is still pushed out. The slider fold guard runs again afterwards; if it wants to change a border vertex, the
+  border keeps the shared move (`guard_changed_border_mm`).
+- **A mirrored forearm** (`forearm_gen_fromr.l` / `_froml.r`) has the OTHER arm's border, reflected: different vertices than the upper sleeve
+  it is worn against, but on the same elbow plane (the game body is symmetric). Each of its border vertices is put on the nearest point of
+  that sleeve's border LINE (its border edges), at most `ELBOW_MIRROR_SNAP_MM` = 40 mm, the offset fading out over the same 60 mm, and takes
+  the recorded move interpolated along that border edge, so it stays ON the line at every Amount. Simplest robust choice: no vertex of the
+  outfit layer has to change for a piece that may not be shown, and it does not depend on the two sleeves having the same vertex count. What
+  it does not do: the upper sleeve's own border vertices are not on the mirrored piece's border edges (two polygons inscribed in the same
+  outline), so slivers of at most the sagitta of an edge can remain between them, and where the two sleeves' sections differ the mirrored
+  forearm is reshaped near the elbow by the snap distance.
+
+Scratch builds 2026-12-10 (`--cpu`, temporary folder; check: the distance of every forearm border vertex to the outfit layer's sleeve border
+line, and to its nearest garment vertex, at Amount 0 / 50 / 100; the same against `outfit`, `outfit_above_knee` and `outfit_above_ankle`):
+
+| Unit | Border vertices r / l | Own `forearm_gen.r` / `.l`, Amount 0 / 50 / 100 | Mirrored `_froml.r` / `_fromr.l` to the line, 0 / 50 / 100 | Moved onto the line by (max, mean) |
+| --- | --- | --- | --- | --- |
+| african_tribal_05 human_male 0p2 | 23 / 29 | 0.00 mm, vertex to vertex | 0.00 mm | 20.9, 8.8 mm / 16.9, 7.0 mm |
+| colonial_warm_33 human_male 0p4c | 11 / 12 | 0.00 mm | 0.00 mm | 5.0, 3.0 mm / 6.5, 3.2 mm |
+| noble_outfit_01 orc_female 0p2 | 14 / 20 | 0.00 mm | 0.00 mm | 16.6, 6.3 mm / 20.5, 6.7 mm |
+
+Every build: status ok, no warning, 0 boundary edges in every layer, every border vertex found in every layer; corrections of the own
+forearms' border moves up to 19 / 33 / 55 mm (what the gap would have been). One mirrored piece (african `forearm_gen_froml.r`) had one face
+the fold guard wanted to undo by changing a border vertex (18.6 mm): the border kept the shared move. `ELBOW_CUT = False` / `ELBOW_SEAM =
+False` switch the rules off.
 
 **Scratch builds** (2026-12-03, `--cpu`, the published LOD, both switches on against both off; renders before / after: the scratchpad's
 `arms/renders/sheet_*.png`): peasant_outfit_09 (0p2) and ragged_outfit_17 (0p4) for gnome_female, human_female and orc_male: every build ok, no warning, 0 boundary edges in every layer, every arm end built. Default joins: peasant_09 wrist on all three (sleeves on the forearms), ragged_17 elbow on all three (bare forearms). Arm fit (area centres) peasant_09 gnome 110 / 60 -> 0 mm, ragged_17 gnome 48 / 41 -> 0, orc_male 12-30 -> 0.2. Ring vertices shared at Amount 0 and 100: ragged_17 gnome 5/5 on every elbow and wrist seam of the outfit, both forearm_gen and both hand_gen; ragged_17 orc 17/17 (elbow) and 11/11 (wrist); ragged_17 human_female outfit 10/10 at the elbows, hand_gen 8/8, forearm_gen 5/10 (its skin does not reach the elbow ring all round: the sleeve end), peasant_09 gnome forearm_gen.l 5/5 at Amount 0, 4/5 at Amount 100 (one wrist vertex of the generated forearm moves: only seen with own hands). Build time (s, both switches off -> on): peasant_09 gnome 51 -> 50, human_female 40 -> 34, orc_male 240 -> 168; ragged_17 gnome 44 -> 68 (the gnome outfit layer had no ring before; its new elbow seams try the body strip), human_female 60 -> 47, orc_male 185 -> 173. Armour (studded_leather_09 orc_female, gauntlets with both fitted pairs and the body armour): every GLB byte-identical to the published build.
@@ -844,7 +983,7 @@ the module folder or the checkout: traced 2026-12-04 for all three module kinds)
 ## CLI
 
 ```
-python tools/layers/build.py module <module_dir> --lod 0p2 [--out DIR] [--cpu] [--force] [--expect-source-sha256 HEX] [--mirror none|left[:snap]|right[:snap]]
+python tools/layers/build.py module <module_dir> --lod 0p2 [--out DIR] [--cpu] [--force] [--expect-source-sha256 HEX] [--mirror none|left[:snap]|right[:snap]] [--arm-align hand]
 python tools/layers/build.py bare <race> [--out DIR] [--cpu] [--force]
 python tools/layers/build.py parity <ref_dir> <ref_set> <new_dir> [--lod 0p2] [--json FILE]
 ```
@@ -925,8 +1064,10 @@ module are another build), every repo-local file the build imports (`build.CODE_
 `tools/tripo_pipeline/{body_fit,align_body,fit_lab,gpu_geometry,rewear,portable}.py`, `tools/outfit_studio/core/transform.py`,
 `experiments/body_mask_20261104/bm_core.py`), `tools/preview/cache/bases/<race>.npz` and `<race>_rig.npz`, `<module>/fit/align.json`,
 `reduced/lod_error_<lod>.glb`, its `_colors.npz` (or `absent`), `reduced/manifest.json`, the lod string, and for an outfit unit with a Mirror choice
-`mirror=<side>:<snap>` (nothing without one). Source files are hashed with LF line endings.
-Bare: schema, kind, race, code, the two body caches. `build_id` = `<lod>-<fingerprint[:12]>` / `bare-<fingerprint[:12]>`. CPU and GPU share a key
+`mirror=<side>:<snap>` (nothing without one), and for the hand-aligned variant build `arm_align=hand` (nothing without it; "Hand-aligned arm fit").
+Source files are hashed with LF line endings.
+Bare: schema, kind, race, code, the two body caches. `build_id` = `<lod>-<fingerprint[:12]>` / `bare-<fingerprint[:12]>` (the hand-aligned variant:
+`<lod>__hand-<fingerprint[:12]>`, pointer `current_<lod>__hand.json`). CPU and GPU share a key
 (the results are identical); `--force` exists for comparisons. `test_build.py::test_dependency_closure` imports the build path in a subprocess and fails
 if a repo-local file reaches `sys.modules` or `spec_from_file_location` that is not in `CODE_DEPS`: **a new import in the build path must be added there.**
 

@@ -55,7 +55,7 @@
 import * as THREE from 'three';
 import { api } from './api.js';
 import { cutEdgePositions, cutPlane, decodeCutMesh, endRef, expandMirrorInfo, nearestCorner, plainCutMesh, previewPath, rayHit, snapHit } from './knife.js';
-import { lipPrep, lipProposals, strengthParams } from './lips.js';
+import { lipPrep, lipProposals, strengthParams, YELLOW_LADDER_STEP, yellowEdgeMap, yellowEdgeParams } from './lips.js';
 import { buildMirror, mirrorPrep, mirrorSpec, plainDisplay } from './mirror3d.js';
 import { createNavigation } from './nav.js';
 import { loadGltf } from './viewer.js';
@@ -100,7 +100,10 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   // navigation (orbit / pan / dolly / wheel / numpad, zoom to the surface under the mouse) is nav.js, shared with viewer.js; the left
   // button stays the painter's (selection)
   const navigation = createNavigation(canvas, { fov: 40, size: () => size(), request: () => request(), leftNavigates: false,
-    hitTest: ray => (model ? ray.intersectObject(model.mesh, false)[0]?.point ?? null : null), onChange: () => drawPanel() });
+    hitTest: ray => (model ? ray.intersectObject(model.mesh, false)[0]?.point ?? null : null),
+    // every orbit / pan / zoom step: only the Ortho button depends on the view (a full drawPanel() rebuilt the swatches and
+    // serialised every edit for isDirty() on each mouse move, which made navigation laggy on painted LODs)
+    onChange: () => orthoBtn?.classList.toggle('on', !!nav.ortho) });
   const persp = navigation.persp;
   const ortho = navigation.orthoCam;
   const head = new THREE.DirectionalLight(0xffffff, 1.5);   // a light that follows the view (studio-like)
@@ -182,6 +185,8 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   let lipTimer = null;
   let lipsSaved = [];        // lips record entries of the saved file: {strength, at, faces, roles (applied role per face), rejected}
   let lipsSession = [];      // Apply lips ops since the last save (op.lips = {strength, at, rejected, undone})
+  let yellowEdgesSaved = null; // Yellow edges record ({strength, faces: [int]}): the 3D view's slider or Paint's own (saved with the paint)
+  let yeDrag = null;          // Paint's Yellow edges slider being dragged: {trigger, base, yeSet, labels, strength, faces} (labels = the preview)
   let knifeOn = false;       // the Knife tool: the left button picks cut points instead of selecting
   let knifeStart = null;     // the picked start point, SNAPPED (knife.js snapHit): {face, kind: 'vertex' | 'edge', corner | edge + t, point}
   let knifeHover = null;     // {hit, path}: the snapped point under the mouse (+ its ray: eye, dir, ortho) and the preview polyline from the start (null: not connected)
@@ -269,6 +274,16 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   });
   lipSlider.addEventListener('pointerup', () => lipSlider.blur());   // keys go back to the painter
   const lipCount = h('div', { class: 'paint-lip-count' });
+  // Yellow edges in Paint (user request 2026-12-10): the 3D view's slider (lips.js yellowEdgeMap) on the painter's current labels,
+  // unsaved paint included; previews while dragged, one undo step on release, saved with the paint as the `yellow_edges` record.
+  const yeValue = h('span', { class: 'paint-ye-value' });
+  const YE_TITLE = 'Yellow edges: spread yellow (tertiary) onto perpendicular-ish side, top and bottom bevel faces of primary, secondary and skin. '
+      + 'Higher includes gentler folds (75 deg down to 22 deg); 0 = off. Faces you painted yourself are never changed. Previews while dragged; '
+      + 'release = one undo step, saved with the paint.';
+  const yeSlider = h('input', { type: 'range', min: 0, max: 100, step: YELLOW_LADDER_STEP, value: 0, class: 'paint-lip-slider', title: YE_TITLE });
+  yeSlider.addEventListener('input', () => previewYellow(Number(yeSlider.value)));
+  yeSlider.addEventListener('change', () => commitYellow(Number(yeSlider.value)));
+  yeSlider.addEventListener('pointerup', () => yeSlider.blur());   // keys go back to the painter
   const applyLipsBtn = button('Apply lips', () => applyLips(), 'primary', 'Give the proposed (not excluded) faces their proposed roles (one undo step)');
   const selectLipsBtn = button('Select lips', () => selectLips(), '', 'Select the proposed (not excluded) faces instead, to assign the active role or mark them');
   panel.append(
@@ -287,6 +302,9 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       h('div', { class: 'paint-lip-strength' }, lipSlider, lipValue),
       lipCount,
       h('div', { class: 'paint-row' }, applyLipsBtn, selectLipsBtn)),
+    h('div', { class: 'paint-lips' },
+      h('div', { class: 'paint-lip-head' }, h('b', { text: 'Yellow edges' })),
+      h('div', { class: 'paint-lip-strength' }, yeSlider, yeValue)),
     counts,
     h('details', { class: 'paint-help' }, h('summary', { text: 'Keys' }), h('div', { text:
       'Right-drag orbit · middle-drag or Shift+drag pan · Ctrl+drag / wheel zoom to the mouse · Numpad 1 3 7 (Ctrl: opposite) 5 9 · . frame selected · Home frame all. '
@@ -361,6 +379,14 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
         + (lip.excludedGroups ? ` · ${lip.excludedGroups} excluded (${lip.excludedFaces} faces)` : '');
     lipsBtn.disabled = !can;
     lipSlider.disabled = !can;
+    const yeCan = can && !!yellowRole();
+    yeSlider.disabled = !yeCan;
+    yeSlider.title = can && !yeCan ? 'Yellow edges: this unit has no paintable yellow (tertiary) role' : YE_TITLE;
+    if (!yeDrag && document.activeElement !== yeSlider) {
+      const sv = yellowEdgesSaved?.strength ?? 0;
+      yeSlider.value = String(sv);
+      yeValue.textContent = yeLabel(sv, sv > 0 ? (yellowEdgesRecord()?.faces.length ?? 0) : null);
+    }
     applyLipsBtn.disabled = selectLipsBtn.disabled = !can || !lip || !lip.faces;
   }
 
@@ -485,6 +511,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     m.mark.fill(0);
     for (const i of stash.marks || []) if (i < n) m.mark[i] = 1;
     lipsSaved = lipEntries(stash.lips, stash.faces);
+    yellowEdgesSaved = yellowEdgesEntry(stash.yellow_edges, stash.faces);
     addNote('Unsaved edits from an earlier failed save were restored: Save to keep them.');
     repaint();
     buildMarks();
@@ -588,6 +615,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       }
       for (const i of rec.marks || []) if (i >= 0 && i < n) model.mark[i] = 1;
       lipsSaved = lipEntries(rec.lips, rec.faces);
+      yellowEdgesSaved = yellowEdgesEntry(rec.yellow_edges, rec.faces);
       if (unknown) notes.push(`${unknown} saved face edits did not apply (unknown role or face).`);
     }
     baseUpdatedAt = rec && !rec.error ? (rec.updated_at ?? null) : null;    // the server's check that nobody saved in between
@@ -640,6 +668,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       orig: Uint8Array.from(mesh.parent, parent => model.orig0[parent]), adjacency: null, grid: null, prep: undefined, lipPrep: null });
     lipResult = null;
     lipExcluded.clear();
+    yeDrag = null;
     knifeStart = null;
     knifeHover = null;
     makeDisplay();
@@ -768,7 +797,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     const lipOff = new Uint8Array(model.n);
     const face = new Float32Array(model.n * 3);
     for (let i = 0; i < model.n; i++) {
-      c.copy(model.linear[showOriginal ? model.orig[i] : model.cur[i]]);
+      c.copy(model.linear[showOriginal ? model.orig[i] : yeDrag?.labels ? yeDrag.labels[i] : model.cur[i]]);
       if (lip && lip.role[i] >= 0) {
         if (excluded[lip.group[i]]) { c.multiplyScalar(LIP_DIM); lipOff[i] = 1; } else { c.copy(model.linear[lip.role[i]]).lerp(WHITE, LIP_TINT); lipOn[i] = 1; }
       }
@@ -1213,6 +1242,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
 
   function redoOp(op) {
     if (op.kind === 'cut') { setMesh(op.after, true); return; }
+    if (op.ye) yellowEdgesSaved = op.ye.after;
     const arr = op.kind === 'assign' ? model.cur : model.mark;
     if (typeof op.after === 'number') for (const f of op.faces) arr[f] = op.after;
     else op.faces.forEach((f, k) => { arr[f] = op.after[k]; });     // Apply lips: a role per face
@@ -1221,6 +1251,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
 
   function undoOp(op) {
     if (op.kind === 'cut') { setMesh(op.before, false); return; }     // (everything done after the cut was undone before it)
+    if (op.ye) yellowEdgesSaved = op.ye.before;
     const arr = op.kind === 'assign' ? model.cur : model.mark;
     op.faces.forEach((f, k) => { arr[f] = op.before[k]; });
     changed(op.kind);
@@ -1382,6 +1413,82 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     }
   }
 
+  // ---- yellow edges (lips.js yellowEdgeMap; the 3D view's slider, here on the painter's labels) -----------------------
+  /** The tertiary role index when the unit can be painted yellow, else null. */
+  function yellowRole() {
+    if (!model) return null;
+    const t = model.roles.indexOf('tertiary');
+    return t >= 0 && model.assignable.has('tertiary') ? t : null;
+  }
+
+  function yeLabel(strength, count = null) {
+    const s = Math.max(0, Math.min(100, Math.round(Number(strength) || 0)));
+    if (s <= 0) return 'off';
+    const deg = Math.round(yellowEdgeParams(s).theta);
+    return count != null ? `${s} (${deg}° · +${count})` : `${s} (${deg}°)`;
+  }
+
+  /**
+   * The drag's fixed inputs, made once when it starts: the labels without the current yellow-edge faces (they go back to their default
+   * role, like the 3D view's slider), the faces the pass may not change (painted by hand, hidden, not shown, `remove`) and the trigger table.
+   */
+  function yeStart() {
+    const tert = yellowRole();
+    if (tert == null) return null;
+    const rec = yellowEdgesRecord();
+    const yeSet = new Set(rec ? rec.faces : []);
+    const base = Int32Array.from(model.cur);
+    const frozen = new Uint8Array(model.n);
+    for (let i = 0; i < model.n; i++) {
+      if (yeSet.has(i)) { base[i] = model.orig[i]; continue; }
+      if (model.cur[i] !== model.orig[i] || model.hidden[i] || model.absent?.[i] || model.cur[i] === model.removeRole) frozen[i] = 1;
+    }
+    const allowFrom = new Set(['primary', 'secondary', 'base'].map(r => model.roles.indexOf(r)).filter(i => i >= 0));
+    model.lipPrep ||= lipPrep(model.pos, model.n);
+    const trigger = yellowEdgeMap(model.lipPrep, base, { target: tert, allowFrom, maxStrength: 100, frozen });
+    return { tert, yeSet, base, trigger, labels: null, strength: 0, faces: [] };
+  }
+
+  /** Preview `strength` while the slider is dragged (the labels are not changed yet). */
+  function previewYellow(value) {
+    if (!model || !editable()) return;
+    if (knifeOn) setKnife(false);
+    if (lipsOn) { lipsOn = false; lipResult = null; lipExcluded.clear(); }
+    yeDrag ||= yeStart();
+    if (!yeDrag) return;
+    const s = Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
+    const labels = Uint8Array.from(yeDrag.base);
+    const faces = [];
+    if (s >= YELLOW_LADDER_STEP) {
+      const trig = yeDrag.trigger;
+      for (let i = 0; i < model.n; i++) {
+        if (trig[i] > 0 && trig[i] <= s && yeDrag.base[i] !== yeDrag.tert) { labels[i] = yeDrag.tert; faces.push(i); }
+      }
+    }
+    Object.assign(yeDrag, { labels, strength: s, faces });
+    yeValue.textContent = yeLabel(s, s > 0 ? faces.length : null);
+    repaint();
+  }
+
+  /** Release: the preview becomes one undo step (the faces that change, and the `yellow_edges` record before / after). */
+  function commitYellow(value) {
+    if (!model || !editable()) { yeDrag = null; drawPanel(); return; }
+    previewYellow(value);
+    const d = yeDrag;
+    yeDrag = null;
+    if (!d) { repaint(); return; }
+    const faces = [];
+    for (let i = 0; i < model.n; i++) if (d.labels[i] !== model.cur[i]) faces.push(i);
+    const after = d.strength > 0 ? { strength: d.strength, faces: d.faces } : null;
+    const before = yellowEdgesSaved;
+    if (!faces.length && (after?.strength ?? 0) === (before?.strength ?? 0)) { repaint(); return; }
+    const op = { kind: 'assign', faces: Int32Array.from(faces), before: Uint8Array.from(faces, f => model.cur[f]),
+      after: Uint8Array.from(faces, f => d.labels[f]), ye: { before, after } };
+    redoOp(op);
+    push(op);
+    toast(after ? `Yellow edges (${after.strength}): ${after.faces.length} face${after.faces.length === 1 ? '' : 's'}` : 'Yellow edges cleared', { ms: 2500 });
+  }
+
   // ---- lips (lips.js) -------------------------------------------------------------------------------------------
   function resetLips() {
     clearTimeout(lipTimer);
@@ -1391,6 +1498,8 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     lipExcluded.clear();
     lipsSaved = [];
     lipsSession = [];
+    yellowEdgesSaved = null;
+    yeDrag = null;
   }
 
   function setLips(on) {
@@ -1527,6 +1636,28 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     });
   }
 
+  /** Internal yellow_edges entry from a saved / stashed record ({strength, faces} | null). */
+  function yellowEdgesEntry(raw, faceEdits) {
+    if (!raw || typeof raw !== 'object') return null;
+    const strength = Math.max(0, Math.min(100, Math.round(Number(raw.strength) || 0)));
+    if (strength <= 0) return null;
+    const faces = (Array.isArray(raw.faces) ? raw.faces : [])
+      .filter(f => Number.isInteger(f) && f >= 0 && f < model.n && (faceEdits || {})[f] === 'tertiary');
+    return { strength, faces };
+  }
+
+  /** The `yellow_edges` record to save: keeps only faces that still have role `tertiary`. */
+  function yellowEdgesRecord() {
+    if (!yellowEdgesSaved || !(yellowEdgesSaved.strength > 0)) return null;
+    const tert = model.roles.indexOf('tertiary');
+    if (tert < 0) return null;
+    const kept = [];
+    for (const f of yellowEdgesSaved.faces) {
+      if (f >= 0 && f < model.n && model.cur[f] === tert) kept.push(f);
+    }
+    return { strength: yellowEdgesSaved.strength, faces: kept.sort((a, b) => a - b) };
+  }
+
   // ---- saving -------------------------------------------------------------------------------------------------
   function editsOf() {
     const faces = {};
@@ -1535,7 +1666,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       if (model.cur[i] !== model.orig[i]) faces[i] = model.roles[model.cur[i]];
       if (model.mark[i]) marks.push(i);
     }
-    return { faces, marks, lips: lipsRecord(), cuts: model.cut.ops };
+    return { faces, marks, lips: lipsRecord(), yellow_edges: yellowEdgesRecord(), cuts: model.cut.ops };
   }
   const editsKey = () => JSON.stringify(editsOf());
   const isDirty = () => !!model && !model.ro && editsKey() !== savedKey;
@@ -1546,12 +1677,12 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     if (saving) await saving.catch(() => {});
     if (!isDirty()) return true;
     const m = model;
-    const { faces, marks, lips, cuts } = editsOf();
-    const key = JSON.stringify({ faces, marks, lips, cuts });
+    const { faces, marks, lips, yellow_edges, cuts } = editsOf();
+    const key = JSON.stringify({ faces, marks, lips, yellow_edges, cuts });
     const t = m.target;
     // `cuts` is always sent (the knife ops the face numbers belong to; [] = none): the server refuses a save without it on a cut file
     const body = { id: t.itemId, race: t.race, module: t.module, lod: t.lod, job: t.job, source_sha256: m.info.source_sha256,
-      face_count: m.n, base_updated_at: baseUpdatedAt, faces, marks, lips, cuts };
+      face_count: m.n, base_updated_at: baseUpdatedAt, faces, marks, lips, yellow_edges, cuts };
     saving = api.saveLabelEdits(body);
     drawPanel();
     try {
@@ -1562,12 +1693,13 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
         savedKey = key;
         lipsSaved = lipEntries(lips, faces);
         lipsSession = [];
+        yellowEdgesSaved = yellowEdgesEntry(yellow_edges, faces);
       }
-      onSaved({ ...t, faces: result.faces, marks: result.marks, cuts: cuts.length, updated_at: result.updated_at });
+      onSaved({ ...t, faces: result.faces, marks: result.marks, cuts: cuts.length, yellow_edges: result.yellow_edges ?? 0, updated_at: result.updated_at });
       toast(`Labels saved: ${result.faces} painted, ${result.marks} marked (${pretty(t.race)} ${pretty(t.module)} ${lodLabel(t.lod)})`, { ms: 3000 });
       return true;
     } catch (error) {
-      storage.set(STASH + m.key, { sha: m.info.source_sha256, faces, marks, lips, cuts, at: Date.now() });
+      storage.set(STASH + m.key, { sha: m.info.source_sha256, faces, marks, lips, yellow_edges, cuts, at: Date.now() });
       const why = error.code === 'glb' ? 'the GLB changed since it was loaded'
         : error.code === 'changed' ? 'the labels were saved elsewhere meanwhile'
           : error.code === 'locked' ? 'the set is approved'
@@ -1588,8 +1720,8 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
 
   function beforeUnload(event) {
     if (!isDirty()) return;
-    const { faces, marks, lips, cuts } = editsOf();
-    storage.set(STASH + model.key, { sha: model.info.source_sha256, faces, marks, lips, cuts, at: Date.now() });
+    const { faces, marks, lips, yellow_edges, cuts } = editsOf();
+    storage.set(STASH + model.key, { sha: model.info.source_sha256, faces, marks, lips, yellow_edges, cuts, at: Date.now() });
     event.preventDefault();
     event.returnValue = '';
   }

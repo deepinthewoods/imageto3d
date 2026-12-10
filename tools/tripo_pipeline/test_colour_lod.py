@@ -150,7 +150,8 @@ class Level(unittest.TestCase):
         cls.lab0 = banded_labels(cz, ang)
         cls.vs, cls.lab, _ = cl.clean_highpoly(cls.v, cls.f, cls.lab0)
         cls.hp = hp_arrays(cls.v, cls.f, cls.lab)
-        cls.levels = {lv: cl.reduce_level(cls.vs, cls.f, cls.lab, lod_levels.fraction(lv), cls.hp, 4) for lv in ('0p4c', '0p1c')}
+        cls.levels = {lv: cl.reduce_level(cls.vs, cls.f, cls.lab, lod_levels.fraction(lv), cls.hp, 4,
+                                          {'simplify_mode': 'sections', 'stage2_cleanup': False}) for lv in ('0p4c', '0p1c')}
         cls.pal = Palette.coerce(HERE.parents[1] / 'base_views' / 'human_male')
 
     def test_band_preserved_and_continuous(self):
@@ -237,7 +238,8 @@ class CrispRoles(unittest.TestCase):
         cls.vs, cls.lab, _ = cl.clean_highpoly(cls.v, cls.f, banded_labels(cz, ang))
         cls.hp = hp_arrays(cls.v, cls.f, cls.lab)
         cls.reg, cls.info = cl.region_labels(cls.lab, NAMES)
-        cls.L = cl.reduce_level(cls.vs, cls.f, cls.lab, lod_levels.fraction('0p4c'), cls.hp, 4, None, cls.reg)
+        cls.L = cl.reduce_level(cls.vs, cls.f, cls.lab, lod_levels.fraction('0p4c'), cls.hp, 4,
+                                {'simplify_mode': 'sections', 'stage2_cleanup': False}, cls.reg)
 
     def test_default_is_yellow_and_base(self):
         self.assertEqual(cl.PARAMS['crisp_roles'], ['tertiary'])
@@ -269,8 +271,18 @@ class CrispRoles(unittest.TestCase):
         self.assertEqual(cl.mesh_checks(L['V'], L['F'])['non_manifold_edges'], 0)
 
     def test_fewer_triangles_than_all_crisp(self):
-        full = cl.reduce_level(self.vs, self.f, self.lab, lod_levels.fraction('0p4c'), self.hp, 4)
+        full = cl.reduce_level(self.vs, self.f, self.lab, lod_levels.fraction('0p4c'), self.hp, 4,
+                               {'simplify_mode': 'sections', 'stage2_cleanup': False})
         self.assertLessEqual(len(self.L['F']), len(full['F']))
+
+    def test_standard_default_is_smooth_attr_qem_plus_cleanup_0p4c(self):
+        self.assertEqual(cl.PARAMS['simplify_mode'], 'attr_qem')
+        self.assertTrue(cl.PARAMS['stage2_cleanup'])
+        self.assertEqual(cl.DEFAULT_LEVELS, ('0p4c',))
+        L = cl.reduce_level(self.vs, self.f, self.lab, lod_levels.fraction('0p4c'), self.hp, 4)
+        self.assertEqual(L['info']['reduction']['mode'], 'attr_qem')
+        self.assertIn('stage2_cleanup', L['info'])
+        self.assertEqual(cl.mesh_checks(L['V'], L['F'])['non_manifold_edges'], 0)
 
 
 class ReleasePrior(unittest.TestCase):

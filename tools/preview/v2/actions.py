@@ -846,18 +846,33 @@ def _ensure_bare(root: Path, race: str, retry_failed: bool, explicit: bool = Fal
                    lambda: _bare_current(root, race), retry_failed, None, race, {'race': race}, 3, None, explicit)
 
 
-def _ensure_layers(root: Path, set_name: str, unit: dict, approved: dict, retry_failed: bool, gen: str | None, explicit: bool = False) -> str:
+def _ensure_layers(root: Path, set_name: str, unit: dict, approved: dict, retry_failed: bool, gen: str | None, explicit: bool = False,
+                   away_only: bool = False, variant: str | None = None) -> str:
+    """`_ensure` for the layer build of one approved unit. `variant` builds.HAND (user 2026-12-10): the unit's hand-aligned variant build
+    instead: its own task key, fingerprint and pointer (`args.arm_align` tells the dispatcher), the same lane, priority and rules."""
     key, lod, job, sha = _unit_key(unit), approved['lod'], approved['job'], approved.get('glb_sha256')
     if not isinstance(sha, str) or not sha:
         return builds.NEEDS_REVIEW                             # an older pin without the source digest is never built (re-check R10)
     module = builds.module_dir(root, unit['model_set'], unit['job'], unit['race'], unit['module'])
+    cleanup = builds.cleanup_active(module, lod)
+    away = away_only or builds.cleanup_away_only(module, lod)
 
     def current() -> bool:
-        # published, the fingerprint of now, and the label edits of now (a repaint is a change the shadow's fingerprint cannot see)
-        return builds.build_problem(module, lod) is None
-    return _ensure(taskqueue.for_root(root), 'layers', builds.layer_key(set_name, key, lod, job, sha),
-                   lambda: builds.layer_key(set_name, key, lod, job, sha, builds.fingerprint_module(module, lod)), current, retry_failed,
-                   set_name, key, _layer_args(root, unit, lod, sha), 5, gen, explicit)
+        # published, the fingerprint of now, and the label edits / cleanup of now (a repaint or Stage-2 cleanup is a change the old shadow cannot see)
+        return builds.build_problem(module, lod, variant=variant) is None
+
+    def fp_key() -> str:
+        fp = builds.fingerprint_module(module, lod, variant)
+        return builds.layer_key(set_name, key, lod, job, sha, f's2c-{fp[:8]}' if cleanup else fp, variant=variant)
+
+    largs = _layer_args(root, unit, lod, sha)
+    if away:
+        largs['away_only'] = True
+    if variant:
+        largs['arm_align'] = variant
+    return _ensure(taskqueue.for_root(root), 'layers', builds.layer_key(set_name, key, lod, job, sha, variant=variant),
+                   fp_key, current, retry_failed,
+                   set_name, key, largs, 10 if away else 5, gen, explicit)
 
 
 def task_gen(root: Path, task: dict) -> str | None:
@@ -901,8 +916,20 @@ def task_approved(root: Path, task: dict, derived: dict | None = None) -> bool:
     if not isinstance(entry, dict) or task.get('unit') in (dec['dropped'] or {}):
         return False
     gen = decisions.approval_gen(dec['lod_approval'])
+    if builds.task_variant(task) and not variant_wanted(dec, task):
+        return False                                           # "Align arms by hand" was unticked (or the unit is mirrored now): not built
     return entry.get('job') == args.get('job') and entry.get('lod') == args.get('lod') and bool(entry.get('glb_sha256')) and \
         entry.get('glb_sha256') == args.get('glb_sha256') and task.get('approval_gen') in (None, gen)
+
+
+def variant_wanted(dec: dict, task: dict) -> bool:
+    """A layers task of a VARIANT build (`args.arm_align`, builds.HAND) is wanted only while its race's "Align arms by hand" is on in the set's
+    decisions (user 2026-12-10) and the approved unit is an unmirrored outfit unit. The 3D approval itself is checked by the caller."""
+    unit = str(task.get('unit') or '')
+    race, _sep, module = unit.partition('/')
+    entry = ((dec.get('lod_approval') or {}).get('units') or {}).get(unit)
+    return builds.task_variant(task) in builds.VARIANTS and module == 'outfit' and isinstance(entry, dict) and not entry.get('mirror') and \
+        catalog.hand_align_on(dec, race)
 
 
 def ensure_set_tasks(root: Path, info: dict, retry_failed: bool = False, rebuild_changed: bool = False) -> dict[str, str]:
@@ -920,22 +947,27 @@ def ensure_set_tasks(root: Path, info: dict, retry_failed: bool = False, rebuild
             actions[f'bare:{race}'] = _ensure_bare(root, race, retry_failed, explicit=retry_failed)
     for unit in _live_units(info):
         key = _unit_key(unit)
-        rec = info['builds'].get(key)
-        if unit['status'] != 'reduced' or not isinstance(approved.get(key), dict) or rec is None:
+        if unit['status'] != 'reduced' or not isinstance(approved.get(key), dict) or info['builds'].get(key) is None:
             continue
-        if rebuild_changed and rec['status'] in builds.BUILT:
-            module = builds.module_dir(root, unit['model_set'], unit['job'], unit['race'], unit['module'])
-            try:
-                changed = builds.build_problem(module, rec['lod'])
-            except (OSError, ValueError) as exc:
-                changed = f'{type(exc).__name__}: {exc}'
-            if changed:
-                actions[key] = _ensure_layers(root, info['name'], unit, approved[key], True, gen, explicit=True)
-            continue
-        if rec['status'] in builds.BUILT + (builds.SOURCE_CHANGED, builds.NEEDS_REVIEW, 'queued', 'building') or \
-                (rec['status'] in ('failed', builds.CANCELLED) and not retry_failed):
-            continue
-        actions[key] = _ensure_layers(root, info['name'], unit, approved[key], retry_failed, gen, explicit=retry_failed)
+        # every build of the unit (catalog.build_records): its normal one and, ONLY while "Align arms by hand" is on for its race (user
+        # 2026-12-10), its hand-aligned variant, by the same rules (action key `<unit>#hand`)
+        for variant, rec in catalog.build_records(info, key):
+            name = builds.stale_key('', key, variant)[1:]
+            if variant and info['builds'][key]['status'] in (builds.SOURCE_CHANGED, builds.NEEDS_REVIEW):
+                continue                                       # nothing of this unit can be built: it needs Back to 3D
+            if rebuild_changed and rec['status'] in builds.BUILT:
+                module = builds.module_dir(root, unit['model_set'], unit['job'], unit['race'], unit['module'])
+                try:
+                    changed = builds.build_problem(module, rec['lod'], variant=variant)
+                except (OSError, ValueError) as exc:
+                    changed = f'{type(exc).__name__}: {exc}'
+                if changed:
+                    actions[name] = _ensure_layers(root, info['name'], unit, approved[key], True, gen, explicit=True, variant=variant)
+                continue
+            if rec['status'] in builds.BUILT + (builds.SOURCE_CHANGED, builds.NEEDS_REVIEW, 'queued', 'building') or \
+                    (rec['status'] in ('failed', builds.CANCELLED) and not retry_failed):
+                continue
+            actions[name] = _ensure_layers(root, info['name'], unit, approved[key], retry_failed, gen, explicit=retry_failed, variant=variant)
     return {k: v for k, v in actions.items() if v not in ('waiting', 'cancelled')}        # only what this call changed
 
 
@@ -1154,19 +1186,19 @@ def _fit_arg(key: str, raw: object, states: dict) -> dict[str, bool]:
 
 
 def _hands_text(choice: dict) -> str:
-    return f"{choice.get('join')} join, {'game hands' if choice.get('game') else 'own hands'}"
+    return f"{choice.get('join')} join, {'game hands' if choice.get('game') else 'own hands'}" + (f", arm ends from the {choice['from']}" if choice.get('from') else '')
 
 
 def _hands_arg(raw: object, states: dict) -> dict[str, dict]:
-    """args.hands = {race: {join: wrist | elbow, game: bool}} of an outfit set: the hands choice the client displayed for every race whose build
-    has the hand joins (catalog.hands_of_set, its `choice`). Another set of races or another choice is a 409 `changed`, a value of the wrong form a
+    """args.hands = {race: {join: wrist | elbow, game: bool[, from: right | left]}} of an outfit set: the hands choice the client displayed for every
+    race whose build has the hand joins (catalog.hands_of_set, its `choice`; `from` = "Arm ends from", user 2026-12-10, absent = Own). Another set of races or another choice is a 409 `changed`, a value of the wrong form a
     400; Game hands at the wrist on a race whose bare build has no hand layers (built before the hand joins) a 409 asking for a rebuild. Absent (a
     client from before the Hands box): the shown choices."""
     shown = {race: state['choice'] for race, state in states.items()}
     if raw is None:
         raw = shown
     if not isinstance(raw, dict) or any(decisions.hand_choice_problem(c, decisions.HAND_JOINS) for c in raw.values()):
-        raise ValueError('args.hands must be {race: {join: wrist | elbow, game: true | false}} for every race with the hand joins')
+        raise ValueError('args.hands must be {race: {join: wrist | elbow, game: true | false[, from: right | left]}} for every race with the hand joins')
     diffs = _diff('hands', raw, shown, _hands_text)
     if diffs:
         raise guard.Changed('the hands changed since the set was displayed (' + '; '.join(diffs[:6]) + '); review them again', changes=diffs)
@@ -1175,6 +1207,26 @@ def _hands_arg(raw: object, states: dict) -> dict[str, dict]:
         raise guard.Changed('Game hands at the wrist need the bare hand layers, which the bare build of ' + ', '.join(missing) + ' does not have: '
                             'rebuild the bare layers (or untick Game hands)', changes=[f'hands {race}: the bare build has no hand.l / hand.r' for race in missing])
     return {race: dict(c) for race, c in raw.items()}
+
+
+def _hand_align_arg(raw: object, states: dict) -> dict[str, bool]:
+    """args.hand_align = {race: bool} of an outfit set: the "Align arms by hand" checkbox the client displayed for every race that has it
+    (catalog.hand_align_of_set; user 2026-12-10). Another set of races or another value than the saved one is a 409 `changed`, a value that is
+    not true / false a 400; an ON race whose hand-aligned build is not the one shown yet (still building, failed) a 409: the approval freezes the
+    build that is shown, so it waits for that build (or the box is unticked). Absent (a client from before the control): the saved values."""
+    if raw is None:
+        raw = {race: state['on'] for race, state in states.items()}
+    if not isinstance(raw, dict) or not all(isinstance(on, bool) for on in raw.values()):
+        raise ValueError('args.hand_align must be {race: true | false} for every race with the choice')
+    diffs = _diff('arm alignment', raw, {race: state['on'] for race, state in states.items()}, lambda on: 'by hand' if on else 'normal')
+    if diffs:
+        raise guard.Changed('"Align arms by hand" changed since the set was displayed (' + '; '.join(diffs[:6]) + '); review it again', changes=diffs)
+    waiting = [race for race, on in raw.items() if on and not states[race]['shown']]
+    if waiting:
+        raise guard.Changed('"Align arms by hand" is on for ' + ', '.join(waiting) + ' but its hand-aligned layers are not built yet: wait for the '
+                            'build (or untick the box)', changes=[f'arm alignment {race}: the hand-aligned build is {states[race]["status"] or "not built"}'
+                                                                 for race in waiting])
+    return dict(raw)
 
 
 def _hand_fit_arg(raw: object, states: dict) -> dict[str, bool]:
@@ -1228,6 +1280,7 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
         foot = _foot_fit_arg(args.get('foot_fit'), foot_states)
         hand_states = catalog.hands_of_set(info)
         hands = _hands_arg(args.get('hands'), hand_states)
+        align = _hand_align_arg(args.get('hand_align'), catalog.hand_align_of_set(info))
         to_save = _amount_to_save(root, info, given)
         changed = [k for k, rec in info['builds'].items() if rec['status'] == builds.SOURCE_CHANGED]
         if changed:
@@ -1243,13 +1296,18 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
         approved = info['decisions']['lod_approval']['units']
         stale = []
         modules = {}
+        shown_variant: dict[str, str | None] = {}
         for unit in live:
             key = _unit_key(unit)
             rec = info['builds'][key]
             module = builds.module_dir(root, unit['model_set'], unit['job'], unit['race'], unit['module'])
             modules[key] = (unit, module, rec['lod'])
+            shown_variant[key] = rec.get('variant')                # the build SHOWN: the hand-aligned variant where that choice is on (user 2026-12-10)
+            if bool(shown_variant[key]) != bool(align.get(unit['race'])) and unit['module'] == 'outfit':
+                stale.append(f'{key} (the layers shown are not the ones "Align arms by hand" asks for)')
             try:
-                if builds.source_fingerprint(module, rec['lod']) != (builds.module_snapshot(module, rec['lod'])[0] or {}).get('fingerprint'):
+                if builds.source_fingerprint(module, rec['lod'], shown_variant[key]) != \
+                        (builds.module_snapshot(module, rec['lod'], variant=shown_variant[key])[0] or {}).get('fingerprint'):
                     stale.append(f'{key} (code or inputs changed since the build)')
                 elif builds.edits_problem(module, rec['lod']):          # repainted since the build (user 2026-12-04)
                     stale.append(f'{key} ({builds.edits_problem(module, rec["lod"])})')
@@ -1280,7 +1338,7 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
             changes, units, ready_units, bare_dirs = [], {}, {race: {} for race in races}, {}
             fresh_fp: dict[str, str | None] = {}
             for key, (unit, module, lod) in modules.items():
-                ptr, problem = builds.module_snapshot(module, lod, fresh=True)
+                ptr, problem = builds.module_snapshot(module, lod, fresh=True, variant=shown_variant[key])
                 if not ptr or ptr['build_id'] != shown_builds.get(key):
                     changes.append(f'build {key}: {shown_builds.get(key)} displayed, {ptr["build_id"] if ptr else "none (" + str(problem) + ")"} now')
                     continue
@@ -1296,7 +1354,8 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                 if ptr.get('mirror') != frozen:
                     changes.append(f'build {key}: built with mirror {ptr.get("mirror") or "none"}, the approval says {frozen or "none"}')
                     continue
-                ready_units[unit['race']][unit['module']] = units[key] | {'slots': slots} | ({'mirror': dict(approved[key]['mirror'])} if frozen else {})
+                ready_units[unit['race']][unit['module']] = units[key] | {'slots': slots} | ({'mirror': dict(approved[key]['mirror'])} if frozen else {}) \
+                    | ({'arm_align': shown_variant[key]} if shown_variant[key] else {})      # the hand-aligned variant build (its id, slot files and hashes)
             for race in races:
                 ptr, problem = builds.bare_snapshot(root, race, fresh=True)
                 if not ptr or ptr['build_id'] != shown_bare.get(race):
@@ -1361,7 +1420,7 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                 try:
                     if builds.file_sha256(builds.source_glb(module, lod)) != approved[key].get('glb_sha256'):
                         late.append(f'{key} (the approved LOD file changed while approving)')
-                    elif builds.source_fingerprint(module, lod) != fresh_fp.get(key):
+                    elif builds.source_fingerprint(module, lod, shown_variant[key]) != fresh_fp.get(key):
                         late.append(f'{key} (the inputs changed while approving)')
                 except OSError as exc:
                     late.append(f'{key} ({exc})')
@@ -1379,6 +1438,8 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                                | ({'hand_fit': ready_fit[race]} if race in ready_fit else {})
                                | ({'foot_fit': ready_foot[race]} if race in ready_foot else {})
                                | ({'hands': ready_hands[race]} if race in ready_hands else {})
+                               # "Align arms by hand" (user 2026-12-10): true = the race's outfit unit above IS its hand-aligned variant build
+                               | ({'hand_align': align[race]} if race in align else {})
                                # the amount values are SLIDER values; a radial morph slider's morph weight is value / 100 * gain (user 2026-12-06: Boot tops 2)
                                | ({'amount_gain': {g: catalog.MORPH_GAIN[g] for g in catalog.MORPH_GROUPS if g in given[race]}} if any(g in given[race] for g in catalog.MORPH_GROUPS) else {})
                                for race in races}, 'bare': bare_dirs}
@@ -1386,7 +1447,7 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
             chosen = {race: choice for race, (choice, _donor) in shoes.items()}
             aligned = {'time': stamp, 'approval_id': approval_id, 'units': units, 'amount': given, 'bare': {r: now_bare[r] for r in races},
                        'ready_sha256': decisions.ready_digest(raw)} | ({'shoes': chosen} if chosen else {}) | ({'hand_fit': dict(fit)} if fit else {}) | ({'foot_fit': dict(foot)} if foot else {}) \
-                | ({'hands': {race: dict(c) for race, c in hands.items()}} if hands else {})
+                | ({'hands': {race: dict(c) for race, c in hands.items()}} if hands else {}) | ({'hand_align': dict(align)} if align else {})
             # the fit values: what was approved IS the effective value (checked above), so only races with a saved choice are written again (an
             # unsaved race stays on its default); the frozen values are in aligned_approval
             data = decisions.approve_aligned(root, set_name, rev, aligned, to_save, decisions.models_dir(root, set_name) / decisions.READY, raw, chosen,
@@ -1425,6 +1486,10 @@ def rebuild_set(root: Path, set_name: str, rev: object, args: dict) -> dict:
                 actions[_unit_key(unit)] = builds.SOURCE_CHANGED
                 continue
             actions[_unit_key(unit)] = _ensure_layers(root, set_name, unit, approved[_unit_key(unit)], True, gen, explicit=True)
+            for variant, _rec in catalog.build_records(info, _unit_key(unit)):       # + its hand-aligned variant, only while that choice is on
+                if variant:
+                    actions[f'{_unit_key(unit)}#{variant}'] = _ensure_layers(root, set_name, unit, approved[_unit_key(unit)], True, gen, explicit=True,
+                                                                             variant=variant)
     queued = sum(1 for v in actions.values() if v in ('queued', 'retried'))
     return {'ok': True, 'undo': None, 'queued': queued, 'actions': actions}
 
@@ -1587,9 +1652,11 @@ def set_shoes(root: Path, data: object) -> dict:
 
 
 def set_hands(root: Path, data: object) -> dict:
-    """POST /api/v2/hands {id: "set:S", race, join, game, rev}: save the hands choice of one race of an OUTFIT set (user 2026-12-03, the Hands
+    """POST /api/v2/hands {id: "set:S", race, join, game, from, rev}: save the hands choice of one race of an OUTFIT set (user 2026-12-03, the Hands
     box): `join` auto | wrist | elbow (auto = the builder's pick), `game` true (the game's hand / forearm + hand) | false (the outfit's own fitted
-    arm ends). `join: null` clears the saved choice (the default is shown again: Game hands, the builder's join). Needs the 3D approval and a
+    arm ends), `from` own (or absent) | right | left (user 2026-12-10, "Arm ends from": both own arm ends from that arm, the other side's its
+    reflection; 400 when the published build has no reflections of that arm: rebuild it). `join: null` clears the saved choice (the default is
+    shown again: Game hands, the builder's join, own arm ends). Needs the 3D approval and a
     build with the hand joins. A different value bumps the rev; the stage stays (a Completed set shows "hands changed since approval" until it
     is approved again)."""
     if not isinstance(data, dict) or not isinstance(data.get('id'), str) or not data['id'].startswith('set:'):
@@ -1603,7 +1670,7 @@ def set_hands(root: Path, data: object) -> dict:
         raise ValueError('race is required')
     choice = None
     if data.get('join') is not None:
-        choice = {'join': data.get('join'), 'game': data.get('game')}
+        choice = {'join': data.get('join'), 'game': data.get('game')} | ({'from': data['from']} if data.get('from') not in (None, 'own') else {})
         problem = decisions.hand_choice_problem(choice)
         if problem:
             raise ValueError(f'hands {problem}')
@@ -1623,11 +1690,71 @@ def set_hands(root: Path, data: object) -> dict:
         if not catalog.hands_of_set(info).get(race):
             raise ValueError(f'{race} has no hand joins in {set_name} (a build from before the hand joins: rebuild it; or a mirrored unit, whose '
                              'hand join is its Mirror choice)')
+        if choice and choice.get('from') and not catalog.hands_of_set(info)[race]['from_sides'].get(choice['from']):
+            raise ValueError(f'the published outfit build of {race} has no arm ends mirrored from the {choice["from"]} (built before 2026-12-10, or that '
+                             'arm has none: rebuild it)')
         result = decisions.set_hands(root, set_name, rev, race, choice)
     catalog.invalidate()
     fresh = catalog.derive_one(root, set_name)
     return {'ok': True, 'rev': result['rev'], 'hands': result['hands'], 'stage': fresh['stage'] if fresh else None,
             'state': catalog.hands_of_set(fresh).get(race) if fresh else None}
+
+
+def set_hand_align(root: Path, data: object) -> dict:
+    """POST /api/v2/hand_align {id: "set:S" (or set: "S"), race, on, rev}: save the "Align arms by hand" checkbox of one race of an OUTFIT set
+    (user 2026-12-10; default off; pipeline_v2.json `hand_align`). Needs the 3D approval and an unmirrored outfit unit on a race with arms.
+    `on: true` also makes sure the unit's HAND-ALIGNED VARIANT BUILD is on its way, at once: when that build (tools/layers/build.py
+    --arm-align hand, its own pointer `layers/current_<lod>__hand.json` beside the normal build) is missing or out of date, its task is queued
+    in the normal layer queue (so the Queue setting Layer builds and the one-at-a-time-while-present rule apply to it like to any layer
+    build); a published, current one is reused, so ticking and unticking switch without a rebuild. `on: false` saves the choice and builds
+    nothing: the variant build is kept, and a queued task of it is withdrawn by the reconcile step. The same value writes nothing (the rev
+    stays) but an ON still (re)queues a missing build. Like the Shoes it is not locked by the Aligned approval: the stage stays and a
+    Completed set shows "arm alignment changed since approval" until it is approved again.
+    Returns {ok, rev, hand_align (the saved map), build (what happened to the variant's task: queued | retried | running | waiting | current |
+    None when off), stage, state (catalog.hand_align_state)}."""
+    if not isinstance(data, dict):
+        raise ValueError('a JSON object is required')
+    raw_id = data.get('id') if isinstance(data.get('id'), str) else (f'set:{data["set"]}' if isinstance(data.get('set'), str) else None)
+    if not raw_id or not raw_id.startswith('set:'):
+        raise ValueError('id (set:<name>) or set is required')
+    set_name = serve.safe_name(raw_id.removeprefix('set:'))
+    set_trash.refuse_trashed(root, set_name, 'changing it')
+    rev, race, on = data.get('rev'), data.get('race'), data.get('on')
+    if rev is None:
+        raise ValueError('rev is required')
+    if not isinstance(race, str):
+        raise ValueError('race is required')
+    if not isinstance(on, bool):
+        raise ValueError('on must be true or false')
+    if not catalog.derive_one(root, set_name):
+        raise catalog.NotFound(f'Unknown set {set_name}')
+    build = None
+    with decisions.set_lock(root, set_name):
+        info = catalog.derive_one(root, set_name)
+        if not info:
+            raise catalog.NotFound(f'Unknown set {set_name}')
+        _check_writable(info, rev)
+        if info['kind'] != 'outfit':
+            raise ValueError(f'a {info["kind"]} set has no "Align arms by hand" choice (it is for outfit units)')
+        if race not in info['races']:
+            raise ValueError(f'{race} is not a live race of {set_name}')
+        if not info['locked']:
+            raise ValueError(f'{set_name} is not approved in 3D yet')
+        if not catalog.hand_align_of_set(info).get(race):
+            raise ValueError(f'{race} has no "Align arms by hand" choice in {set_name} (a mirrored unit has its Mirror hand join; a race without arms '
+                             'has no arm fit; or its outfit unit is not approved in 3D)')
+        result = decisions.set_hand_align(root, set_name, rev, race, on)
+        if on:
+            key = f'{race}/outfit'
+            unit = next(u for u in _live_units(info) if _unit_key(u) == key)
+            approved = info['decisions']['lod_approval']['units'][key]
+            if not unit.get('source_changed') and not unit.get('needs_review') and unit['status'] == 'reduced':
+                build = _ensure_layers(root, set_name, unit, approved, True, decisions.approval_gen(info['decisions']['lod_approval']), explicit=True,
+                                       variant=builds.HAND)
+    catalog.invalidate()
+    fresh = catalog.derive_one(root, set_name)
+    return {'ok': True, 'rev': result['rev'], 'hand_align': result['hand_align'], 'build': build, 'stage': fresh['stage'] if fresh else None,
+            'state': catalog.hand_align_of_set(fresh).get(race) if fresh else None}
 
 
 def set_hand_fit(root: Path, data: object) -> dict:
@@ -1691,8 +1818,9 @@ def _set_fit(root: Path, data: object, key: str) -> dict:
 
 
 # run_now: the monster lane (phase 5); label_review: queue the label review of a set (label_review_lane.enqueue); colour_lod: queue the colour
-# LODs of some units (colour_lod_lane.enqueue); clean_hems / clean_hems_undo: the 3D dialog's Clean hems and its Undo (clean_hems.py, synchronous)
-QUEUE_OPS = ('retry', 'cancel', 'kill_retry', 'rebuild_stale', 'run_now', 'label_review', 'colour_lod', 'clean_hems', 'clean_hems_undo')
+# LODs of some units (colour_lod_lane.enqueue); clean_hems / clean_hems_undo: the 3D dialog's Clean hems and its Undo (clean_hems.py, synchronous);
+# yellow_edges: set-wide apply of the 3D view's Yellow edges slider (yellow_edges.py, synchronous)
+QUEUE_OPS = ('retry', 'cancel', 'kill_retry', 'rebuild_stale', 'run_now', 'label_review', 'colour_lod', 'clean_hems', 'clean_hems_undo', 'yellow_edges')
 VIEW_OPS = ('convert_with_views', 'view_exclude', 'view_regenerate')      # the Approved modal's view choices (user request 2026-11-28)
 PIPELINE_OPS = ('service', 'mode', 'settings', 'check_tripo', 'release', 'release_views_only', 'view_retry', 'convert_reset', 'accept_drift',
                 'colab_stop_instances') + VIEW_OPS     # phase 4 (H); colab_stop_instances: the Colab backend's "Stop Colab instances" (colab_status.StopInstances)
@@ -2387,7 +2515,8 @@ def rebuild_stale(root: Path) -> dict:
     for name, info in sorted(derived['sets'].items()):
         if not info['locked'] or info['stage'] not in ('3d', 'aligned', 'completed') or info['decisions_error'] or info.get('recovering'):
             continue
-        units = [u for u in _live_units(info) if (info['builds'].get(_unit_key(u)) or {}).get('status') == 'stale']
+        # (every build of a unit counts: catalog.build_records = the normal one + the hand-aligned variant only where that choice is on)
+        units = [u for u in _live_units(info) if any(rec.get('status') == 'stale' for _v, rec in catalog.build_records(info, _unit_key(u)))]
         # a stale bare build counts on its own (re-check R14): the stale scan's entry must still name the published bare build
         races = sorted(race for race, rec in (info.get('bare_builds') or {}).items() if rec['status'] == 'stale')
         if not units and not races:
@@ -2401,8 +2530,9 @@ def rebuild_stale(root: Path) -> dict:
             got = [_ensure_bare(root, race, True, explicit=True) for race in races]
             for unit in _live_units(fresh):
                 key = _unit_key(unit)
-                if (fresh['builds'].get(key) or {}).get('status') == 'stale' and isinstance(approved.get(key), dict):
-                    got.append(_ensure_layers(root, name, unit, approved[key], True, gen, explicit=True))
+                for variant, rec in catalog.build_records(fresh, key):
+                    if rec.get('status') == 'stale' and isinstance(approved.get(key), dict):
+                        got.append(_ensure_layers(root, name, unit, approved[key], True, gen, explicit=True, variant=variant))
         n = sum(1 for g in got if g in ('queued', 'retried'))
         if n:
             queued += n
@@ -2433,6 +2563,12 @@ def queue_op(root: Path, data: object, ctx: dict | None = None) -> dict:
         result = (clean_hems.run if data['op'] == 'clean_hems' else clean_hems.undo)(root, data)
         faces = result['totals']['faces'] if data['op'] == 'clean_hems' else result['undone']['faces']
         _log_op(root, data['op'], f'{result["set"]}: {faces} faces')
+        return result
+    if data['op'] == 'yellow_edges':
+        # the 3D dialog's Yellow edges "All" button (yellow_edges.py): spreads yellow onto perpendicular-ish edge faces across the set
+        import yellow_edges
+        result = yellow_edges.apply_all(root, data)
+        _log_op(root, 'yellow_edges', f'{result["set"]} strength={result["strength"]}: {result["totals"]["faces"]} faces')
         return result
     if data['op'] == 'colour_lod':
         # the 3D dialog's "Colour LODs" (colour_lod_lane.py): one task per unit = colour_lod.py <module_dir> --force (0.8C / 0.4C / 0.2C / 0.1C)

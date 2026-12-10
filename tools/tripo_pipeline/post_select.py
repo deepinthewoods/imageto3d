@@ -4,6 +4,7 @@
     python tools/tripo_pipeline/post_select.py <module_dir> --lod 0p4 [--force] [--expect-source-sha256 HEX]
     python tools/tripo_pipeline/post_select.py module <module_dir> --lod 0p4 --out <layers dir> [--expect-source-sha256 HEX] [--cpu] [--force]
                                                                                               [--mirror none|left[:snap[:hand_join]]|right[:snap]]
+                                                                                              [--arm-align hand]
 
 A conversion now ends after reduce_model.py (three labelled LODs, the cut wearable, evidence; convert_job.py, config.json `post_reduce.defer`):
 split / align / fit / winding are no longer run on every LOD. When the user approves a set in the 3D tab, the layer task of each unit runs the
@@ -233,14 +234,16 @@ def find_input(module_dir, name):
 
 
 def build_source(module_dir, lod):
-    """Where the layer build reads the module at `lod`: the shadow while edits are active, else the module folder."""
-    return label_edits.shadow_dir(module_dir, lod) if label_edits.edits_active(module_dir, lod) else Path(module_dir)
+    """Where the layer build reads the module at `lod`: the shadow while edits or Stage-2 cleanup are active, else the module folder."""
+    if label_edits.edits_active(module_dir, lod) or label_edits.stage2_cleanup_active(module_dir, lod):
+        return label_edits.shadow_dir(module_dir, lod)
+    return Path(module_dir)
 
 
 # ----------------------------------------------------------------------------------------------- steps
 
-def prepare_shadow(module_dir, shadow, lod, method, edits, log):
-    """Fresh shadow module: copies of what the steps read, the labelled LOD rewritten with the edited roles. Returns the record."""
+def prepare_shadow(module_dir, shadow, lod, method, edits, log, stage2_cleanup=False):
+    """Fresh shadow module: copies of what the steps read, the labelled LOD rewritten with the edited roles (and optional Stage-2 mesh cleanup). Returns the record."""
     module_dir, shadow = Path(module_dir), Path(shadow)
     rec = {'dir': rel(shadow)}
     if shadow.exists():
@@ -276,12 +279,12 @@ def prepare_shadow(module_dir, shadow, lod, method, edits, log):
     import body_fit as bf
     src = label_edits.source_glb(module_dir, lod)
     roles = label_edits.edited_roles(label_edits.glb_roles(bf.Glb(src)), edits)
-    cuts = edits.get('cuts')                      # knife cuts (mesh_cuts.py): the shadow's LOD is the EFFECTIVE mesh, its sidecar expanded by parent
+    cuts = (edits or {}).get('cuts')                      # knife cuts (mesh_cuts.py): the shadow's LOD is the EFFECTIVE mesh, its sidecar expanded by parent
     effective_faces = len(roles)
     # REMOVE (user 2026-12-05; mesh_remove.py): faces painted `remove` are deleted and the holes closed: the shadow's LOD is that FINAL mesh
     # (after the cuts and the role edits), its sidecar expanded by the parent face like a cut mesh's
     try:
-        final = label_edits.removal(module_dir, lod, edits)
+        final = label_edits.removal(module_dir, lod, edits) if edits else None
     except Exception as error:  # noqa: BLE001
         raise StepFailed(f'invalid input: remove paint: {type(error).__name__}: {error}') from None
     if final is not None:
@@ -289,15 +292,27 @@ def prepare_shadow(module_dir, shadow, lod, method, edits, log):
             raise StepFailed('invalid input: every face of the LOD is painted `remove`: nothing would be left to build')
         roles = final['roles']
     mesh = final or cuts
+    cleanup_res = None
+    if stage2_cleanup:
+        try:
+            cleanup_res = label_edits.apply_stage2_cleanup(module_dir, lod, roles, mesh=mesh)
+        except Exception as error:  # noqa: BLE001
+            raise StepFailed(f'stage2_cleanup failed: {type(error).__name__}: {error}') from None
+        mesh = cleanup_res
+        roles = cleanup_res['roles']
+        say(f'post-select {lod}: stage2 cleanup: {cleanup_res["info"]["faces_before"]} -> {cleanup_res["info"]["faces_after"]} faces '
+            f'(collapsed {cleanup_res["info"].get("edges_collapsed", 0)}, flipped {cleanup_res["info"].get("edges_flipped", 0)})')
     rec['primitives'] = label_edits.write_edited_glb(src, label_edits.source_glb(shadow, lod), roles, cuts=mesh)
     if mesh:
         try:
             expanded = label_edits.expand_colors_npz(shadow / 'reduced' / f'lod_error_{lod}_colors.npz', mesh)
         except label_edits.EditsError as error:
-            raise StepFailed(f'invalid input: knife cuts / remove paint: {error}') from None
+            raise StepFailed(f'invalid input: knife cuts / remove paint / cleanup: {error}') from None
         if cuts:
             rec['cuts'] = {'ops': len(cuts['ops']), 'source_faces': int(cuts['source_faces']), 'faces': effective_faces,
                            'mesh_sha256': cuts['mesh_sha256'], 'npz_expanded': expanded}
+        if cleanup_res is not None:
+            rec['stage2_cleanup'] = {**cleanup_res['info'], 'npz_expanded': expanded}
     if final is not None:
         if expanded is None:
             say(f'WARNING post-select {lod}: the colours npz does not describe the LOD GLB: its per-face arrays (body parts) are not carried '
@@ -600,19 +615,23 @@ def _run_locked(module_dir, lod, force, source_sha):
     path = record_path(module_dir, lod)
     prev = read_json(path)
     active = label_edits.edits_active(module_dir, lod)
+    cleanup = label_edits.stage2_cleanup_active(module_dir, lod)
+    shadow_mode = active or cleanup
     edits = None
     if active:
         try:
             edits = label_edits.load(module_dir, lod)
         except label_edits.EditsError as error:
             raise StepFailed(f'invalid input: label edits: {error}') from None
-    work = label_edits.shadow_dir(module_dir, lod) if active else module_dir
+    work = label_edits.shadow_dir(module_dir, lod) if shadow_mode else module_dir
     method, why = split_method(module_dir)
     key = {'version': VERSION, 'source_sha256': source_sha, 'edits_sha256': edits['sha256'] if edits else None}
+    if cleanup:
+        key['stage2_cleanup'] = True
     if not force and prev and prev.get('status') in OK_STATES and prev.get('key') == key and outputs_present(work, lod, method):
         say(f'post-select {lod}: current ({prev.get("status")} {prev.get("finished")})')
         return {**prev, 'result': 'current', 'build_source': str(work)}
-    if not active and outputs_present(module_dir, lod, method):
+    if not shadow_mode and outputs_present(module_dir, lod, method):
         record = {'version': VERSION, 'module': rel(module_dir), 'lod': lod, 'key': key, 'status': 'existing', 'finished': now_iso(),
                   'build_source': rel(module_dir), 'note': 'no label edits and the level outputs exist: nothing was run',
                   'split': {'method': method, 'why': why}}
@@ -622,18 +641,19 @@ def _run_locked(module_dir, lod, force, source_sha):
     log = module_dir / 'post_select' / f'lod_{lod}.log'
     edits_file = label_edits.edits_path(module_dir, lod) if active else None
     record = {'version': VERSION, 'module': rel(module_dir), 'lod': lod, 'key': key, 'status': 'running', 'started': now_iso(), 'log': rel(log),
-              'build_source': rel(work), 'shadow': rel(work) if active else None,
+              'build_source': rel(work), 'shadow': rel(work) if shadow_mode else None,
               'edits': ({'file': rel(edits['path']), 'sha256': edits['sha256'], 'faces': len(edits['faces']), 'roles': edits['roles'],
                          'noop_faces': edits['noop'], 'cuts': len((edits.get('cuts') or {}).get('ops') or [])} if edits else None),
+              'stage2_cleanup': bool(cleanup),
               'previous': ({k: prev.get(k) for k in ('status', 'finished', 'key')} if prev else None), 'warnings': [], 'timings_s': {}}
     write_json(path, record)
     try:
         t = time.monotonic()
-        if active:
+        if shadow_mode:
             record['step'] = 'shadow'
             write_json(path, record)
-            say(f'post-select {lod}: shadow module with {len(edits["faces"])} edited faces at {rel(work)}')
-            record['shadow_prep'] = prepare_shadow(module_dir, work, lod, method, edits, log)
+            say(f'post-select {lod}: shadow module ({len(edits["faces"]) if edits else 0} edited faces, cleanup={cleanup}) at {rel(work)}')
+            record['shadow_prep'] = prepare_shadow(module_dir, work, lod, method, edits, log, stage2_cleanup=cleanup)
             for name, value in (((record['shadow_prep'].get('remove') or {}).get('highpoly')) or {}).items():
                 if isinstance(value, str) and value.startswith(('missing', 'failed')):
                     record['warnings'].append(f'remove paint not applied to the high-poly mesh {name} ({value[:160]})')
@@ -643,8 +663,10 @@ def _run_locked(module_dir, lod, force, source_sha):
                 if lod_levels.is_colour(lod):
                     record['wearable'] = colour_wearable_step(module_dir, work, lod, log)
                     record['warnings'] += [f'wearable: {w}'[:300] for w in record['wearable'].pop('warnings', [])]
-                else:
+                elif active:
                     record['wearable'] = wearable_step(work, lod, edits_file, log)
+                else:
+                    record['wearable'] = {'status': 'kept', 'method': wearable_method(module_dir, lod)}
             except Exception as error:  # noqa: BLE001  the shadow keeps a copy of the default wearable
                 record['wearable'] = {'status': 'failed', 'error': str(error)[:600]}
                 record['warnings'].append(f'wearable re-cut failed, the default wearable is used: {str(error)[:200]}')
@@ -665,7 +687,7 @@ def _run_locked(module_dir, lod, force, source_sha):
         record['step'] = 'align'
         write_json(path, record)
         t = time.monotonic()
-        record['align'] = align_step(work, lod, active or force, log)
+        record['align'] = align_step(work, lod, shadow_mode or force, log)
         record['timings_s']['align'] = round(time.monotonic() - t, 1)
         if record['align']['status'] != 'done':
             record['warnings'].append('body_fit failed (the alignment is fine)')
@@ -756,6 +778,7 @@ def main(argv=None):
         ap.add_argument('--out', required=True, help='the layer output folder (build.py --out), normally <module>/layers')
         ap.add_argument('--cpu', action='store_true', help='build.py --cpu')
         ap.add_argument('--mirror', help='build.py --mirror (default: the saved choice, <module_dir>/mirror_choice.json)')
+        ap.add_argument('--arm-align', dest='arm_align', help="build.py --arm-align (hand: the unit's hand-aligned variant build, user 2026-12-10)")
     try:
         a = ap.parse_args(argv[1:] if build else argv)
     except SystemExit as exc:
@@ -779,6 +802,8 @@ def main(argv=None):
                '--expect-source-sha256', label_edits.file_sha256(label_edits.source_glb(source, a.lod))] + (['--cpu'] if a.cpu else [])
     if mirror:                                                        # the unit's Mirror choice (user 2026-11-29): applied by the layer build
         command += ['--mirror', mirror]
+    if getattr(a, 'arm_align', None):                                 # the hand-aligned variant build (user 2026-12-10): its own pointer
+        command += ['--arm-align', a.arm_align]
     say(f'post-select {a.lod}: layer build from {rel(source)}' + (f' (mirror {mirror})' if mirror else ''))
     return subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL).returncode
 

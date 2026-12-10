@@ -429,8 +429,12 @@ def summary(module_dir: Path) -> dict:
         if 'error' in rec:
             out[lod] = {'error': rec['error']}
             continue
-        out[lod] = {'faces': len(rec.get('faces') or {}), 'marks': len(rec.get('marks') or []), 'updated_at': rec.get('updated_at'),
-                    'source_sha256': rec.get('source_sha256'), 'cuts': len(cut_ops(rec))}
+        entry = {'faces': len(rec.get('faces') or {}), 'marks': len(rec.get('marks') or []), 'updated_at': rec.get('updated_at'),
+                 'source_sha256': rec.get('source_sha256'), 'cuts': len(cut_ops(rec))}
+        ye = rec.get('yellow_edges')
+        if isinstance(ye, dict) and isinstance(ye.get('strength'), (int, float)) and not isinstance(ye.get('strength'), bool):
+            entry['yellow_edges'] = int(round(ye['strength']))
+        out[lod] = entry
     return out
 
 
@@ -525,10 +529,33 @@ def _lips(value: object, n: int) -> list[dict] | None:
     return out or None
 
 
-def save(root: Path, data: object) -> dict:
+def _yellow_edges(value: object, n: int) -> dict | None:
+    """The optional `yellow_edges` record ({strength: 0..100, faces: [int, ...]} of the 3D view's Yellow edges slider); None when absent / 0."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError('yellow_edges must be an object {strength, faces}')
+    strength = value.get('strength')
+    if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0 <= strength <= 100:
+        raise ValueError(f'yellow_edges: bad strength {strength!r} (0..100)')
+    s = int(round(float(strength)))
+    if s <= 0:
+        return None
+    faces = value.get('faces', [])
+    if not isinstance(faces, list) or len(faces) > n:
+        raise ValueError(f'yellow_edges: faces must be a list of at most {n} face indices')
+    seen = set()
+    for i in faces:
+        if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < n:
+            raise ValueError(f'yellow_edges: bad face {i!r} (the GLB has {n} triangles)')
+        seen.add(i)
+    return {'strength': s, 'faces': sorted(seen)}
+
+
+def save(root: Path, data: object, *, _resolved: tuple[dict, dict, Path, str] | None = None, _invalidate: bool = True) -> dict:
     if not isinstance(data, dict):
         raise ValueError('body must be an object')
-    info, unit, module_dir, lod = _unit(root, data, fresh=True)
+    info, unit, module_dir, lod = _resolved if _resolved is not None else _unit(root, data, fresh=True)
     if data.get('job') != unit['job']:
         raise guard.JobMismatch(f'{unit["race"]}/{unit["module"]}: the conversion changed ({data.get("job")!r} displayed, {unit["job"]!r} now); reload')
     if info.get('locked'):
@@ -561,6 +588,18 @@ def save(root: Path, data: object) -> dict:
     faces = _faces(data.get('faces', {}), n, roles + [REMOVE])        # (`remove`: always paintable, never one of the file's `roles`)
     marks = _marks(data.get('marks', []), n)
     lips = _lips(data.get('lips'), n)
+    if 'yellow_edges' in data:
+        yellow_edges = _yellow_edges(data.get('yellow_edges'), n)
+    elif isinstance(prior, dict) and 'error' not in prior and prior.get('source_sha256') == sha256_of(glb) and isinstance(prior.get('yellow_edges'), dict):
+        # an external writer (label review, studs, etc.) that does not know about yellow_edges preserves the slider record for faces still tertiary
+        prev_ye = prior['yellow_edges']
+        kept = [i for i in (prev_ye.get('faces') or []) if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < n and faces.get(str(i)) == 'tertiary']
+        try:
+            yellow_edges = _yellow_edges({'strength': prev_ye.get('strength'), 'faces': kept}, n)
+        except ValueError:
+            yellow_edges = None
+    else:
+        yellow_edges = None
     target = edits_path(module_dir, lod)
     with _LOCK:
         sha = sha256_of(glb)
@@ -580,6 +619,8 @@ def save(root: Path, data: object) -> dict:
                'marks': marks, 'updated_at': stamp, 'face_index': FACE_INDEX}
         if lips:
             rec['lips'] = lips
+        if yellow_edges:
+            rec['yellow_edges'] = yellow_edges
         if cut_record:
             rec.update(schema=SCHEMA_CUTS, source_face_count=n0, cuts=cut_record)
         if old is not None:
@@ -592,6 +633,8 @@ def save(root: Path, data: object) -> dict:
                 k += 1
             guard.write_atomic(dest, old)
         guard.write_atomic(target, (json.dumps(rec, indent=1) + '\n').encode())
-    catalog.invalidate()
-    return {'ok': True, 'updated_at': stamp, 'faces': len(faces), 'marks': len(marks), 'lips': len(lips or []), 'source_sha256': sha,
+    if _invalidate:
+        catalog.invalidate()
+    return {'ok': True, 'updated_at': stamp, 'faces': len(faces), 'marks': len(marks), 'lips': len(lips or []),
+            'yellow_edges': yellow_edges['strength'] if yellow_edges else 0, 'source_sha256': sha,
             'cuts': len(ops), 'face_count': n, 'path': target.relative_to(root).as_posix()}

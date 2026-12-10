@@ -685,13 +685,62 @@ def face_normals(v, f):
     return n / np.maximum(2 * area[:, None], 1e-20), area
 
 
+def signed_dihedrals(v, f, a, b, normals=None):
+    """Signed dihedral fold angle (degrees, + convex / - concave) per manifold face pair (a, b)."""
+    if normals is None:
+        normals = face_normals(v, f)[0]
+    if not len(a):
+        return np.zeros(0, float)
+    cent = v[f].mean(1)
+    fold = np.degrees(np.arccos(np.clip((normals[a] * normals[b]).sum(1), -1.0, 1.0)))
+    convex = (normals[a] * (cent[b] - cent[a])).sum(1) < 0
+    return np.where(convex, fold, -fold)
+
+
+def signed_edge_weights(signed_deg, flat_deg=18.0, concave_deg=22.0, convex_deg=65.0, convex_floor=0.45, min_w=0.02):
+    """Crease-aware edge weights for MRF / Potts smoothing (Phase 1):
+    * Flat edges (|s| <= flat_deg): weight 1.0 (strongly smooth flat panels).
+    * Concave creases (s < -flat_deg): drops exponentially to `min_w` (colour boundaries snap cleanly into grooves).
+    * Convex folds (s > flat_deg): stays strong down to `convex_floor` so outer-layer lips / cuff rims inherit the
+      outer layer's role instead of the inner layer across the concave groove.
+    """
+    s = np.asarray(signed_deg, float)
+    w = np.ones_like(s)
+    conc = s < -flat_deg
+    if conc.any():
+        excess = (-s[conc] - flat_deg) / max(concave_deg, 1e-6)
+        w[conc] = np.maximum(min_w, np.exp(-(excess ** 2)))
+    conv = s > flat_deg
+    if conv.any():
+        excess = (s[conv] - flat_deg) / max(convex_deg, 1e-6)
+        w[conv] = convex_floor + (1.0 - convex_floor) * np.exp(-(excess ** 2))
+    return w
+
+
+def anchor_part_mask(parts, part_names, anchor_parts=('head.x', 'hand.l', 'foot.l')):
+    """Per-face bool mask: True where achromatic white-anchor classification is geometrically plausible."""
+    if parts is None or part_names is None:
+        return None
+    allowed_ids = {i for i, n in enumerate(part_names) if str(n) in anchor_parts or str(n).startswith(('head.', 'neck.'))}
+    return np.isin(np.asarray(parts), list(allowed_ids))
+
+
 def resolve_faces(v, f, sample_owner, sample_role, sample_weight, prior, symmetric, off_body=None,
-                  garments=2, default_garment=None):
+                  garments=2, default_garment=None, crease_mode='unsigned', lip_weight=0.0,
+                  bleed_pairs=None, bleed_penalty=0.6):
     """Combine weighted texture votes, module prior, mirror face and crease-aware neighbours.
 
     Classes: 0 base, 1..`garments` the palette's garment colours; `sample_role` == garments + 1 means no
     usable colour. `off_body` (0..1 per face, off_body_excess) takes score away from the base role: a face
     clearly outside the base body cannot be bare skin, whatever baked texture says.
+
+    Phase 1 extensions (defaults keep exact legacy behaviour):
+    * `crease_mode='signed'`: uses signed-dihedral edge weights (`signed_edge_weights`) so boundaries snap to
+      concave grooves while staying smooth over flat panels and convex rims.
+    * `lip_weight > 0`: adds a directional lip potential — a face meeting role Y across a convex fold (>= 20 deg)
+      and its own role across a concave groove (<= -15 deg) receives a boost toward Y.
+    * `bleed_pairs`: list of `(mid, a, b)` class triples from `Palette.bleed_pairs()` whose RGB midpoint falls on
+      `mid`. A face labelled `mid` bordering BOTH `a` and `b` with <= 1 `mid` neighbour loses `bleed_penalty` on `mid`.
 
     The module prior says only "garment" for a face with no evidence, not which one; the garment classes
     then tie and `default_garment` decides (a tiny score bonus, so it only matters for exact ties - faces
@@ -720,7 +769,31 @@ def resolve_faces(v, f, sample_owner, sample_role, sample_weight, prior, symmetr
         prior_score[:, default_garment] += TIE_BONUS
 
     a, b = face_adjacency(f)
-    w = np.maximum(np.clip((normals[a] * normals[b]).sum(1), 0, 1), .02) ** 8
+    s_deg = signed_dihedrals(v, f, a, b, normals) if (crease_mode == 'signed' or lip_weight > 0) else None
+    if crease_mode == 'signed':
+        w = signed_edge_weights(s_deg)
+    else:
+        w = np.maximum(np.clip((normals[a] * normals[b]).sum(1), 0, 1), .02) ** 8
+    # Precompute geometric lip-strip indicators (purely geometric, so iterations never oscillate when part of a strip flips):
+    # a face is on a lip strip when it lies within 2 flat hops (|s| < 25 deg) of a concave groove (s <= -15 deg) AND
+    # within 1 flat hop of a convex edge (s >= 20 deg).
+    lip_flat_a = lip_flat_b = lip_conv_a = lip_conv_b = lip_has_conc = None
+    if lip_weight > 0 and s_deg is not None and len(a):
+        flat_geo = np.abs(s_deg) < 25.0
+        lip_flat_a, lip_flat_b = a[flat_geo], b[flat_geo]
+        lip_has_conc = np.zeros(n_faces, bool)
+        conc_geo = s_deg <= -15.0
+        lip_has_conc[a[conc_geo]] = True
+        lip_has_conc[b[conc_geo]] = True
+        for _hop in range(2):
+            if not len(lip_flat_a) or not lip_has_conc.any():
+                break
+            grow = lip_has_conc.copy()
+            grow[lip_flat_a[lip_has_conc[lip_flat_b]]] = True
+            grow[lip_flat_b[lip_has_conc[lip_flat_a]]] = True
+            lip_has_conc = grow
+        conv_geo = s_deg >= 20.0
+        lip_conv_a, lip_conv_b = a[conv_geo], b[conv_geo]
     mirror, mirror_ok = None, np.zeros(n_faces, bool)
     if symmetric:
         from mathutils import Vector
@@ -740,6 +813,32 @@ def resolve_faces(v, f, sample_owner, sample_role, sample_weight, prior, symmetr
             np.add.at(nb, (a, labels[b]), w)
             np.add.at(nb, (b, labels[a]), w)
             score += NEIGHBOUR_WEIGHT * nb
+            if lip_weight > 0 and lip_has_conc is not None and lip_has_conc.any() and len(lip_conv_a):
+                lip_nb = np.zeros((n_faces, classes))
+                for src_f, dst_f in ((lip_conv_a, lip_conv_b), (lip_conv_b, lip_conv_a)):
+                    ok_l = lip_has_conc[src_f] & (~lip_has_conc[dst_f]) & (labels[dst_f] != 0)
+                    if ok_l.any():
+                        np.add.at(lip_nb, (src_f[ok_l], labels[dst_f[ok_l]]), 1.0)
+                if len(lip_flat_a):
+                    lip_prop = lip_nb.copy()
+                    m_a = lip_has_conc[lip_flat_a] & (lip_nb[lip_flat_a].sum(1) == 0) & (lip_nb[lip_flat_b].sum(1) > 0)
+                    m_b = lip_has_conc[lip_flat_b] & (lip_nb[lip_flat_b].sum(1) == 0) & (lip_nb[lip_flat_a].sum(1) > 0)
+                    if m_a.any():
+                        lip_prop[lip_flat_a[m_a]] += lip_nb[lip_flat_b[m_a]]
+                    if m_b.any():
+                        lip_prop[lip_flat_b[m_b]] += lip_nb[lip_flat_a[m_b]]
+                    lip_nb = lip_prop
+                score += lip_weight * np.minimum(lip_nb, 1.0)
+            if bleed_pairs and len(a):
+                # RGB bleed veto: a thin sliver of role `mid` sitting right between roles `r1` and `r2`
+                adj_cnt = np.zeros((n_faces, classes), np.int32)
+                np.add.at(adj_cnt, (a, labels[b]), 1)
+                np.add.at(adj_cnt, (b, labels[a]), 1)
+                for mid, r1, r2 in bleed_pairs:
+                    if mid < classes and r1 < classes and r2 < classes:
+                        suspect = (labels == mid) & (adj_cnt[:, r1] > 0) & (adj_cnt[:, r2] > 0) & (adj_cnt[:, mid] <= 1)
+                        if suspect.any():
+                            score[suspect, mid] -= bleed_penalty
             if symmetric:
                 idx = np.flatnonzero(mirror_ok)
                 score[idx, labels[mirror[idx]]] += MIRROR_WEIGHT * (1 - conf[idx]) * conf[mirror[idx]]

@@ -70,6 +70,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import png_check  # noqa: E402  the one technical view validator (shared with the preview app; finding 15)
 MONSTERS_ENV = 'IMAGETO3D_MONSTERS'   # as tools/preview/monsters.py: the monster pipeline root (tests use a temp one)
 LAUNCHERS = ('imageto3d', 'monsters')
+IMAGE_BACKENDS = ('codex', 'gemini')
+GEMINI_CAPACITY_BACKOFF = 60    # seconds; short cooldown on transient Gemini HTTP 503 capacity errors
+GEMINI_QUOTA_BACKOFF = 900      # seconds; pause on Gemini 429 / RESOURCE_EXHAUSTED / quota limits
+GEMINI_STAGGER_S = 6.0          # seconds between launching concurrent Gemini jobs to avoid burst 503s
 BATCH = ROOT / '.codex_jobs' / '_batch'
 TASKS, STATUS, EVENTS = BATCH / 'tasks', BATCH / 'status', BATCH / 'events.log'
 PAUSE = BATCH / 'PAUSE'   # written by tools/pipeline_supervisor.py while the screen is on: start nothing new
@@ -499,27 +503,60 @@ def check_base(base, out):
     return str(frozen) if frozen and frozen.is_file() else base
 
 
+def read_parallel(fallback):
+    """Active parallel job cap: .codex_jobs/_app/settings.json `view_parallel` (1..16), else CLI `--parallel` fallback."""
+    try:
+        data = json.loads((ROOT / '.codex_jobs' / '_app' / 'settings.json').read_text(encoding='utf-8-sig'))
+        val = data.get('view_parallel') if isinstance(data, dict) else None
+        if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 16:
+            return val
+    except (OSError, ValueError):
+        pass
+    return fallback
+
+
+def read_image_backend(override=None):
+    """Active image-generation backend ('codex' | 'gemini'): CLI override > $VIEW_IMAGE_BACKEND > .codex_jobs/_app/settings.json > 'codex'."""
+    for raw in (override, os.environ.get('VIEW_IMAGE_BACKEND')):
+        if isinstance(raw, str) and raw in IMAGE_BACKENDS:
+            return raw
+    try:
+        data = json.loads((ROOT / '.codex_jobs' / '_app' / 'settings.json').read_text(encoding='utf-8-sig'))
+        val = data.get('image_backend') if isinstance(data, dict) else None
+        if isinstance(val, str) and val in IMAGE_BACKENDS:
+            return val
+    except (OSError, ValueError):
+        pass
+    return 'codex'
+
+
 def limit_reset(log, now=None):
-    """Epoch to resume at when the job stopped on a usage limit, else None. The daily imagegen limit carries
-    `resets_at`; the account limit ("You've hit your usage limit ... try again at Nov 2nd, 2026 7:21 AM") is probed
-    again after ACCOUNT_LIMIT_PROBE at the latest, because it has been lifted early before (user, 2026-10-26)."""
+    """Epoch to resume at when the job stopped on a usage limit or server capacity error, else None. The daily Codex imagegen
+    limit carries `resets_at`; the Codex account limit ("You've hit your usage limit ... try again at ...") is probed again
+    after ACCOUNT_LIMIT_PROBE at the latest; Gemini / Antigravity 503 capacity and 429 quota errors back off cleanly too."""
     if not log.exists():
         return None
     text = log.read_text(errors='replace')
     found = re.findall(r'usage_limit_reached.*?resets_at\\?":\s*(\d+)', text)
     if found:
         return int(found[-1])
-    if 'hit your usage limit' not in text:
-        return None
-    probe = (now or time.time()) + ACCOUNT_LIMIT_PROBE
-    for month, day, year, clock in reversed(re.findall(
-            r'try again at ([A-Z][a-z]{2})[a-z]* (\d{1,2})(?:st|nd|rd|th)?, (\d{4}),? (\d{1,2}:\d{2} ?[AP]M)', text)):
-        try:
-            at = datetime.strptime(f'{month} {day} {year} {clock.replace(" ", "")}', '%b %d %Y %I:%M%p').timestamp()
-        except ValueError:
-            continue
-        return int(min(at, probe))
-    return int(probe)
+    base_now = now or time.time()
+    if 'hit your usage limit' in text:
+        probe = base_now + ACCOUNT_LIMIT_PROBE
+        for month, day, year, clock in reversed(re.findall(
+                r'try again at ([A-Z][a-z]{2})[a-z]* (\d{1,2})(?:st|nd|rd|th)?, (\d{4}),? (\d{1,2}:\d{2} ?[AP]M)', text)):
+            try:
+                at = datetime.strptime(f'{month} {day} {year} {clock.replace(" ", "")}', '%b %d %Y %I:%M%p').timestamp()
+            except ValueError:
+                continue
+            return int(min(at, probe))
+        return int(probe)
+    low = text.lower()
+    if 'no capacity available' in low or 'http 503 unavailable' in low or '503 unavailable' in low:
+        return int(base_now + GEMINI_CAPACITY_BACKOFF)
+    if 'resource_exhausted' in low or 'quota exceeded' in low or 'http 429' in low or 'five hour limit' in low:
+        return int(base_now + GEMINI_QUOTA_BACKOFF)
+    return None
 
 
 def gate_open(gate, cache):
@@ -766,16 +803,17 @@ def acquire_instance_lock():
 
 
 def launcher_alive(job):
-    """True when a launcher process for `job` still runs (its command line names codex_imagegen.sh and the job)."""
+    """True when a launcher process for `job` still runs (its command line names codex_imagegen.sh / agy_imagegen and the job)."""
     if os.name != 'nt':
-        return subprocess.run(['pgrep', '-f', f'codex_imagegen.sh {job} '], capture_output=True).returncode == 0
+        return subprocess.run(['pgrep', '-f', f'(codex_imagegen\\.sh|agy_imagegen\\.sh|agy_imagegen_helper\\.py) .* {job} '],
+                              capture_output=True).returncode == 0
     try:
         import psutil
     except ImportError:
         return False
     for proc in psutil.process_iter(['cmdline']):
         line = ' '.join(proc.info['cmdline'] or ()).replace('\\', '/')
-        if 'codex_imagegen.sh' in line and f' {job} ' in f'{line} ':
+        if ('codex_imagegen.sh' in line or 'agy_imagegen.sh' in line or 'agy_imagegen_helper.py' in line) and f' {job} ' in f'{line} ':
             return True
     return False
 
@@ -854,9 +892,12 @@ def _run_loop(args):
             reset = limit_reset(jobdir / 'log.txt')
             status['jobs'][-1]['exit'] = exit_code
             if missing and reset:
-                pause_until = max(pause_until, reset + 120)
+                used_backend = status['jobs'][-1].get('backend') or 'codex'
+                pad = 0 if used_backend == 'gemini' else 120
+                pause_until = max(pause_until, reset + pad)
                 status['state'] = 'pending'
-                emit(f'LIMIT {name}: Codex usage limit, paused until '
+                label = 'Gemini/Antigravity capacity/limit' if used_backend == 'gemini' else 'Codex usage limit'
+                emit(f'LIMIT {name}: {label}, paused until '
                      f'{datetime.fromtimestamp(pause_until):%Y-%m-%d %H:%M}')
             elif missing:
                 status['attempts'] += 1
@@ -906,11 +947,17 @@ def _run_loop(args):
             low_disk = True
         elif time.time() >= pause_until:
             low_disk = False
-            for task in pending[:max(0, args.parallel - len(running))]:
+            backend = read_image_backend(getattr(args, 'backend', None))
+            parallel = read_parallel(args.parallel)
+            batch_to_launch = pending[:max(0, parallel - len(running))]
+            launched_gemini = 0
+            for task in batch_to_launch:
+                if backend == 'gemini' and launched_gemini > 0:
+                    time.sleep(GEMINI_STAGGER_S)
                 status = statuses[task['name']]
                 try:
                     root = launcher_root(task)
-                    if task.get('launcher', 'imageto3d') != 'imageto3d' and not (root / 'tools' / 'codex_imagegen.sh').is_file():
+                    if backend == 'codex' and task.get('launcher', 'imageto3d') != 'imageto3d' and not (root / 'tools' / 'codex_imagegen.sh').is_file():
                         raise ValueError(f'launcher script missing: {root / "tools" / "codex_imagegen.sh"}')
                 except ValueError as exc:   # a misspelt launcher or a missing monster root must not crash the runner
                     status['state'] = 'failed'
@@ -942,7 +989,7 @@ def _run_loop(args):
                 # reservation BEFORE the spawn: a runner stopped in between is reconciled at its next start (finding 10)
                 started = datetime.now().isoformat(timespec='seconds')
                 status.update(state='launching', job=job, started=started)
-                status['jobs'].append({'job': job, 'started': started})
+                status['jobs'].append({'job': job, 'started': started, 'backend': backend})
                 save(STATUS / f'{task["name"]}.json', status)
                 withdrawn = launch_withdrawn(task)   # the descriptor and its guard, read again right before the spawn (finding 10)
                 if withdrawn:
@@ -958,11 +1005,16 @@ def _run_loop(args):
                     emit(f'{"CANCELLED" if state == "cancelled" else "CHANGED"} {task["name"]}: {reason}; {job} not launched')
                     continue
                 try:
+                    if backend == 'gemini':
+                        cmd = [sys.executable, '-X', 'utf8', str(ROOT / 'tools/agy_imagegen_helper.py'), 'run',
+                               '--workdir', str(root), job, str(prompt_file), *(fix(r) for r in task['refs'])]
+                        env = {**os.environ, 'AGY_TIMEOUT': '5400', 'AGY_WORKDIR': str(root), 'AGY_PYTHON': sys.executable}
+                    else:
+                        cmd = [*SHELL, str(root / 'tools/codex_imagegen.sh'), job, str(prompt_file),
+                               *(fix(r) for r in task['refs'])]
+                        env = {**os.environ, 'CODEX_TIMEOUT': '5400'}
                     procs[task['name']] = subprocess.Popen(
-                        [*SHELL, str(root / 'tools/codex_imagegen.sh'), job, str(prompt_file),
-                         *(fix(r) for r in task['refs'])],
-                        cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        env={**os.environ, 'CODEX_TIMEOUT': '5400'})
+                        cmd, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
                 except OSError as exc:   # nothing was started: back to pending, the reservation is dropped
                     status['jobs'].pop()
                     status['state'] = 'pending'
@@ -975,7 +1027,9 @@ def _run_loop(args):
                 status.pop('job', None)
                 status.pop('started', None)
                 save(STATUS / f'{task["name"]}.json', status)
-                emit(f'START {job}')
+                emit(f'START {job}' + (f' [{backend}]' if backend != 'codex' else ''))
+                if backend == 'gemini':
+                    launched_gemini += 1
         time.sleep(10)
 
 
@@ -1012,6 +1066,7 @@ def main():
     concepts.add_argument('--priority', type=int, default=5)
     runner = sub.add_parser('run')
     runner.add_argument('--parallel', type=int, default=4)
+    runner.add_argument('--backend', choices=IMAGE_BACKENDS, default=None, help='override settings.json image_backend (codex | gemini)')
     runner.add_argument('--exit-when-idle', action='store_true')
     sub.add_parser('status')
     args = parser.parse_args()

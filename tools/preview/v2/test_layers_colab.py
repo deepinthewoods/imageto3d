@@ -80,6 +80,18 @@ class LayersColabTests(Phase3Case):
         return json.loads(orchestrator.paths_of(task)['spec'].read_text())
 
     # -------------------------------------------------------------------------------------------------------------- tests
+    def test_a_hand_aligned_variant_task_goes_to_colab_with_its_option(self):
+        """The hand-aligned variant build (user 2026-12-10, `args.arm_align`) is a layers task like any other: the Colab command carries
+        --arm-align, a normal task's command is what it was."""
+        args = {'module_dir': str(self.root / 'models/s/j1/human_male/outfit'), 'lod': '0p2'}
+        me = types.SimpleNamespace(root=self.root)
+        plain = orchestrator.Orchestrator.colab_argv(me, {'lane': 'layers', 'args': args})
+        hand = orchestrator.Orchestrator.colab_argv(me, {'lane': 'layers', 'args': args | {'arm_align': 'hand'}})
+        self.assertNotIn('--arm-align', plain)
+        self.assertEqual(hand, plain + ['--arm-align', 'hand'])
+        local = orchestrator.Orchestrator.default_argv(me, {'lane': 'layers', 'args': args | {'arm_align': 'hand'}})
+        self.assertEqual(local[-2:], ['--arm-align', 'hand'])
+
     def test_the_settings_are_validated_and_default_to_local(self):
         loaded = app_settings.load(self.root)
         self.assertEqual((loaded['layer_location'], loaded['colab_layer_instances']), ('local', 4))

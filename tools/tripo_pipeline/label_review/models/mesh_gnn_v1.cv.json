@@ -1,0 +1,115 @@
+{
+  "units": 536,
+  "faces": 1334113,
+  "orig_errors": 26401,
+  "temperature": 1.0942,
+  "suspect_auc": 0.93,
+  "suspect_recall": {
+    "top_2pct": 0.4454,
+    "top_5pct": 0.7201,
+    "top_10pct": 0.842,
+    "top_15pct": 0.8711,
+    "top_20pct": 0.891
+  },
+  "recommended_auto_threshold": 0.85,
+  "thresholds": {
+    "0.50": {
+      "changed": 32315,
+      "fixed": 16286,
+      "broken": 15493,
+      "wrong_role": 536,
+      "precision": 0.504,
+      "recall": 0.6169,
+      "net_error_reduction": 0.03
+    },
+    "0.65": {
+      "changed": 25590,
+      "fixed": 14557,
+      "broken": 10688,
+      "wrong_role": 345,
+      "precision": 0.5689,
+      "recall": 0.5514,
+      "net_error_reduction": 0.1465
+    },
+    "0.75": {
+      "changed": 20911,
+      "fixed": 12860,
+      "broken": 7855,
+      "wrong_role": 196,
+      "precision": 0.615,
+      "recall": 0.4871,
+      "net_error_reduction": 0.1896
+    },
+    "0.80": {
+      "changed": 18239,
+      "fixed": 11636,
+      "broken": 6476,
+      "wrong_role": 127,
+      "precision": 0.638,
+      "recall": 0.4407,
+      "net_error_reduction": 0.1954
+    },
+    "0.85": {
+      "changed": 14918,
+      "fixed": 9916,
+      "broken": 4924,
+      "wrong_role": 78,
+      "precision": 0.6647,
+      "recall": 0.3756,
+      "net_error_reduction": 0.1891
+    },
+    "0.90": {
+      "changed": 10465,
+      "fixed": 7230,
+      "broken": 3202,
+      "wrong_role": 33,
+      "precision": 0.6909,
+      "recall": 0.2739,
+      "net_error_reduction": 0.1526
+    },
+    "0.93": {
+      "changed": 6780,
+      "fixed": 4667,
+      "broken": 2100,
+      "wrong_role": 13,
+      "precision": 0.6883,
+      "recall": 0.1768,
+      "net_error_reduction": 0.0972
+    },
+    "0.95": {
+      "changed": 4007,
+      "fixed": 2622,
+      "broken": 1380,
+      "wrong_role": 5,
+      "precision": 0.6544,
+      "recall": 0.0993,
+      "net_error_reduction": 0.047
+    }
+  },
+  "by_module_at_auto": {
+    "outfit": {
+      "orig_err": 13097,
+      "changed": 5521,
+      "fixed": 3960,
+      "broken": 1529,
+      "precision": 0.7173,
+      "net_error_reduction": 0.1856
+    },
+    "body_armor": {
+      "orig_err": 11451,
+      "changed": 7339,
+      "fixed": 5323,
+      "broken": 1990,
+      "precision": 0.7253,
+      "net_error_reduction": 0.2911
+    },
+    "right_gauntlet_boot": {
+      "orig_err": 1853,
+      "changed": 2058,
+      "fixed": 633,
+      "broken": 1405,
+      "precision": 0.3076,
+      "net_error_reduction": -0.4166
+    }
+  }
+}

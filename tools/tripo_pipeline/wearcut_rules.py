@@ -50,7 +50,7 @@ def part_tables(names, module):
         elif module == 'right_gauntlet_boot':
             if n in ('forearm_stretch.r', 'hand.r', 'leg_stretch.r', 'foot.r'):
                 cost[i] = 0.
-            elif n == 'thigh_stretch.r':
+            elif n in ('thigh_stretch.r', 'arm_stretch.r'):
                 cost[i] = .6
             elif n.endswith('.l'):
                 cost[i] = 3.        # the left limb is discarded: the left piece is the reflection of the right one

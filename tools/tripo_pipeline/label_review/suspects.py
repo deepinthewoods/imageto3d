@@ -342,6 +342,64 @@ def make_patches(lod: C.Lod, lab: np.ndarray, p: np.ndarray, aux: dict, thr: flo
     return out
 
 
+def make_micro_patches(lod: C.Lod, lab: np.ndarray, p: np.ndarray, aux: dict, thr: float,
+                       crease_deg: float = 20.0, cap: int = 8, probs: np.ndarray | None = None,
+                       roles_vocab: list[str] | None = None) -> list[dict]:
+    """Phase-3 crease-respecting atomic micro-patches (eliminates mixed 40-face blobs):
+    Joins suspect faces ONLY across manifold edges smoother than `crease_deg`, with the same current
+    role and same top candidate role, capped at `cap` faces per patch."""
+    cand = (p >= thr) | aux.get('lips_changed', np.zeros(lod.n, bool))
+    n = lod.n
+    if probs is not None and roles_vocab is not None:
+        # Top candidate role != current role from GNN probabilities
+        ri_map = {r: k for k, r in enumerate(roles_vocab)}
+        fc = np.empty(n, dtype=object)
+        for i in range(n):
+            pr = probs[i].copy()
+            ci = ri_map.get(str(lab[i]))
+            if ci is not None and ci < len(pr):
+                pr[ci] = -1.0
+            fc[i] = str(roles_vocab[int(np.argmax(pr))])
+    else:
+        fc = face_candidates(lod, lab, aux)
+    par = np.arange(n)
+
+    def find(x):
+        while par[x] != x:
+            par[x] = par[par[x]]
+            x = par[x]
+        return x
+
+    for (a, b), s in zip(lod.P, lod.S):
+        if cand[a] and cand[b] and lab[a] == lab[b] and fc[a] == fc[b] and abs(s) < crease_deg:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                par[ra] = rb
+    groups = defaultdict(list)
+    for i in np.flatnonzero(cand):
+        groups[find(i)].append(int(i))
+    pieces = []
+    for fs in groups.values():
+        pieces += split_group(fs, p, lod, lab, cap) if len(fs) > cap else [fs]
+    tot_area = float(lod.area.sum()) or 1.0
+    out = []
+    for fs in pieces:
+        d = describe(fs, lod, lab, p, aux, tot_area)
+        if probs is not None and roles_vocab is not None:
+            mean_pr = probs[fs].mean(axis=0)
+            ranked = sorted(
+                ((roles_vocab[k], float(mean_pr[k])) for k in range(len(roles_vocab)) if roles_vocab[k] != d['role']),
+                key=lambda kv: -kv[1],
+            )
+            d['candidates'] = [r for r, _ in ranked[:3]]
+            d['gnn_probs'] = {roles_vocab[k]: round(float(mean_pr[k]), 3) for k in range(len(roles_vocab))}
+        out.append(d)
+    out.sort(key=lambda d: (-d['expected'], -d['score_max']))
+    for k, d in enumerate(out):
+        d['patch'] = k + 1
+    return out
+
+
 def face_candidates(lod, lab, aux):
     """Per face the role it would most likely become: lip proposal, else tooth surroundings, else the other role with the longest
     shared edge, else the best other texture vote. Patches only join faces with the same candidate."""

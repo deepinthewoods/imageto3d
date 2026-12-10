@@ -45,7 +45,9 @@ unit and cached in Drive).
    rclone + a venv with numpy 2.2.5 / scipy 1.15.3 / Pillow, no Blender) claims jobs in N slots, extracts the job's code snapshot to
    `/content/l3d/code/<hash>/imageto3d/`, puts the inputs into a private module folder `/content/l3d/jobs/<lid>/m/<set>/<job>/<race>/<module>/`
    (the last four path parts are the build's identity) and runs `layers_runner.py` = `tools/layers/build.py module <dir> --lod .. --out .. --cpu
-   [--expect-source-sha256] [--mirror]` from the snapshot. It publishes `queue/done/<lid>/{result.tgz, result.json, run.log}`, DONE last.
+   [--expect-source-sha256] [--mirror] [--arm-align]` from the snapshot (`--arm-align hand`, user 2026-12-10: the hand-aligned variant build of an
+   outfit unit; the job's spec and `job.json` carry `arm_align` only then, its fingerprint gives it its own `lid`, and the client publishes
+   it under its own pointer `current_<lod>__hand.json`). It publishes `queue/done/<lid>/{result.tgz, result.json, run.log}`, DONE last.
    `result.tgz` = `verdict.json` (the builder's verdict, timings, host) + `build/<build_id>/` (slot GLBs + JSONs, `scenes/`, `build.json`).
 
 `lid` = `<set>__<job>__<race>__<module>__<lod>__<fingerprint[:12]>__r<attempt>`.

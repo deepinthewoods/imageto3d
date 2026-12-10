@@ -332,8 +332,8 @@
   },
   "colour_lod": {
     "enabled": true,
-    "levels": ["0p8c", "0p4c", "0p2c", "0p1c"],
-    "note": "user decision 2026-11-29: every NEW conversion also makes the colour-guided levels (colour_lod.py) right after the reduction, where the reduction runs (this PC, or the Colab CPU runner; convert_job.py makes whatever is missing once when it finishes the module). Never fails or holds a conversion; recorded in .tripo-job.json module_conversion.<race>/<module>.colour_lod. enabled false (or convert_job.py --no-colour-lod) switches it off; levels = which colour levels are made. Older modules are not backfilled: the 3D tab's Colour LODs button makes theirs."
+    "levels": ["0p4c"],
+    "note": "user decision 2026-12-06 (supersedes 2026-11-29 4-level sections mode): every NEW conversion makes the smooth attr-QEM + Stage-2 cleanup LOD at 0.4% (0p4c, default) right after the reduction, where the reduction runs (this PC, or the Colab CPU runner; convert_job.py makes whatever is missing once when it finishes the module). Extra percentages (0.8C / 0.2C / 0.1C) or rebuilds are requested on demand from the 3D dialog's Request LODs button (lane colour_lod). Never fails or holds a conversion; recorded in .tripo-job.json module_conversion.<race>/<module>.colour_lod. enabled false (or convert_job.py --no-colour-lod) switches it off; levels = which colour levels are made."
   },
   "offload": {
     "enabled": true,

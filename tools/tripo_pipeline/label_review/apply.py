@@ -187,10 +187,61 @@ def build(review_dir: Path, decisions: Path | None, app: str = APP, mark_below: 
     return body, record
 
 
+def build_v2(work_dir: Path, app: str = APP, force: bool = False) -> tuple[dict, dict]:
+    """Build (POST body, applied_v2.json record) from Phase-3 `decisions_v2.json`, checking GLB hash,
+    job, lock, and preserving every face the user edited."""
+    work_dir = Path(work_dir)
+    dpath = work_dir / 'decisions_v2.json'
+    if not dpath.is_file():
+        raise SystemExit(f'{dpath}: missing decisions_v2.json (run agent_tool.py finalize first)')
+    dec = json.loads(dpath.read_text(encoding='utf-8-sig'))
+    sj = {'set': dec['set'], 'job': dec['job'], 'race': dec['race'], 'module': dec['module'], 'lod': dec['lod']}
+    cur = app_edits(sj, app)
+    problems = []
+    if cur.get('source_sha256') != dec.get('source_sha256'):
+        problems.append('the GLB changed since agent_tool init')
+    if cur.get('faces') != dec.get('face_count'):
+        problems.append(f"face count {cur.get('faces')} != {dec.get('face_count')}")
+    if cur.get('job') != dec.get('job'):
+        problems.append(f"job changed ({cur.get('job')} != {dec.get('job')})")
+    if cur.get('locked'):
+        problems.append('the set is approved (locked)')
+    if problems:
+        raise SystemExit('refusing: ' + '; '.join(problems))
+    rec = cur.get('edits') if isinstance(cur.get('edits'), dict) and 'error' not in cur.get('edits') else None
+    user_faces = {int(k): v for k, v in ((rec or {}).get('faces') or {}).items()}
+    allowed = set(cur.get('roles') or [])
+    merged = {str(k): v for k, v in user_faces.items()}
+    added = 0
+    for k, role in (dec.get('faces') or {}).items():
+        fi = int(k)
+        if fi in user_faces:
+            continue
+        if role not in allowed:
+            raise SystemExit(f'refusing: role {role!r} is not assignable here (roles: {sorted(allowed)})')
+        merged[str(fi)] = role
+        added += 1
+    now = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+    body = {
+        'id': f"set:{dec['set']}", 'race': dec['race'], 'module': dec['module'], 'lod': dec['lod'], 'job': dec['job'],
+        'source_sha256': cur['source_sha256'], 'base_updated_at': (rec or {}).get('updated_at'),
+        'face_count': cur['faces'], 'faces': merged, 'marks': sorted(int(i) for i in (rec or {}).get('marks') or []),
+    }
+    if (rec or {}).get('lips'):
+        body['lips'] = rec['lips']
+    record = {
+        'schema': 2, 'work_dir': str(work_dir), 'decisions': str(dpath), 'at': now, 'posted': False,
+        'user_edited_faces': len(user_faces), 'agent_faces_added': added, 'faces_in_edits': len(merged),
+        'gnn_applied': len(dec.get('gnn_applied') or []), 'gnn_reverted': len(dec.get('gnn_reverted') or []),
+    }
+    return body, record
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('review_dir')
     ap.add_argument('--decisions')
+    ap.add_argument('--v2', action='store_true', help='apply Phase-3 decisions_v2.json from an agent_tool work dir')
     ap.add_argument('--apply', action='store_true', help='POST to the app (default: dry run)')
     ap.add_argument('--mark-below', type=float, default=0.5, help='mark agent-changed faces with confidence below this (0 = none)')
     ap.add_argument('--force', action='store_true', help='apply without decisions / again')
@@ -198,6 +249,16 @@ def main(argv=None):
     ap.add_argument('--app', default=APP)
     a = ap.parse_args(argv)
     rd = Path(a.review_dir).resolve()
+    if a.v2:
+        body, record = build_v2(rd, a.app, a.force)
+        if a.apply:
+            record['response'] = post_edits(body, a.app)
+            record['posted'] = True
+        (rd / ('applied_v2.json' if a.apply else 'applied_v2_dry_run.json')).write_text(json.dumps(record, indent=1), encoding='utf-8')
+        print(json.dumps(record, indent=1))
+        if not a.apply:
+            print('dry run: nothing posted (use --apply)')
+        return
     body, record = build(rd, a.decisions, a.app, a.mark_below, a.force, a.mark_partial)
     if a.apply:
         record['response'] = post_edits(body, a.app)

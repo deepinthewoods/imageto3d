@@ -981,6 +981,24 @@ class LodMismatchTests(LaneCase):
             self.assertEqual(argv[argv.index('--units') + 1], 'human_male/right_gauntlet_boot:0p2')
         self.assertIn('--resume', second)
 
+    def test_use_claude_false_passes_no_claude_flag_and_omitted_uses_v2_claude(self):
+        self.full_set('s', 'j1', modules=self.MODULES)
+        status, body = self.post('/api/v2/queue', {'op': 'label_review', 'set': 's', 'use_claude': False})
+        self.assertEqual(status, 200, body)
+        task = self.lane_tasks()[0]
+        self.assertIs(task['args'].get('use_claude'), False)
+        argv = lane.task_argv(self.root, task, None)
+        self.assertEqual(argv[argv.index('--engine') + 1], 'v2')
+        self.assertIn('--no-claude', argv)
+        # Default (use_claude omitted) keeps args clean and runs v2 with Claude
+        self.full_set('s2', 'j1', modules=self.MODULES)
+        self.assertEqual(self.queue_review('s2')[0], 200)
+        task2 = [t for t in self.lane_tasks() if t['set_name'] == 's2'][0]
+        self.assertNotIn('use_claude', task2['args'])
+        argv2 = lane.task_argv(self.root, task2, None)
+        self.assertEqual(argv2[argv2.index('--engine') + 1], 'v2')
+        self.assertNotIn('--no-claude', argv2)
+
 
 if __name__ == '__main__':
     unittest.main()

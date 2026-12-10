@@ -74,12 +74,16 @@ if args[0] == 'bare':
     slots = lb.required_slots('bare', race)
     kind, ident = 'bare', 'bare:' + race
     optional, shoes, fit, foot, inside, split, hands, limb_morphs = [], None, None, None, None, None, None, None
+    variant = None
 else:
     module = pathlib.Path(args[1]).resolve()
     lod = args[args.index('--lod') + 1]
     race, kind = module.parts[-2], module.name
-    target, out = f'{race}/{kind}', pathlib.Path(args[args.index('--out') + 1])
-    fp, tag = lb.fingerprint_module(module, lod), lod
+    # the hand-aligned variant build (user 2026-12-10, `--arm-align hand`): its own fingerprint, tag and pointer; the control file names it
+    # `<race>/<kind>#hand`
+    variant = args[args.index('--arm-align') + 1] if '--arm-align' in args else None
+    target, out = f'{race}/{kind}' + (f'#{variant}' if variant else ''), pathlib.Path(args[args.index('--out') + 1])
+    fp, tag = (lb.fingerprint_module(module, lod, arm_align=variant), f'{lod}__{variant}') if variant else (lb.fingerprint_module(module, lod), lod)
     ident = lb._rel(module)
     try:
         slots, may = lb.required_slots(kind, race), lb.optional_slots(kind, race)
@@ -88,13 +92,15 @@ else:
     # an outfit: its shoes (optional slots) unless the control file says this unit is barefoot; `shoes` = the builder's default choice
     shoes = (cfg.get('shoes') or {}).get(f'{race}/{kind}', {'join': 'ankle', 'barefoot': False, 'reason': 'a shoe (fake)'}) if may and kind == 'outfit' else None
     arm_ends = [s for s in may if s.startswith(('forearm_gen.', 'hand_gen.'))]
+    mirrored_ends = [s for s in may if s.startswith(('forearm_gen_from', 'hand_gen_from'))]      # contract 4 (user 2026-12-10): built only when `hands.mirrored` names them
+    may = [s for s in may if s not in mirrored_ends]
     optional = sorted(s for s in may if s not in arm_ends) if shoes and not shoes.get('barefoot') else []
     # an outfit with the hand joins (user 2026-12-03): metrics.hands and the arm-end slots (`built`: which of them, default all) only when
     # `hands` of the control file names this unit
     hands = (cfg.get('hands') or {}).get(f'{race}/{kind}') if kind == 'outfit' and contract else None
     if hands:
-        optional = sorted(optional + [s for s in arm_ends if s in hands.get('built', arm_ends)])
-        hands = {k: v for k, v in hands.items() if k != 'built'}
+        optional = sorted(optional + [s for s in arm_ends if s in hands.get('built', arm_ends)] + [s for s in mirrored_ends if s in hands.get('mirrored', [])])
+        hands = {k: v for k, v in hands.items() if k not in ('built', 'mirrored')}
     # a gauntlet build: the hand-fitted glove pair (Fit glove hands, user 2026-12-01) and metrics.hand_fit only when `hand_fit` of the control file names this unit
     fit = (cfg.get('hand_fit') or {}).get(f'{race}/{kind}') if kind == 'right_gauntlet_boot' and contract else None
     # ... and the foot-fitted boot pair (Fit boot feet) with metrics.foot_fit, when `foot_fit` of the control file names this unit
@@ -151,7 +157,7 @@ elif mode == 'lie':
     print(json.dumps({'status': 'ok', 'build_id': f'{tag}-nothingthere'}), flush=True)
     sys.exit(0)
 build_id = f'{tag}-{fp[:12]}'
-ptr_file = out / ('current_bare.json' if kind == 'bare' else f'current_{lod}.json')
+ptr_file = out / ('current_bare.json' if kind == 'bare' else f'current_{tag}.json')
 if ptr_file.exists() and json.loads(ptr_file.read_text()).get('build_id') == build_id and (out / build_id / 'build.json').exists():
     print(json.dumps({'status': 'current', 'build_id': build_id}), flush=True)
     sys.exit(0)
@@ -166,8 +172,10 @@ record = {'build_id': build_id, 'fingerprint': fp, 'lod': lod, 'status': 'ok', '
           'metrics': {'wall_crossings_left': 0} | ({'shoes': shoes} if shoes else {}) | ({'hand_fit': fit} if fit else {}) | ({'foot_fit': foot} if foot else {})
                      | ({'inside': inside} if inside else {}) | ({'hands': hands} if hands else {})
                      | ({'shoulders': split['region'], 'inside_shoulders': split.get('inside') or {}} if split else {})
-                     | (limb_morphs or {}),
-          'module': ident, 'required': slots, 'optional': optional, 'slots': entries} | ({'contract': contract} if contract else {})
+                     | (limb_morphs or {})
+                     | ({'arm_fit': {'status': 'ok', 'mode': 'hand', 'sides': {'r': {'status': 'ok', 'mode': 'hand', 'hand_offset_mm': {'before': 9.3, 'after': 0.0}}}}} if variant else {}),
+          'module': ident, 'required': slots, 'optional': optional, 'slots': entries} | ({'contract': contract} if contract else {}) \
+    | ({'arm_align': variant} if variant else {})
 (out / build_id / 'build.json').write_text(json.dumps(record))
 ptr_file.write_text(json.dumps(record))
 print(json.dumps({'status': 'ok', 'build_id': build_id}), flush=True)
@@ -175,6 +183,7 @@ print(json.dumps({'status': 'ok', 'build_id': build_id}), flush=True)
 BARE_SLOTS = ['head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r']   # (foot.*: the Barefoot option of the ankle join)
 BARE3_SLOTS = BARE_SLOTS + ['hand.l', 'hand.r']                    # contract 3 (2026-12-03): + the game hands of the outfit hand joins
 ARM_END_SLOTS = ['forearm_gen.l', 'forearm_gen.r', 'hand_gen.l', 'hand_gen.r']                                    # an outfit's generated arm ends
+ARM_MIRROR_SLOTS = ['forearm_gen_froml.r', 'forearm_gen_fromr.l', 'hand_gen_froml.r', 'hand_gen_fromr.l']         # ... and their reflections for the other side (2026-12-10)
 OUTFIT_SLOTS = ['outfit', 'outfit_above_ankle', 'outfit_above_knee']                                              # an outfit on a body with legs
 SHOE_SLOTS = ['foot.l', 'foot.r', 'lower_leg.l', 'lower_leg.r']                                                   # its shoes at the ankle / knee join
 HAND_FIT_SLOTS = ['lower_arm_handfit.l', 'lower_arm_handfit.r']                                                  # a gauntlet build's optional hand-fitted gloves
@@ -3641,6 +3650,58 @@ class HandsTests(Phase3Case):
         card = self.get('/api/v2/state')[1]['tabs']['completed'][0]
         self.assertNotIn('hands changed since approval', [b['text'] for b in card['badges']])
 
+    def test_arm_ends_from_the_right_or_the_left(self):
+        """Arm ends from (user 2026-12-10): a build with the reflections of the arm ends offers Own / Right / Left; the choice is saved with the
+        hands choice as `from` (Own = no key), changes the own pieces of the OTHER side to that arm's reflections, and is frozen by Approve."""
+        own, bare = set(ARM_END_SLOTS + ARM_MIRROR_SLOTS), set(BARE3_SLOTS)
+        pieces = catalog.hand_pieces
+        self.assertEqual(pieces({'join': 'wrist', 'game': True}, own, bare), [['forearm_gen.r', 'own'], ['hand.r', 'bare'], ['forearm_gen.l', 'own'], ['hand.l', 'bare']])
+        self.assertEqual(pieces({'join': 'wrist', 'game': True, 'from': 'right'}, own, bare),
+                         [['forearm_gen.r', 'own'], ['hand.r', 'bare'], ['forearm_gen_fromr.l', 'own'], ['hand.l', 'bare']])
+        self.assertEqual(pieces({'join': 'wrist', 'game': True, 'from': 'left'}, own, bare),
+                         [['forearm_gen_froml.r', 'own'], ['hand.r', 'bare'], ['forearm_gen.l', 'own'], ['hand.l', 'bare']])
+        self.assertEqual(pieces({'join': 'wrist', 'game': False, 'from': 'right'}, own, bare),
+                         [['forearm_gen.r', 'own'], ['hand_gen.r', 'own'], ['forearm_gen_fromr.l', 'own'], ['hand_gen_fromr.l', 'own']])
+        self.assertEqual(pieces({'join': 'elbow', 'game': False, 'from': 'left'}, own, bare),
+                         [['forearm_gen_froml.r', 'own'], ['hand_gen_froml.r', 'own'], ['forearm_gen.l', 'own'], ['hand_gen.l', 'own']])
+        self.assertEqual(pieces({'join': 'elbow', 'game': True, 'from': 'right'}, own, bare), [['lower_arm.r', 'bare'], ['lower_arm.l', 'bare']])   # the game forearms: no own arm ends
+        # the right forearm has nothing of its own, so neither has its reflection: the left arm shows no forearm piece (never its own beside a mirrored hand)
+        self.assertEqual(pieces({'join': 'wrist', 'game': False, 'from': 'right'}, own - {'forearm_gen.r', 'forearm_gen_fromr.l'}, bare),
+                         [['hand_gen.r', 'own'], ['hand_gen_fromr.l', 'own']])
+        self.assertIsNone(decisions.hand_choice_problem({'join': 'auto', 'game': True, 'from': 'left'}))
+        for bad in ({'join': 'wrist', 'game': True, 'from': 'own'}, {'join': 'wrist', 'game': True, 'from': 'both'}, {'join': 'wrist', 'game': True, 'side': 'left'}):
+            self.assertIsNotNone(decisions.hand_choice_problem(bad), bad)
+        # a build with the right arm's reflections only
+        self.outfit(human=self.HANDS | {'mirrored': ['forearm_gen_fromr.l', 'hand_gen_fromr.l']})
+        human = self.item()['hands']['human_male']
+        self.assertEqual((human['from_sides'], human['choice']), ({'right': True, 'left': False}, {'join': 'wrist', 'game': True}))
+        self.assertEqual(human['own'], {s: True for s in ARM_END_SLOTS + ['forearm_gen_fromr.l', 'hand_gen_fromr.l']})
+        rev = self.item()['rev']
+        self.assertEqual(self.hands_post(join='wrist', **{'from': 'left'})[0], 400)                      # no reflections of the left arm in this build
+        self.assertEqual(self.hands_post(join='wrist', **{'from': 'nowhere'})[0], 400)
+        self.assertEqual(self.item()['rev'], rev)
+        status, body = self.hands_post(join='auto', **{'from': 'right'})
+        self.assertEqual((status, body['hands']), (200, {'human_male': {'join': 'auto', 'game': True, 'from': 'right'}}))
+        self.assertEqual((body['state']['choice'], body['state']['pieces']),
+                         ({'join': 'wrist', 'game': True, 'from': 'right'}, [['forearm_gen.r', 'own'], ['hand.r', 'bare'], ['forearm_gen_fromr.l', 'own'], ['hand.l', 'bare']]))
+        rows = {r['slot']: r for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == 's'}
+        self.assertEqual(rows['outfit']['hands']['pieces'], body['state']['pieces'])                     # Mix composes the same pieces
+        self.assertIn('forearm_gen_fromr.l', rows)
+        self.assertEqual(self.hands_post(join='auto', **{'from': 'own'})[1]['hands'], {'human_male': {'join': 'auto', 'game': True}})   # Own = no key
+        self.assertEqual(self.hands_post(join='wrist', game=False, **{'from': 'right'})[0], 200)
+        args, rev = self.aligned_args()
+        shown = {'human_male': {'join': 'wrist', 'game': False, 'from': 'right'}}
+        self.assertEqual(self.act('set:s', 'approve', rev=rev, args=args | {'hands': {'human_male': {'join': 'wrist', 'game': False}}})[1].get('code'), 'changed')
+        status, body = self.act('set:s', 'approve', rev=rev, args=args | {'hands': shown})
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/s/ready.json').read_text())
+        self.assertEqual(ready['races']['human_male']['hands'], {'join': 'wrist', 'game': False, 'from': 'right', 'pieces': [
+            ['forearm_gen.r', 'own'], ['hand_gen.r', 'own'], ['forearm_gen_fromr.l', 'own'], ['hand_gen_fromr.l', 'own']]})
+        self.assertTrue(all(s in ready['races']['human_male']['units']['outfit']['slots'] for s in ('forearm_gen_fromr.l', 'hand_gen_fromr.l')))
+        self.assertEqual(json.loads((self.root / 'models/s/pipeline_v2.json').read_text())['aligned_approval']['hands'], shown)
+        self.assertEqual(self.hands_post(join='wrist', game=False)[0], 200)                              # back to Own: a change since the approval
+        self.assertIn('hands changed since approval', [b['text'] for b in self.get('/api/v2/state')[1]['tabs']['completed'][0]['badges']])
+
     def test_game_hands_at_the_wrist_need_the_bare_hand_layers(self):
         self.outfit()
         self.build_bare('human_male', 'dwarf_male', suffix='-r1')                               # a bare build from before the hand joins (contract 2)
@@ -3662,6 +3723,227 @@ class HandsTests(Phase3Case):
                     {'aligned_approval': {'units': {}, 'hands': {'human_male': {'join': 'auto', 'game': True}}}}):
             self.assertIsNotNone(decisions.validate({'schema': 1} | bad), bad)
         self.assertEqual(decisions.defaults('s')['hands'], {})
+
+
+class HandAlignTests(Phase3Case):
+    """"Align arms by hand" (user 2026-12-10): a per-race checkbox of an unmirrored outfit unit, default off (pipeline_v2.json `hand_align`,
+    POST /api/v2/hand_align). The first tick queues the unit's HAND-ALIGNED VARIANT layer build (build.py --arm-align hand: its own task key,
+    fingerprint and pointer `current_<lod>__hand.json` beside the normal build, which is never replaced); the normal build is shown until
+    the variant is published, then every layer of the unit comes from the variant; unticking shows the normal build again and builds nothing.
+    The variant is rebuilt / reported stale only while the choice is on; Approve freezes the choice and the exact build shown."""
+    HANDS = {'active': True, 'join': 'wrist', 'reason': 'garment on the forearms (fake)'}
+    KEY = 'human_male/outfit'
+
+    def outfit(self, name='s'):
+        self.control(hands={self.KEY: self.HANDS})
+        orch, _ = self.approve_and_build(name)
+        self.assertEqual(self.item(name)['stage'], 'aligned')
+        return orch
+
+    def align_post(self, name='s', **body):
+        return self.post('/api/v2/hand_align', {'id': f'set:{name}', 'race': 'human_male', 'on': True, 'rev': self.item(name)['rev']} | body)
+
+    def layer_tasks(self, variant=True):
+        return [t for t in taskqueue.for_root(self.root).tasks(limit=1000) if t['lane'] == 'layers' and (builds.task_variant(t) == builds.HAND) is variant]
+
+    def test_fingerprint_key_and_pointer_are_separate(self):
+        self.outfit()
+        module = self.root / 'models/s/j1/human_male/outfit'
+        plain, hand = builds.fingerprint_module(module, '0p2'), builds.fingerprint_module(module, '0p2', builds.HAND)
+        self.assertNotEqual(plain, hand)
+        self.assertEqual(hand, builds.lb().fingerprint_module(builds.build_source(module, '0p2'), '0p2', arm_align='hand'))
+        self.assertEqual((builds.pointer_name('0p2'), builds.pointer_name('0p2', builds.HAND)), ('current_0p2.json', 'current_0p2__hand.json'))
+        self.assertNotEqual(builds.layer_key('s', self.KEY, '0p2', 'j1', 'ab' * 32), builds.layer_key('s', self.KEY, '0p2', 'j1', 'ab' * 32, variant=builds.HAND))
+        self.assertEqual((builds.stale_key('s', self.KEY), builds.stale_key('s', self.KEY, builds.HAND)), ('s/human_male/outfit', 's/human_male/outfit#hand'))
+        self.assertIsNone(builds.pointer_at(module, '0p2', variant=builds.HAND))               # nothing built: the normal pointer is not read for it
+        self.assertIsNotNone(builds.pointer_at(module, '0p2'))
+        self.assertTrue(builds.variant_possible('outfit'))
+        self.assertFalse(builds.variant_possible('right_gauntlet_boot'))
+
+    def test_off_by_default_and_the_first_tick_queues_the_variant_build(self):
+        orch = self.outfit()
+        item = self.item()
+        state = item['hand_align']['human_male']
+        self.assertEqual((state['on'], state['shown'], state['status'], state['frozen']), (False, False, None, None))
+        self.assertEqual(self.layer_tasks(), [])                                               # off: no variant task, no variant build
+        normal = item['builds'][self.KEY]['build_id']
+        self.assertFalse((self.root / 'models/s/j1/human_male/outfit/layers/current_0p2__hand.json').exists())
+        rev = item['rev']
+        # refused: a bad value, a race without the unit, a stale rev (nothing written, nothing queued)
+        self.assertEqual(self.align_post(on='yes')[0], 400)
+        self.assertEqual(self.align_post(race='elf_male')[0], 400)
+        self.assertEqual(self.align_post(rev=rev + 5)[0], 409)
+        self.assertEqual((self.item()['rev'], self.layer_tasks()), (rev, []))
+        # the first tick: saved, and the variant build is queued AT ONCE in the normal layer queue
+        status, body = self.align_post()
+        self.assertEqual((status, body['hand_align'], body['build'], body['rev']), (200, {'human_male': True}, 'queued', rev + 1), body)
+        tasks = self.layer_tasks()
+        self.assertEqual([(t['state'], t['unit'], t['args']['arm_align'], t['args']['lod']) for t in tasks], [('queued', self.KEY, 'hand', '0p2')])
+        self.assertIn('0p2__hand', tasks[0]['key'])
+        self.assertEqual(json.loads((self.root / 'models/s/pipeline_v2.json').read_text())['hand_align'], {'human_male': True})
+        argv = orchestrator.Orchestrator.default_argv(types.SimpleNamespace(root=self.root), tasks[0])
+        self.assertEqual(argv[argv.index('--arm-align') + 1], 'hand')
+        # meanwhile: the NORMAL build is shown, the set stays in Aligned, the state says the variant is on its way
+        item = self.item()
+        state = item['hand_align']['human_male']
+        self.assertEqual((item['stage'], item['builds'][self.KEY]['build_id'], item['builds'][self.KEY].get('variant')), ('aligned', normal, None))
+        self.assertEqual((state['on'], state['shown'], state['status'], state['normal_build_id']), (True, False, 'queued', normal))
+        self.assertEqual(self.align_post()[1]['build'], 'waiting')                             # the same value again: nothing new
+        self.assertEqual((self.item()['rev'], len(self.layer_tasks())), (rev + 1, 1))
+        # Approve waits for the build that is shown to be the one the box asks for
+        args, arev = self.aligned_args()
+        status, body = self.act('set:s', 'approve', rev=arev, args=args | {'hand_align': {'human_male': True}})
+        self.assertEqual((status, body.get('code')), (409, 'changed'), body)
+        self.assertEqual(self.item()['stage'], 'aligned')
+        # built: its own pointer beside the normal one; every layer of the unit now comes from the variant build
+        self.drive(orch, self.settled)
+        layers = self.root / 'models/s/j1/human_male/outfit/layers'
+        self.assertEqual(json.loads((layers / 'current_0p2.json').read_text())['build_id'], normal)
+        hand_id = json.loads((layers / 'current_0p2__hand.json').read_text())['build_id']
+        self.assertTrue(hand_id.startswith('0p2__hand-'), hand_id)
+        item = self.item()
+        rec, state = item['builds'][self.KEY], item['hand_align']['human_male']
+        self.assertEqual((rec['build_id'], rec['variant'], rec['status']), (hand_id, 'hand', 'published'))
+        self.assertTrue(all(url.split('/')[-2] == hand_id for url in rec['slots'].values()), rec['slots'])
+        self.assertEqual((state['shown'], state['status'], state['build_id'], state['arm_fit']['r']['mode']), (True, 'published', hand_id, 'hand'))
+        self.assertEqual(sorted(rec['slots']), sorted(OUTFIT_SLOTS + SHOE_SLOTS + ARM_END_SLOTS))   # the Hands box works on it like on the normal build
+        self.assertEqual(item['hands']['human_male']['choice'], {'join': 'wrist', 'game': True})
+        rows = [r for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == 's']
+        self.assertEqual({r['build_id'] for r in rows}, {hand_id})                             # Mix follows
+        self.assertEqual(item['builds']['dwarf_male/outfit'].get('variant'), None)             # the other race is untouched
+        # unticked: the normal build at once, nothing built; ticked again: the variant at once, nothing built
+        runs = self.runs('human_male/outfit#hand', self.root / 'models/s/j1/human_male/outfit')
+        status, body = self.align_post(on=False)
+        self.assertEqual((status, body['hand_align'], body['build']), (200, {}, None), body)
+        self.assertEqual(self.item()['builds'][self.KEY]['build_id'], normal)
+        self.assertTrue((layers / 'current_0p2__hand.json').is_file())                         # the variant build is kept
+        status, body = self.align_post(on=True)
+        self.assertEqual((status, body['build']), (200, 'current'), body)
+        self.assertEqual(self.item()['builds'][self.KEY]['build_id'], hand_id)
+        self.assertTrue(self.settled())
+        self.assertEqual(self.runs('human_male/outfit#hand', self.root / 'models/s/j1/human_male/outfit'), runs)
+
+    def test_refused_where_there_is_no_such_choice(self):
+        self.full_set('a', 'j1', ARMOUR)
+        self.assertEqual(self.approve('a', 0)[0], 200)
+        status, body = self.align_post('a')
+        self.assertEqual(status, 400, body)
+        self.assertIn('outfit', body['error'])
+        self.assertEqual(self.item('a')['hand_align'], {})
+        self.sets_ready('n')                                                                   # not approved in 3D yet
+        self.assertEqual(self.align_post('n')[0], 400)
+        self.assertEqual(self.layer_tasks(), [])
+
+    def test_an_unticked_box_withdraws_a_queued_variant_build(self):
+        orch = self.outfit()
+        self.assertEqual(self.align_post()[1]['build'], 'queued')
+        self.assertEqual(self.align_post(on=False)[0], 200)
+        orch.reconcile()
+        self.assertEqual([t['state'] for t in self.layer_tasks()], ['cancelled'])
+        self.assertEqual(self.item()['hand_align']['human_male']['status'], None)
+        self.assertEqual(self.align_post()[1]['build'], 'queued')                              # ticked again: queued again
+        self.assertEqual([t['state'] for t in self.layer_tasks()], ['queued'])
+
+    def test_stale_and_rebuild_only_while_the_choice_is_on(self):
+        orch = self.outfit()
+        self.assertEqual(self.align_post()[0], 200)
+        self.drive(orch, self.settled)
+        module = self.root / 'models/s/j1/human_male/outfit'
+        ptr = module / 'layers' / 'current_0p2__hand.json'
+        record = json.loads(ptr.read_text())
+        # an out-of-date variant pointer (older layer code): reported under its own key while the choice is on ...
+        old_id = '0p2__hand-0ld0ld0ld0ld'
+        (module / 'layers' / record['build_id']).rename(module / 'layers' / old_id)
+        old = json.loads(json.dumps(record | {'fingerprint': '0ld0ld0ld0ld'}).replace(record['build_id'], old_id))
+        ptr.write_text(json.dumps(old))
+        (module / 'layers' / old_id / 'build.json').write_text(json.dumps(old))
+        catalog.invalidate()
+        data = orchestrator.scan_stale(self.root)
+        self.assertEqual(sorted(data['units']), ['s/human_male/outfit#hand'])
+        item = self.item()
+        self.assertEqual((item['builds'][self.KEY]['status'], item['hand_align']['human_male']['status']), ('stale', 'stale'))
+        # ... and never for a race whose choice is off: no stale report, no rebuild, the normal build is simply shown
+        self.assertEqual(self.align_post(on=False)[0], 200)
+        self.assertEqual(orchestrator.scan_stale(self.root)['units'], {})
+        item = self.item()
+        self.assertEqual((item['builds'][self.KEY]['status'], item['builds'][self.KEY].get('variant')), ('published', None))
+        self.assertNotIn('stale', ' '.join(b['text'] for b in item['card']['badges']))
+        self.assertEqual(self.post('/api/v2/queue', {'op': 'rebuild_stale'})[1]['queued'], 0)
+        self.assertEqual(self.act('set:s', 'rebuild', rev=item['rev'], args={})[1]['queued'], 0)   # Rebuild: the normal builds are current, the variant is not its business
+        self.assertEqual([t['state'] for t in self.layer_tasks()], ['done'])                   # (the variant's old task: nothing new)
+        # on again: the stale variant is shown as stale and Rebuild stale rebuilds exactly it
+        status, body = self.align_post(on=True)
+        self.assertEqual((status, body['build']), (200, 'queued'), body)                       # (out of date: built again at once)
+        self.drive(orch, self.settled)
+        self.assertEqual(orchestrator.scan_stale(self.root)['units'], {})
+        item = self.item()
+        self.assertEqual((item['builds'][self.KEY]['variant'], item['builds'][self.KEY]['status']), ('hand', 'published'))
+        self.assertEqual(item['builds'][self.KEY]['build_id'], record['build_id'])
+
+    def test_a_missing_variant_is_never_stale_or_built_for_an_off_race(self):
+        orch = self.outfit()
+        self.assertEqual(orchestrator.scan_stale(self.root)['units'], {})
+        self.assertEqual(orch.reconcile()['queued'], {})
+        self.assertFalse(orch._needs_work(catalog.derive_one(self.root, 's')))
+        self.assertEqual(self.layer_tasks(), [])
+        # on with a lost queue row (the variant is wanted and not there): the reconcile step queues it again
+        self.assertEqual(self.align_post()[0], 200)
+        import sqlite3
+        db = sqlite3.connect(str(taskqueue.for_root(self.root).path), timeout=20, isolation_level=None)
+        db.execute('DELETE FROM tasks WHERE id = ?', (self.layer_tasks()[0]['id'],))
+        db.close()
+        catalog.invalidate()
+        self.assertTrue(orch._needs_work(catalog.derive_one(self.root, 's')))
+        orch.reconcile()
+        self.assertEqual([t['state'] for t in self.layer_tasks()], ['queued'])
+
+    def test_approve_freezes_the_variant_build_into_ready_json(self):
+        orch = self.outfit()
+        self.assertEqual(self.align_post()[0], 200)
+        self.drive(orch, self.settled)
+        item = self.item()
+        hand_id = item['builds'][self.KEY]['build_id']
+        normal = item['hand_align']['human_male']['normal_build_id']
+        args, rev = self.aligned_args()
+        self.assertEqual(args['builds'][self.KEY], hand_id)
+        shown = {'human_male': True, 'dwarf_male': False}
+        self.assertEqual(sorted(item['hand_align']), sorted(shown))
+        for bad in ({'human_male': False, 'dwarf_male': False}, {'human_male': True}):
+            self.assertEqual(self.act('set:s', 'approve', rev=rev, args=args | {'hand_align': bad})[1].get('code'), 'changed', bad)
+        self.assertEqual(self.act('set:s', 'approve', rev=rev, args=args | {'hand_align': {'human_male': 'yes', 'dwarf_male': False}})[0], 400)
+        status, body = self.act('set:s', 'approve', rev=rev, args=args | {'hand_align': shown})
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/s/ready.json').read_text())
+        human = ready['races']['human_male']
+        unit = human['units']['outfit']
+        self.assertEqual((human['hand_align'], unit['build_id'], unit['arm_align']), (True, hand_id, 'hand'))
+        self.assertTrue(all(f'/{hand_id}/' in f'/{entry["glb"]}' for entry in unit['slots'].values()), unit['slots'])
+        for entry in unit['slots'].values():                                                   # the variant's own files, with their hashes
+            self.assertEqual(hashlib.sha256((self.root / entry['glb']).read_bytes()).hexdigest(), entry['sha256'])
+        self.assertEqual(ready['races']['dwarf_male']['hand_align'], False)
+        self.assertNotIn('arm_align', ready['races']['dwarf_male']['units']['outfit'])
+        data = json.loads((self.root / 'models/s/pipeline_v2.json').read_text())
+        self.assertEqual(data['aligned_approval']['hand_align'], shown)
+        self.assertEqual(self.item()['hand_align']['human_male']['frozen'], True)
+        # Completed keeps certifying the frozen build; a later change of the box is flagged until it is approved again
+        self.assertEqual(self.align_post(on=False)[0], 200)
+        item = self.item()
+        self.assertEqual((item['stage'], item['builds'][self.KEY]['build_id']), ('completed', normal))
+        card = self.get('/api/v2/state')[1]['tabs']['completed'][0]
+        self.assertIn('arm alignment changed since approval', [b['text'] for b in card['badges']])
+        status, body = self.approve_aligned()                                                  # (no args.hand_align: the shown values)
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/s/ready.json').read_text())
+        self.assertEqual((ready['races']['human_male']['hand_align'], ready['races']['human_male']['units']['outfit']['build_id']), (False, normal))
+        self.assertNotIn('arm_align', ready['races']['human_male']['units']['outfit'])
+        card = self.get('/api/v2/state')[1]['tabs']['completed'][0]
+        self.assertNotIn('arm alignment changed since approval', [b['text'] for b in card['badges']])
+
+    def test_the_decisions_file_validates_hand_align(self):
+        self.assertEqual(decisions.defaults('s')['hand_align'], {})
+        self.assertIsNone(decisions.validate({'schema': 1, 'hand_align': {'human_male': True}}))
+        for bad in ({'hand_align': {'human_male': 'yes'}}, {'hand_align': ['human_male']}, {'aligned_approval': {'units': {}, 'hand_align': {'human_male': 1}}}):
+            self.assertIsNotNone(decisions.validate({'schema': 1} | bad), bad)
 
 
 if __name__ == '__main__':

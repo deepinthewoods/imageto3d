@@ -4,14 +4,14 @@ import { h, $ } from './util.js';
 export const GROUPS = [
   [['concepts', 'Concepts'], ['provisional', 'Provisional'], ['approved', 'Approved'],
     ['3d', '3D'], ['aligned', 'Aligned'], ['completed', 'Completed']],
-  [['mix', 'Mix'], ['queue', 'Queue'], ['review', 'Review'], ['archive', 'Archive'], ['trash', 'Trash']],
+  [['mix', 'Mix'], ['lod_lab', 'LOD Lab'], ['queue', 'Queue'], ['review', 'Review'], ['archive', 'Archive'], ['trash', 'Trash']],
 ];
 
 export const TAB_NAMES = Object.fromEntries(GROUPS.flat());
 export const PLACEHOLDERS = {};
 export const isPlaceholder = tab => tab in PLACEHOLDERS;
 /** Tabs that are a page of their own instead of a grid of cards. */
-export const PAGES = ['mix', 'queue'];
+export const PAGES = ['mix', 'lod_lab', 'queue'];
 export const isPage = tab => PAGES.includes(tab);
 
 /** counts: tab -> number (placeholders have none). */

@@ -27,6 +27,15 @@
 // set's own fitted arm ends forearm_gen.r/.l + hand_gen.r/.l. Join Auto = the builder's pick (`item.hands[race].auto`, its reason is the tooltip).
 // Saved at once (POST /api/v2/hands), Approve sends the shown choice of every race (`hands`); the own arm ends move with the outfit's Amount.
 // A build from before the hand joins (and a mirrored unit) shows its outfit layer with its own hands, as before.
+// Align arms by hand (user 2026-12-10; `item.hand_align[race]`, only an unmirrored outfit unit of a race with arms): a per-race checkbox in the
+// Hands box, default off. Ticked (saved at once: POST /api/v2/hand_align) the server queues the unit's HAND-ALIGNED VARIANT layer build (the arm
+// fitted by the generated bare hand, kept beside the normal build) when it is missing, the box says "Building hand-aligned arms..." and the
+// normal build stays shown; once it is published `item.builds` IS that build (every layer of the unit), so everything below reads it without
+// knowing. Unticked the normal build is shown again at once. Approve sends the shown value of every race (`hand_align`).
+// Arm ends from (user 2026-12-10): a build since then also has each arm end's reflection for the other side (forearm_gen_fromr.l, hand_gen_fromr.l,
+// forearm_gen_froml.r, hand_gen_froml.r; `item.hands[race].from_sides`), and the Hands box gains **Arm ends from** Own (default) / Right / Left:
+// both of the outfit's own arm ends from that arm. Shown only while own arm ends are in use (Game hands at the wrist, or Game hands off); saved
+// with the hands choice as `from` (no key = Own).
 //
 // Automatic Amount (user 2026-12-02, DESIGN_PHASE3.md K): an Amount that was never saved shows the server's automatic value
 // (`item.auto_amount[race][group].value`, from the builds' inside curves) marked "auto"; a saved one shows an "auto" button that deletes it again
@@ -118,17 +127,22 @@ export const SHOE_JOINS = {
 };
 /** Where an outfit's arm ends join it (tools/layers ARM_END_SLOTS): the label of each join of the Hands box. */
 export const HAND_JOINS = { wrist: 'Wrist', elbow: 'Elbow' };
-/** "Wrist · game hands" / "Elbow · own hands". */
-export const handsText = choice => (!choice ? '' : `${HAND_JOINS[choice.join] ?? choice.join} · ${choice.game ? 'game hands' : 'own hands'}`);
+/** "Arm ends from" (user 2026-12-10): the label of each source, and from -> {side worn on: [forearm slot, hand slot]} (catalog.py ARM_END_FROM). */
+export const HAND_FROM = { own: 'Own', right: 'Right', left: 'Left' };
+export const ARM_END_FROM = { right: { l: ['forearm_gen_fromr.l', 'hand_gen_fromr.l'] }, left: { r: ['forearm_gen_froml.r', 'hand_gen_froml.r'] } };
+/** "Wrist · game hands" / "Elbow · own hands" (+ " · arm ends from the right" when that is chosen and own arm ends are shown). */
+export const handsText = choice => (!choice ? '' : `${HAND_JOINS[choice.join] ?? choice.join} · ${choice.game ? 'game hands' : 'own hands'}${
+  choice.from && !(choice.game && choice.join === 'elbow') ? ` · arm ends from the ${choice.from}` : ''}`);
 /**
- * The arm-end layers shown with an outfit layer that ends at the elbows: [[slot, 'own' | 'bare'], ...] for choice {join, game}, the unit build's
- * slots `own` and the race's bare slots `bare` (the same rule as tools/preview/v2/catalog.py hand_pieces).
+ * The arm-end layers shown with an outfit layer that ends at the elbows: [[slot, 'own' | 'bare'], ...] for choice {join, game[, from]}, the unit
+ * build's slots `own` and the race's bare slots `bare` (the same rule as tools/preview/v2/catalog.py hand_pieces). `from` right | left: the other
+ * side's own pieces are the reflections of that arm's.
  */
 export function handPieces(choice, own, bare) {
   const out = [];
+  const mirrored = ARM_END_FROM[choice.from] || {};
   for (const s of ['r', 'l']) {
-    const fore = `forearm_gen.${s}`;
-    const hand = `hand_gen.${s}`;
+    const [fore, hand] = mirrored[s] || [`forearm_gen.${s}`, `hand_gen.${s}`];
     if (choice.game && choice.join === 'elbow') {
       if (`lower_arm.${s}` in bare) out.push([`lower_arm.${s}`, 'bare']);
       continue;
@@ -223,6 +237,7 @@ async function showComposite(modal, host, { readOnly }) {
   const shoePicks = {};                             // race -> {join, source}: the shoe choice made here (saved in the background)
   const fitPicks = { hand_fit: {}, foot_fit: {} };  // key -> race -> true | false: the Fit glove hands / Fit boot feet choice made here (saved in the background)
   const handPicks = {};                             // race -> {join: auto | wrist | elbow, game}: the Hands choice made here (saved in the background)
+  const alignPicks = {};                            // race -> true | false: the Align arms by hand choice made here (saved in the background)
   const layerLists = new Map();                     // race -> GET /api/v2/layers response (possibly out of date: see listState)
   const listState = new Map();                      // race -> {sig, stale, pending}: what the kept list was read for (listCurrent)
   let prefetchGen = 0;                              // bumped to stop a running background prefetch
@@ -300,10 +315,19 @@ async function showComposite(modal, host, { readOnly }) {
     title: 'Where the arm ends join the outfit: at the wrist (the game hands, the outfit\'s own forearms) or at the elbow (the game forearms and hands)',
     onPick: value => pickHands({ ...handForm(race), join: value }),
   });
+  const handFromPicker = stepper('Arm ends from', {
+    title: 'Which arm the outfit\'s own arm ends come from: Own = each side its own; Right / Left = both from that arm (the other side shows its mirror image)',
+    onPick: value => pickHands({ ...handForm(race), from: value }),
+  });
   const handHint = h('div', { class: 'hint' });
   const handText = h('div', { class: 'amount-row' });
+  // Align arms by hand (user 2026-12-10): the checkbox and its status line (Aligned), the approved value as text (Completed)
+  const alignInput = h('input', { type: 'checkbox', onchange: () => { pickAlign(alignInput.checked); focusDialog(); } });
+  const alignLabel = h('label', { class: 'check', title: 'Fit the generated arms by the visible bare hand instead of the labelled hand faces (for wide sleeves whose hands end up too high). Builds a second set of layers for this race the first time; ticking and unticking then switch at once' }, alignInput, 'Align arms by hand');
+  const alignHint = h('div', { class: 'hint' });
+  const alignText = h('div', { class: 'amount-row' });
   const handBox = h('div', { class: 'pick-box', hidden: true }, h('h3', { text: 'Hands' }),
-    ...(readOnly ? [handText] : [gameLabel, handJoinPicker.node, handHint]));
+    ...(readOnly ? [handText, alignText] : [gameLabel, handJoinPicker.node, handFromPicker.node, handHint, alignLabel, alignHint]));
   const toggles = viewToggles(viewer);
   // "Base outline": the race's bare game-body layers drawn as lines over the composition (remembered, on by default)
   let outlineOn = !!storage.get('aligned.outline', true);
@@ -397,16 +421,26 @@ async function showComposite(modal, host, { readOnly }) {
   const handsApi = () => kind() === 'outfit' && item?.hands != null;
   /** {auto, saved, choice, frozen, own, bare_hands, pieces} of a race whose outfit build has the hand joins, else null (an older build, a mirrored unit). */
   const handsInfo = r => (handsApi() ? item.hands[r] ?? null : null);
-  /** The Hands box's own form of a race: {join: auto | wrist | elbow, game} (what was picked here, else the saved one, else the default). */
+  /** The Hands box's own form of a race: {join: auto | wrist | elbow, game[, from: right | left]} (what was picked here, else the saved one, else the default). */
   const handForm = r => handPicks[r] ?? handsInfo(r)?.saved ?? { join: 'auto', game: true };
+  /** The arms whose reflections the race's build has (Arm ends from offers them): ['right', 'left'], fewer, or none (an older build). */
+  const handFromSides = r => Object.keys(ARM_END_FROM).filter(side => handsInfo(r)?.from_sides?.[side]);
   /** The hands choice shown for a race: {join: wrist | elbow, game} (Completed: the approved one), or null = no hand joins. */
   const handChoice = r => {
     const info = handsInfo(r);
     if (!info) return null;
     if (readOnly) return info.frozen ?? info.choice;
     const form = handPicks[r];
-    return form ? { join: form.join === 'auto' ? info.auto.join : form.join, game: form.game } : info.choice;
+    return form ? { join: form.join === 'auto' ? info.auto.join : form.join, game: form.game, ...(form.from && info.from_sides?.[form.from] ? { from: form.from } : {}) } : info.choice;
   };
+  // ---- outfit: Align arms by hand ----
+  /** {on, shown, status, build_id, error, task, queue, frozen, arm_fit} of a race whose outfit unit can have the hand-aligned build, else null
+   *  (a mirrored unit, a race without arms, a server from before the control). */
+  const alignInfo = r => (kind() === 'outfit' && item?.hand_align ? item.hand_align[r] ?? null : null);
+  /** The Align arms by hand value shown for a race (what was picked here, else the saved one). */
+  const alignOn = r => (alignInfo(r) ? alignPicks[r] ?? alignInfo(r).on : false);
+  /** The hand-aligned build of a race is wanted and not shown yet because it is queued / being built. */
+  const alignBusy = r => { const a = alignInfo(r); return !!a && a.on && !a.shown && (['queued', 'building'].includes(a.status) || TASK_ACTIVE.includes(a.task?.state)); };
   // ---- armour glove hand fit / boot foot fit (key = 'hand_fit' | 'foot_fit') ----
   /** The server knows the control (an app restarted since 2026-12-01): only then is it shown and args.<key> sent. */
   const fitApi = key => kind() === 'armour' && item?.[key] != null;
@@ -721,11 +755,14 @@ async function showComposite(modal, host, { readOnly }) {
   function drawHands() {
     const info = handsInfo(race);
     const choice = info ? handChoice(race) : null;
-    handBox.hidden = !info || !choice;
+    const align = alignInfo(race);
+    handBox.hidden = (!info || !choice) && !align;
+    for (const node of [gameLabel, handJoinPicker.node, handFromPicker.node, handHint, handText]) node.hidden = !info || !choice;
+    drawAlign(align);
     if (!info || !choice) return;
     if (readOnly) {
       const now = info.choice;
-      const changed = info.frozen && (now.join !== info.frozen.join || now.game !== info.frozen.game);
+      const changed = info.frozen && (now.join !== info.frozen.join || now.game !== info.frozen.game || (now.from ?? null) !== (info.frozen.from ?? null));
       handText.replaceChildren(h('span', { text: handsText(choice) }),
         changed ? h('span', { class: 'changed', title: 'The hands were changed after the approval: approve it again from Aligned', text: ` hands changed: now ${handsText(now)}` }) : '');
       return;
@@ -738,6 +775,10 @@ async function showComposite(modal, host, { readOnly }) {
       : 'The outfit\'s own fitted forearms and hands. Tick for the game\'s hands';
     handJoinPicker.set([['auto', `Auto (${HAND_JOINS[auto.join]})`], ...Object.entries(HAND_JOINS)], form.join, { disabled: !form.game });
     handJoinPicker.select.title = auto.reason ? `Auto: ${HAND_JOINS[auto.join]} - ${auto.reason}` : '';
+    // Arm ends from: only for a build that has the reflections, and only while the outfit's own arm ends are shown (not the game forearms)
+    const sides = handFromSides(race);
+    handFromPicker.node.hidden = !sides.length || (form.game && choice.join === 'elbow');   // (after the box-wide un-hide above)
+    handFromPicker.set([['own', HAND_FROM.own], ...sides.map(side => [side, HAND_FROM[side]])], form.from && sides.includes(form.from) ? form.from : 'own');
     const missing = form.game && choice.join === 'wrist' && !info.bare_hands;
     handHint.textContent = missing ? 'The bare layers of this race have no hands (built before the hand joins): rebuild them.'
       : !form.game ? 'The outfit\'s own arm ends (the join only matters with Game hands).'
@@ -778,6 +819,33 @@ async function showComposite(modal, host, { readOnly }) {
   }
 
   /** Why Approve is not possible right now, or null: decisions, stage, every unit of every race built, and the composition on screen complete. */
+  /** The Align arms by hand checkbox and its status line of the shown race (Aligned), the approved value as text (Completed). */
+  function drawAlign(align) {
+    for (const node of [alignLabel, alignHint, alignText]) node.hidden = !align;
+    if (!align) return;
+    const offsets = a => Object.entries(a.arm_fit || {}).filter(([, n]) => n.mode === 'hand' && !n.hand_fallback && Array.isArray(n.hand_offset_mm))
+      .map(([side, n]) => `${side} hand ${Math.round(n.hand_offset_mm[0])} -> ${Math.round(n.hand_offset_mm[1])} mm`).join(', ');
+    const fallback = a => Object.entries(a.arm_fit || {}).filter(([, n]) => n.hand_fallback).map(([side, n]) => `${side} arm fitted the normal way (${n.hand_fallback})`).join('; ');
+    if (readOnly) {
+      const frozen = align.frozen ?? align.on;
+      alignText.hidden = !frozen && !align.on;
+      alignText.replaceChildren(h('span', { text: `Arms aligned by hand: ${frozen ? 'yes' : 'no'}` }),
+        align.frozen != null && align.on !== align.frozen
+          ? h('span', { class: 'changed', title: 'Changed after the approval: approve it again from Aligned', text: ` changed: now ${align.on ? 'on' : 'off'}` }) : '');
+      return;
+    }
+    const on = alignOn(race);
+    alignInput.checked = on;
+    const where = queueText(align.queue);
+    alignHint.className = 'hint' + (on && align.on && !align.shown && ['failed', 'cancelled', 'damaged'].includes(align.status) ? ' warn-text' : '');
+    alignHint.textContent = !on ? ''
+      : !align.on ? 'Saving...'
+      : align.shown ? `Hand-aligned arms shown${align.status === 'stale' ? ' (stale: use Rebuild)' : ''}${offsets(align) ? `: ${offsets(align)}` : ''}${fallback(align) ? `. ${fallback(align)}` : ''}`
+      : alignBusy(race) ? `Building hand-aligned arms...${where ? ` (${where})` : ''} The normal build is shown meanwhile.`
+      : align.status === 'failed' ? `The hand-aligned build failed${align.error ? `: ${align.error}` : ''}. The normal build is shown; untick, or use Rebuild.`
+      : `The hand-aligned build is ${align.status || 'not built'}: the normal build is shown. Use Rebuild.`;
+  }
+
   function approveBlock({ ignoreApproving = false } = {}) {
     if (!item) return 'Loading...';
     if (item.error) return `Decisions unreadable: ${item.error}`;
@@ -792,6 +860,8 @@ async function showComposite(modal, host, { readOnly }) {
     }
     const noHands = raceList().filter(r => handChoice(r)?.game && handChoice(r).join === 'wrist' && !handsInfo(r).bare_hands);
     if (noHands.length) return `Game hands at the wrist for ${noHands.map(pretty).join(', ')}, but the bare layers have no hands: rebuild them, or untick Game hands`;
+    const noAlign = raceList().filter(r => alignInfo(r) && alignOn(r) && !(alignInfo(r).on && alignInfo(r).shown));
+    if (noAlign.length) return `Align arms by hand is on for ${noAlign.map(pretty).join(', ')}, but its hand-aligned layers are not built yet: wait for the build, or untick it`;
     if (approving && !ignoreApproving) return 'Approving...';
     if (!composition.ok) return composition.reason;
     return null;
@@ -1094,15 +1164,15 @@ async function showComposite(modal, host, { readOnly }) {
     render();
   }
 
-  /** Show a Hands choice ({join: auto | wrist | elbow, game}) for the shown race now and save it in the background (the default clears the saved one). */
+  /** Show a Hands choice ({join: auto | wrist | elbow, game[, from: right | left]}) for the shown race now and save it in the background (the default clears the saved one). */
   function pickHands(next) {
     if (readOnly || !handsInfo(race)) return;
     const owner = { setId: item.id, race };
-    const form = { join: next.join, game: !!next.game };
+    const form = { join: next.join, game: !!next.game, ...(next.from && next.from !== 'own' ? { from: next.from } : {}) };
     handPicks[race] = form;
-    const isDefault = form.join === 'auto' && form.game;
+    const isDefault = form.join === 'auto' && form.game && !form.from;
     enqueue(async () => {
-      const result = await api.hands({ id: owner.setId, race: owner.race, join: isDefault ? null : form.join, game: form.game, rev: item.rev });
+      const result = await api.hands({ id: owner.setId, race: owner.race, join: isDefault ? null : form.join, game: form.game, from: form.from ?? 'own', rev: item.rev });
       if (typeof result?.rev === 'number') item.rev = result.rev;
       invalidateLists();                              // (the lists carry each outfit's hands choice)
       if (result?.hands) item.decisions.hands = result.hands;
@@ -1114,6 +1184,24 @@ async function showComposite(modal, host, { readOnly }) {
       await reload();
     });
     render();
+  }
+
+  /** Show the Align arms by hand choice of the shown race now and save it in the background; the reload that follows shows the build it asks
+   *  for (the hand-aligned one when it is published, else the normal one while the server builds it: watch() polls until then). */
+  function pickAlign(on) {
+    if (readOnly || !alignInfo(race)) return;
+    const owner = { setId: item.id, race };
+    alignPicks[race] = on;
+    drawControls();
+    enqueue(async () => {
+      const result = await api.handAlign({ id: owner.setId, race: owner.race, on, rev: item.rev });
+      if (typeof result?.rev === 'number') item.rev = result.rev;
+      if (result?.build === 'queued' || result?.build === 'retried') toast('Building hand-aligned arms for this race...', { ms: 2500 });
+      if (host.isCurrent() && item.id === owner.setId) await reload({ quiet: true });   // the builds of the unit are the chosen ones now
+    }).catch(async error => {
+      if (!error.conflict) toast(`Align arms by hand not saved: ${error.message}`);
+      await reload();
+    });
   }
 
   /** Show the Fit glove hands / Fit boot feet choice (`key`) of the shown race now and save it in the background (one write at a time, with the rev). */
@@ -1167,6 +1255,7 @@ async function showComposite(modal, host, { readOnly }) {
       for (const key of Object.keys(amounts)) delete amounts[key];   // the saved values are the truth again
       for (const key of Object.keys(shoePicks)) delete shoePicks[key];
       for (const key of Object.keys(handPicks)) delete handPicks[key];
+      for (const key of Object.keys(alignPicks)) delete alignPicks[key];
       for (const picks of Object.values(fitPicks)) for (const key of Object.keys(picks)) delete picks[key];
       if (!raceList().includes(race)) race = raceList().includes(carry.race) ? carry.race : raceList()[0] ?? null;
       // a race whose builds changed has a new raceSig: its kept list is read again (the shown one now, the others in prefetchAll)
@@ -1201,9 +1290,10 @@ async function showComposite(modal, host, { readOnly }) {
    */
   function watch() {
     const all = [...Object.values(item?.builds || {}), ...Object.values(item?.bare_builds || {})];
-    const busy = all.some(buildBusy);
-    const stalled = all.some(b => b?.task?.state === 'stalled');
-    if (!holding) status.textContent = busy ? (stalled ? 'Layer build stalled...' : 'Building layers...') : '';
+    const aligning = raceList().some(alignBusy);          // a hand-aligned variant build on its way (not in item.builds until it is published)
+    const busy = all.some(buildBusy) || aligning;
+    const stalled = all.some(b => b?.task?.state === 'stalled') || raceList().some(r => alignInfo(r)?.on && alignInfo(r).task?.state === 'stalled');
+    if (!holding) status.textContent = busy ? (stalled ? 'Layer build stalled...' : all.some(buildBusy) ? 'Building layers...' : 'Building hand-aligned arms...') : '';
     if (busy && !timer) timer = setInterval(() => reload({ quiet: true }), 2500);
     if (!busy && timer) { clearInterval(timer); timer = null; }
   }
@@ -1249,9 +1339,15 @@ async function showComposite(modal, host, { readOnly }) {
     return shoesApi() ? Object.fromEntries(raceList().filter(r => shoesInfo(r)).map(r => [r, { ...shoeChoice(r) }])) : null;
   }
 
-  /** The hands choice of every race with the hand joins, as shown: {race: {join: wrist | elbow, game}} (null for a server without the Hands box). */
+  /** The hands choice of every race with the hand joins, as shown: {race: {join: wrist | elbow, game[, from]}} (null for a server without the Hands box). */
   function handsMap() {
     return handsApi() ? Object.fromEntries(raceList().filter(r => handsInfo(r)).map(r => [r, { ...handChoice(r) }])) : null;
+  }
+
+  /** The Align arms by hand value of every race with the checkbox, as shown: {race: true | false} (null for a set / server without it). */
+  function alignMap() {
+    const races = raceList().filter(r => alignInfo(r));
+    return races.length ? Object.fromEntries(races.map(r => [r, alignOn(r)])) : null;
   }
 
   /** The Fit glove hands / Fit boot feet value (`key`) of every race with the control, as shown: {race: true | false} (null for a server without it). */
@@ -1318,7 +1414,7 @@ async function showComposite(modal, host, { readOnly }) {
       let refused = null;
       const result = await host.actThenAdvance(card, 'approve', {   // no await between the check above and the request
         rev: item.rev,
-        args: { amount: amountMap(), builds: sent.builds, bare: sent.bare, ...(shoesMap() ? { shoes: shoesMap() } : {}), ...(handsMap() ? { hands: handsMap() } : {}), ...Object.fromEntries(Object.keys(FITS).filter(key => Object.keys(fitMap(key) || {}).length).map(key => [key, fitMap(key)])) },
+        args: { amount: amountMap(), builds: sent.builds, bare: sent.bare, ...(shoesMap() ? { shoes: shoesMap() } : {}), ...(handsMap() ? { hands: handsMap() } : {}), ...(alignMap() ? { hand_align: alignMap() } : {}), ...Object.fromEntries(Object.keys(FITS).filter(key => Object.keys(fitMap(key) || {}).length).map(key => [key, fitMap(key)])) },
         onError: error => { refused = error; },
       });
       if (!result && refused?.conflict && host.isCurrent()) await explainRefusal(sent, refused);

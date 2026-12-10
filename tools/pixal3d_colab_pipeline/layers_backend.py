@@ -241,9 +241,10 @@ def input_files(source, lod):
     return out
 
 
-def submit(root, source, lod, fingerprint, mirror=None, expect_source_sha256=None, module_path=None):
+def submit(root, source, lod, fingerprint, mirror=None, expect_source_sha256=None, module_path=None, arm_align=None):
     """Hand one layer build to the Colab queue, or take over the job an earlier client of the SAME build left behind (same identity, LOD and
-    fingerprint, its client gone, not failed): nothing is built twice after a Kill & retry or an app restart. Returns (lid, adopted)."""
+    fingerprint, its client gone, not failed): nothing is built twice after a Kill & retry or an app restart. Returns (lid, adopted).
+    `arm_align` ('hand', user 2026-12-10): the hand-aligned variant build (build.py --arm-align); it has its own fingerprint, so its own lid."""
     source = Path(source).resolve()
     identity = list(source.parts[-4:])
     prefix = lid_prefix(identity, lod, fingerprint)
@@ -260,7 +261,7 @@ def submit(root, source, lod, fingerprint, mirror=None, expect_source_sha256=Non
             return lid, True
     lid = f'{prefix}{attempt + 1}'
     spec = {'source': str(source), 'identity': identity, 'lod': lod, 'mirror': mirror, 'expect_source_sha256': expect_source_sha256,
-            'fingerprint': fingerprint, 'module': module_path, 'files': input_files(source, lod)}
+            'fingerprint': fingerprint, 'module': module_path, 'files': input_files(source, lod)} | ({'arm_align': arm_align} if arm_align else {})
     write_json(job_dir(root, lid) / STATE, {'rid': lid, 'attempt': attempt + 1, 'state': 'staged', 'spec': spec, 'client': me(), 'updated_at': now(),
                                             'error': None, 'requeues': 0, 'gone_requeues': 0,
                                             'history': [{'state': 'staged', 'at': now(), 'note': f'handed over by client {os.getpid()}'}]})
@@ -290,7 +291,7 @@ def stage_inputs(out, state, code_hash, root=None):
     job = {'rid': rid, 'kind': 'layers', 'code': code_hash, 'identity': spec['identity'], 'lod': spec['lod'], 'mirror': spec.get('mirror'),
            'expect_source_sha256': spec.get('expect_source_sha256'), 'fingerprint': spec['fingerprint'], 'files': spec['files'],
            'inputs_bytes': size, 'inputs_tgz_bytes': (folder / 'inputs.tgz').stat().st_size, 'inputs_sha256': file_sha256(folder / 'inputs.tgz'),
-           'created_at': now()}
+           'created_at': now()} | ({'arm_align': spec['arm_align']} if spec.get('arm_align') else {})
     write_json(folder / 'job.json', job)
     return folder, job
 

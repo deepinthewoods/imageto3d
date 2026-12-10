@@ -605,9 +605,9 @@ class RunnerTest(unittest.TestCase):
         self.assertIn('colour_lod_s', steps['timings'])
 
     def test_a_spec_of_older_code_follows_the_snapshot_config(self):
-        code, steps = self.run_job()                        # no `colour_lod` in the spec: config.json of the snapshot (on, all four)
+        code, steps = self.run_job()                        # no `colour_lod` in the spec: config.json of the snapshot (on, 0p4c)
         self.assertEqual(code, 0)
-        self.assertEqual(self.calls[1][3], ['0p8c', '0p4c', '0p2c', '0p1c'])
+        self.assertEqual(self.calls[1][3], ['0p4c'])
 
     def test_switched_off_and_a_failure_never_fail_the_job(self):
         code, steps = self.run_job({'enabled': False, 'levels': ['0p4c']})

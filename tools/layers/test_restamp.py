@@ -181,6 +181,26 @@ class RestampTest(Base):
         self.assertEqual((report['ok'], row['old'], row['not_listed'], row['restamped'], row['verification']['samples']), (True, 1, 1, 0, []))
         self.assertEqual(self.pointer()['fingerprint'], self.old_fp)
 
+    def test_a_hand_aligned_variant_pointer_is_an_entry_of_its_own(self):
+        """`current_<lod>__hand.json` (user 2026-12-10): listed beside the unit's normal pointer with `arm_align`, with its OWN old and new
+        fingerprints; a pointer with an unknown variant suffix is not this builder's and is ignored."""
+        outfit = make_module(self.tmp, set_name='set_o', kind='outfit')
+        self.stub.module, self.stub.expected = 'outfit', ['outfit']
+        self.patch.stop()
+        try:
+            self.assertEqual(build.build_module(outfit, '0p2', outfit / 'layers', gpu=False)['status'], 'ok')
+            self.assertEqual(build.build_module(outfit, '0p2', outfit / 'layers', gpu=False, arm_align='hand')['status'], 'ok')
+        finally:
+            self.patch.start()
+        (outfit / 'layers' / 'current_0p2__other.json').write_text('{}', encoding='utf-8')
+        entries = [e for e in restamp.published(self.tmp, self.tmp / 'no_bare') if e['kind'] == 'outfit']
+        self.assertEqual([(e['lod'], e['arm_align'], e['pointer'].name) for e in entries],
+                         [('0p2', None, 'current_0p2.json'), ('0p2', 'hand', 'current_0p2__hand.json')])
+        restamp.classify(entries, restamp.load_baseline(self.baseline)['code_parts'])
+        self.assertEqual([e['state'] for e in entries], ['old', 'old'])
+        self.assertEqual(len({e['old_fp'] for e in entries} | {e['new_fp'] for e in entries}), 4)
+        self.assertEqual(entries[1]['new_fp'], build.fingerprint_module(outfit, '0p2', arm_align='hand'))
+
     def test_a_baseline_of_another_fingerprint_schema_is_refused(self):
         data = json.loads(self.baseline.read_text())
         data['fp_schema'] = build.FP_SCHEMA + 1

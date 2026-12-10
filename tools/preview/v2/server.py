@@ -68,9 +68,9 @@ PLACEHOLDER = ('<!doctype html><html><head><meta charset="utf-8"><title>Preview 
                '<p>Preview v2 backend is running. The web app (tools/preview/web/index.html) has not been written yet.</p></body></html>')
 META = re.compile(r'<meta\s+name="v2-token"[^>]*>', re.I)
 BAD_PATH_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')       # drive letters / alternate streams / wildcards: none belongs in a served path
-POST_PATHS = ('/api/v2/action', '/api/v2/lod', '/api/v2/thumbnail', '/api/v2/amount', '/api/v2/shoes', '/api/v2/hands', '/api/v2/hand_fit', '/api/v2/foot_fit', '/api/v2/queue',
-              '/api/v2/label_edits', '/api/v2/mirror', '/api/v2/cut_mesh')
-COMPUTE_POSTS = ('/api/v2/cut_mesh',)   # POSTs that only compute an answer and write nothing: answered by a read-only server too (the knife's effective mesh)
+POST_PATHS = ('/api/v2/action', '/api/v2/lod', '/api/v2/thumbnail', '/api/v2/amount', '/api/v2/shoes', '/api/v2/hands', '/api/v2/hand_fit', '/api/v2/foot_fit', '/api/v2/hand_align', '/api/v2/queue',
+              '/api/v2/label_edits', '/api/v2/mirror', '/api/v2/cut_mesh', '/api/v2/lod_trial')
+COMPUTE_POSTS = ('/api/v2/cut_mesh', '/api/v2/lod_trial')   # POSTs that only compute an answer or write scratch trials under experiments/: answered by a read-only server too
 SERVICES_OFF = 'service management is off (start the server with --manage-services)'
 CREDITS_TTL = 20.0               # seconds a credits snapshot (Hyper3D submission scan) is reused by GET /api/v2/queue
 
@@ -426,6 +426,19 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                     self.fail(404, str(exc))
                 except (ValueError, KeyError, TypeError, OSError) as exc:
                     self.fail(400, str(exc))
+            elif path == '/api/v2/lod_trial':            # LOD / decimation A/B lab (lod_trial.py; non-destructive under experiments/lod_ab_trial/)
+                try:
+                    import lod_trial
+                    s = (query.get('set') or [''])[0]
+                    if s:
+                        self.send_json(200, lod_trial.get_unit_view(root, s, (query.get('job') or [''])[0],
+                                                                    (query.get('race') or [''])[0], (query.get('module') or [''])[0]))
+                    else:
+                        self.send_json(200, lod_trial.list_modules(root))
+                except FileNotFoundError as exc:
+                    self.fail(404, str(exc))
+                except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+                    self.fail(400, str(exc))
             elif path.startswith('/api/'):
                 self.send_error(404)
             elif path.startswith('/files/'):
@@ -482,9 +495,10 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                     self.send_json(200, result)
                     return
                 body = json.loads(self.read_body(paint_labels.POST_LIMIT if split.path in ('/api/v2/label_edits', '/api/v2/cut_mesh') else BODY_LIMIT))
+                import lod_trial
                 handler = {'/api/v2/action': actions.perform, '/api/v2/lod': actions.set_lod, '/api/v2/amount': actions.set_amount, '/api/v2/shoes': actions.set_shoes, '/api/v2/hands': actions.set_hands,
-                           '/api/v2/hand_fit': actions.set_hand_fit, '/api/v2/foot_fit': actions.set_foot_fit, '/api/v2/queue': lambda r, b: actions.queue_op(r, b, ctx), '/api/v2/label_edits': paint_labels.save,
-                           '/api/v2/mirror': actions.set_mirror, '/api/v2/cut_mesh': paint_labels.cut_mesh}[split.path]
+                           '/api/v2/hand_fit': actions.set_hand_fit, '/api/v2/foot_fit': actions.set_foot_fit, '/api/v2/hand_align': actions.set_hand_align, '/api/v2/queue': lambda r, b: actions.queue_op(r, b, ctx), '/api/v2/label_edits': paint_labels.save,
+                           '/api/v2/mirror': actions.set_mirror, '/api/v2/cut_mesh': paint_labels.cut_mesh, '/api/v2/lod_trial': lod_trial.run_trial}[split.path]
                 result = handler(root, body)
                 if split.path == '/api/v2/queue' and isinstance(body, dict) and body.get('op') == 'settings' and ctx.get('hosts') is not None:
                     # newly allowed host names are accepted at once (a removed one only after a restart)

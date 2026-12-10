@@ -81,7 +81,9 @@ def load_baseline(path):
 
 
 def published(root=ROOT, bare_root=None):
-    """Every pointer of a published build under `root`: [{kind, race, lod, out_root, pointer, module (the module dir, None for bare)}]."""
+    """Every pointer of a published build under `root`: [{kind, race, lod, out_root, pointer, module (the module dir, None for bare),
+    arm_align (None, or 'hand' for a hand-aligned variant build `current_<lod>__hand.json`, user 2026-12-10: a build of its own with its own
+    fingerprint, sampled and re-stamped like any other of its kind)}]."""
     root = Path(root)
     out = []
     models = root / 'models'
@@ -89,12 +91,15 @@ def published(root=ROOT, bare_root=None):
         for ptr in sorted(models.glob('*/*/*/*/layers/current_*.json')):
             module = ptr.parent.parent
             if module.name in MODULE_KINDS:
-                out.append({'kind': module.name, 'race': module.parent.name, 'lod': ptr.stem[len('current_'):], 'out_root': ptr.parent, 'pointer': ptr,
-                            'module': module})
+                lod, _sep, variant = ptr.stem[len('current_'):].partition(build.VARIANT_SEP)
+                if variant and variant not in build.ARM_ALIGN:
+                    continue                                          # not a pointer this builder writes
+                out.append({'kind': module.name, 'race': module.parent.name, 'lod': lod, 'out_root': ptr.parent, 'pointer': ptr,
+                            'module': module, 'arm_align': variant or None})
     bare_root = Path(bare_root) if bare_root else root / 'tools' / 'preview' / 'cache' / 'layers'
     if bare_root.is_dir():
         for ptr in sorted(bare_root.glob('*/current_bare.json')):
-            out.append({'kind': 'bare', 'race': ptr.parent.name, 'lod': None, 'out_root': ptr.parent, 'pointer': ptr, 'module': None})
+            out.append({'kind': 'bare', 'race': ptr.parent.name, 'lod': None, 'out_root': ptr.parent, 'pointer': ptr, 'module': None, 'arm_align': None})
     return out
 
 
@@ -106,7 +111,8 @@ def fingerprints(entry, code):
     module, lod = Path(entry['module']), entry['lod']
     source = b.build_source(module, lod)
     spec = b.mirror_spec(module)
-    return build.fingerprint_module(source, lod, spec, code=code), build.fingerprint_module(source, lod, spec), source, spec
+    variant = {'arm_align': entry['arm_align']} if entry.get('arm_align') else {}          # (a hand-aligned variant build: its own fingerprint)
+    return build.fingerprint_module(source, lod, spec, code=code, **variant), build.fingerprint_module(source, lod, spec, **variant), source, spec
 
 
 def classify(entries, code):
@@ -114,7 +120,7 @@ def classify(entries, code):
     for e in entries:
         rec = build._read_json(e['pointer'])
         e['record'] = rec
-        if not isinstance(rec, dict) or rec.get('status') != 'ok' or not isinstance(rec.get('build_id'), str) or rec.get('kind') != e['kind'] \
+        if not isinstance(rec, dict) or rec.get('status') != 'ok' or not isinstance(rec.get('build_id'), str) or rec.get('kind') != e['kind'] or rec.get('arm_align') != e.get('arm_align') \
                 or build._read_json(Path(e['out_root']) / rec['build_id'] / 'build.json') != rec:
             e['state'] = 'invalid'
             continue
@@ -158,7 +164,7 @@ def compare_glb(ref, new, tol=TOL):
     return problems
 
 
-def compare_build(pub_dir, new_dir, tol=TOL, new_metrics=()):
+def compare_build(pub_dir, new_dir, tol=TOL, new_metrics=(), accept_contract=False):
     """{'ok', 'slots': {slot: 'bytes' | 'arrays' | [problems]}, 'metrics': [differences], 'problems'} of a rebuilt build against the published one."""
     pub, new = build._read_json(Path(pub_dir) / 'build.json'), build._read_json(Path(new_dir) / 'build.json')
     out = {'ok': False, 'slots': {}, 'metrics': [], 'problems': []}
@@ -168,7 +174,10 @@ def compare_build(pub_dir, new_dir, tol=TOL, new_metrics=()):
     if sorted(pub.get('slots') or {}) != sorted(new.get('slots') or {}):
         out['problems'].append(f"slots {sorted(pub.get('slots') or {})} vs {sorted(new.get('slots') or {})}")
         return out
-    for key in ('required', 'optional', 'contract', 'kind', 'race', 'lod', 'mirror', 'warnings'):
+    for key in ('required', 'optional', 'contract', 'kind', 'race', 'lod', 'mirror', 'arm_align', 'warnings'):
+        if key == 'contract' and accept_contract and pub.get(key) in build.CONTRACTS and new.get(key) == build.CONTRACT:
+            out.setdefault('contract_accepted', f'{pub.get(key)!r} -> {new.get(key)!r}')   # `--accept-contract`: a contract bump that adds slots only
+            continue                                                                      # other kinds have (2026-12-10: 3 -> 4); the build keeps its own
         if pub.get(key) != new.get(key):
             out['problems'].append(f'{key}: {pub.get(key)!r} vs {new.get(key)!r}')
     for slot in sorted(pub['slots']):
@@ -212,7 +221,7 @@ def rebuild(entry, scratch):
     if entry['kind'] == 'bare':
         cmd += ['bare', entry['race']]
     else:
-        cmd += ['module', str(entry['source']), '--lod', entry['lod']] + (['--mirror', entry['mirror']] if entry['mirror'] else [])
+        cmd += ['module', str(entry['source']), '--lod', entry['lod']] + (['--mirror', entry['mirror']] if entry['mirror'] else []) +             (['--arm-align', entry['arm_align']] if entry.get('arm_align') else [])
     cmd += ['--out', str(scratch), '--force'] + ([] if rec.get('gpu') else ['--cpu'])
     run = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace')
     try:
@@ -222,7 +231,7 @@ def rebuild(entry, scratch):
     return res, (scratch / res['build_id'] if res.get('status') == 'ok' else None)
 
 
-def verify(kind, entries, n, scratch_root, log=print, tol=TOL, new_metrics=()):
+def verify(kind, entries, n, scratch_root, log=print, tol=TOL, new_metrics=(), accept_contract=False):
     """Rebuild a sample of `entries` (the `old` builds of one kind) and compare: {'ok', 'samples': [{module, race, lod, build_id, seconds, ok,
     slots, problems}]}. No `old` build: ok with no samples (nothing to re-stamp either)."""
     out = {'ok': True, 'samples': []}
@@ -238,7 +247,7 @@ def verify(kind, entries, n, scratch_root, log=print, tol=TOL, new_metrics=()):
         elif res.get('fingerprint') != e['new_fp']:
             row.update({'ok': False, 'problems': ['the rebuild has another fingerprint than the one that would be stamped (inputs or code changed meanwhile)']})
         else:
-            cmp_ = compare_build(Path(e['out_root']) / rec['build_id'], new_dir, tol, new_metrics)
+            cmp_ = compare_build(Path(e['out_root']) / rec['build_id'], new_dir, tol, new_metrics, accept_contract)
             row.update({'ok': cmp_['ok'], 'slots': cmp_['slots'], 'problems': cmp_['problems']})
         out['samples'].append(row)
         out['ok'] = out['ok'] and row['ok']
@@ -283,7 +292,8 @@ def restamp(entry, baseline_name, note, evidence):
     return 'restamped'
 
 
-def run(baseline_path, kinds, sample=3, scratch=None, apply=False, root=ROOT, bare_root=None, log=print, tol=TOL, only=None, new_metrics=()):
+def run(baseline_path, kinds, sample=3, scratch=None, apply=False, root=ROOT, bare_root=None, log=print, tol=TOL, only=None, new_metrics=(),
+        accept_contract=False):
     """The `run` command; returns the report dict (see the module doc)."""
     baseline = load_baseline(baseline_path)
     code = baseline['code_parts']
@@ -315,7 +325,7 @@ def run(baseline_path, kinds, sample=3, scratch=None, apply=False, root=ROOT, ba
                 row['not_listed'] = len(old) - len(listed)
                 log(f"{kind}: --only {Path(only).name}: {len(listed)} of the {len(old)} current builds are listed, {row['not_listed']} are only counted")
                 old = listed
-            row['verification'] = verify(kind, old, sample, scratch_root, log, tol, new_metrics) if old else {'ok': True, 'samples': []}
+            row['verification'] = verify(kind, old, sample, scratch_root, log, tol, new_metrics, accept_contract) if old else {'ok': True, 'samples': []}
             if not row['verification']['ok']:
                 ok = False
                 row['restamped'] = 0
@@ -356,6 +366,8 @@ def main(argv=None):
     b.add_argument('--new-metric', action='append', default=[], help='a metrics key the code change adds (only in the new build): not a difference')
     b.add_argument('--tol', type=float, default=TOL, help='limit in metres of the position / morph / colour / metric comparison (default 1e-6)')
     b.add_argument('--only', help='text file of module dirs or pointer paths: sample and re-stamp only the builds of those modules')
+    b.add_argument('--accept-contract', action='store_true', help='a published build of an older contract the builder still accepts is not a '
+                   'difference when the rebuild has the current contract (a contract bump that only adds slots of other kinds)')
     args = ap.parse_args(argv)
     if args.cmd == 'snapshot':
         data = snapshot(args.baseline, args.note)
@@ -366,7 +378,8 @@ def main(argv=None):
     if bad or not kinds or args.sample < 1 or not args.tol > 0 or (args.only and not Path(args.only).is_file()):
         print(f"unknown kind(s) {bad}: one or more of {', '.join(KINDS)}; --sample at least 1; --tol above 0; --only an existing file", file=sys.stderr)
         return 2
-    report = run(args.baseline, kinds, args.sample, args.scratch, args.apply, tol=args.tol, only=args.only, new_metrics=tuple(args.new_metric))
+    report = run(args.baseline, kinds, args.sample, args.scratch, args.apply, tol=args.tol, only=args.only, new_metrics=tuple(args.new_metric),
+                 accept_contract=args.accept_contract)
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=1, default=str), encoding='utf-8')
     return 0 if report['ok'] else 1

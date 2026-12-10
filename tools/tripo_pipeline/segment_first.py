@@ -654,6 +654,188 @@ def simplify(v, f, error, locked):
     return ids[dest[:count].reshape(-1, 3).astype(np.int64)], float(result.value)
 
 
+def simplify_with_role_attributes(v, f, face_role, n_classes, error, attr_weight=0.05, locked=None,
+                                  role_weights=None, ridge_mult=None):
+    """Attribute-guided QEM simplification using `meshopt_simplifyWithAttributes` (single manifold pass).
+
+    Converts per-face roles into area-weighted per-vertex role probability vectors `(V, n_classes)`.
+    When `role_weights` is given (our smooth asymmetric attr_qem, 2026-12-06), `ridge_mult` defaults to
+    `0.0` (pure smooth probabilities: zero tiny-triangle ridge spike, crisp aligned borders). When
+    called with the legacy signature (`role_weights=None, ridge_mult=None`), keeps `ridge_mult=2.0`.
+
+    `role_weights`: optional sequence of length `n_classes` giving per-role weights (e.g. stronger on
+    `tertiary`/yellow trim and gentler on `base`/`primary`/`secondary`). Returns `(reduced_faces, meshopt_error)`.
+    """
+    ids, inv = np.unique(f, return_inverse=True)
+    vv = np.ascontiguousarray(v[ids], np.float32)
+    ff = np.ascontiguousarray(inv.reshape(-1, 3), np.uint32)
+    tri = v[f]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2.0
+    nv = len(vv)
+    role_i = np.clip(np.asarray(face_role, np.int64), 0, n_classes - 1)
+    if ridge_mult is None:
+        ridge_mult = 0.0 if role_weights is not None else 2.0
+    use_ridge = float(ridge_mult) > 0.0
+    n_attr = n_classes + (1 if use_ridge else 0)
+    attrs = np.zeros((nv, n_attr), dtype=np.float32)
+    wsum = np.zeros(nv, dtype=np.float32)
+    for k in range(3):
+        v_k = ff[:, k]
+        np.add.at(attrs[:, :n_classes], (v_k, role_i), area)
+        np.add.at(wsum, v_k, area)
+    attrs[:, :n_classes] /= np.maximum(wsum[:, None], 1e-20)
+    if use_ridge:
+        n_present = (attrs[:, :n_classes] > 1e-4).sum(axis=1)
+        attrs[:, n_classes] = (n_present >= 2).astype(np.float32)
+    attrs = np.ascontiguousarray(attrs, np.float32)
+    if role_weights is not None:
+        rw = [float(x) for x in role_weights]
+        if len(rw) != n_classes:
+            raise ValueError(f'role_weights length {len(rw)} != n_classes {n_classes}')
+        weights = np.ascontiguousarray(rw + ([float(attr_weight) * float(ridge_mult)] if use_ridge else []), dtype=np.float32)
+    else:
+        weights = np.ascontiguousarray(np.full(n_attr, float(attr_weight), dtype=np.float32))
+        if use_ridge:
+            weights[n_classes] = float(attr_weight) * float(ridge_mult)
+    locks = np.zeros(nv, np.uint8)
+    if locked is not None:
+        locks[np.asarray(locked, bool)[ids]] = 1
+    dest = np.empty(ff.size, np.uint32)
+    result = C.c_float()
+    stride = int(n_attr * 4)
+    count = _SIMPLIFY(
+        dest.ctypes.data, ff.ctypes.data, ff.size, vv.ctypes.data, nv, 12,
+        attrs.ctypes.data, stride, weights.ctypes.data, int(n_attr),
+        locks.ctypes.data, 0, float(error), 4, C.byref(result),
+    )
+    if count == 0:
+        raise ValueError('No triangles survived the attribute-guided error limit')
+    return ids[dest[:count].reshape(-1, 3).astype(np.int64)], float(result.value)
+
+
+# Default asymmetric role-weight multipliers relative to geometric error `err` (height=2 units):
+# gentler on large-area roles (base/primary/secondary), stronger on small trim roles (tertiary/accent).
+ASYM_WEIGHT_MULT = {'base': 1.2, 'primary': 1.2, 'secondary': 1.2, 'tertiary': 4.5, 'accent': 3.5}
+BUDGET_BANDS = {
+    'outfit': (1200, 1850),
+    'body_armor': (1200, 1900),
+    'right_gauntlet_boot': (700, 1200),
+}
+
+
+def asymmetric_role_weights(role_names, error, base_mult=1.2, trim_mult=4.5, trim_roles=('tertiary', 'accent')):
+    """Per-class attribute weights scaled to `error` (height=2): stronger on trim roles (yellow/accent),
+    gentler on large regions so straight/flat regions simplify cleanly while small buttons/trim survive."""
+    trim_set = set(trim_roles)
+    return [float(error) * (trim_mult if name in trim_set else base_mult) for name in role_names]
+
+
+def simplify_budget_guided(v, f, face_role, n_classes, role_names, target_wear=(1200, 1850),
+                           err_bounds=(0.003, 0.020), base_mult=1.2, trim_mult=4.5,
+                           trim_roles=('tertiary', 'accent'), max_iters=5):
+    """Recommendation C (+ A): budget-guided smooth attribute-guided QEM.
+
+    Precomputes per-vertex smooth role probabilities ONCE, then binary-searches `err` in `err_bounds`
+    (height=2 units; 0.003 = 0.15% height .. 0.020 = 1.0% height) so the estimated wearable triangle
+    count lands cleanly inside `target_wear = (lo, hi)` (aiming at its geometric midpoint).
+    Returns `(reduced_faces, info)` with `err_used`, `fraction_used`, `iterations`, `est_wearable_tris`.
+    """
+    ids, inv = np.unique(f, return_inverse=True)
+    vv = np.ascontiguousarray(v[ids], np.float32)
+    ff = np.ascontiguousarray(inv.reshape(-1, 3), np.uint32)
+    tri = v[f]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2.0
+    nv = len(vv)
+    role_i = np.clip(np.asarray(face_role, np.int64), 0, n_classes - 1)
+    attrs = np.zeros((nv, n_classes), dtype=np.float32)
+    wsum = np.zeros(nv, dtype=np.float32)
+    for k in range(3):
+        v_k = ff[:, k]
+        np.add.at(attrs, (v_k, role_i), area)
+        np.add.at(wsum, v_k, area)
+    attrs /= np.maximum(wsum[:, None], 1e-20)
+    attrs = np.ascontiguousarray(attrs, np.float32)
+    # Vertex garment probability (1 - base_prob) lets us estimate wearable triangle count in O(len(F_red)) with zero KD-tree cost
+    v_wear = (1.0 - attrs[:, 0]) if n_classes > 1 else np.ones(nv, dtype=np.float32)
+    locks = np.zeros(nv, np.uint8)
+    dest = np.empty(ff.size, np.uint32)
+    stride = int(n_classes * 4)
+
+    lo_w, hi_w = float(target_wear[0]), float(target_wear[1])
+    mid_w = (lo_w * hi_w) ** 0.5
+    e_lo, e_hi = float(err_bounds[0]), float(err_bounds[1])
+
+    def _run(err_val):
+        rw = asymmetric_role_weights(role_names, err_val, base_mult=base_mult, trim_mult=trim_mult, trim_roles=trim_roles)
+        weights = np.ascontiguousarray(rw, dtype=np.float32)
+        res = C.c_float()
+        cnt = _SIMPLIFY(
+            dest.ctypes.data, ff.ctypes.data, ff.size, vv.ctypes.data, nv, 12,
+            attrs.ctypes.data, stride, weights.ctypes.data, int(n_classes),
+            locks.ctypes.data, 0, float(err_val), 4, C.byref(res),
+        )
+        if cnt == 0:
+            return None, 0, 0.0
+        f_local = dest[:cnt].reshape(-1, 3)
+        est_wear = int((v_wear[f_local].mean(axis=1) >= 0.5).sum())
+        return ids[f_local.astype(np.int64)], est_wear, float(res.value)
+
+    # Start at standard 0.4% (err = 0.008) clipped to bounds
+    cur_err = min(max(0.008, e_lo), e_hi)
+    best = None
+    best_dist = float('inf')
+    trace = []
+    lo_bound, hi_bound = e_lo, e_hi
+
+    for it in range(max(1, int(max_iters))):
+        f_red, est_w, merr = _run(cur_err)
+        if f_red is None:
+            hi_bound = cur_err
+            cur_err = 0.5 * (lo_bound + hi_bound)
+            continue
+        # Score: 0 inside [lo_w, hi_w] preferring closeness to mid_w; outside penalized by relative distance
+        if lo_w <= est_w <= hi_w:
+            dist = abs(est_w - mid_w) / max(hi_w - lo_w, 1.0) * 0.1
+        else:
+            dist = abs(est_w - (lo_w if est_w < lo_w else hi_w)) / max(mid_w, 1.0) + 1.0
+        trace.append({'err': round(cur_err, 5), 'fraction': round(cur_err / 2.0, 5), 'full': int(len(f_red)), 'est_wear': int(est_w)})
+        if dist < best_dist:
+            best_dist = dist
+            best = (f_red, cur_err, est_w, merr)
+        if lo_w <= est_w <= hi_w:
+            break
+        if est_w > hi_w:
+            # Too many triangles -> need larger error
+            lo_bound = cur_err
+            # Secant/geometric step toward higher error (triangles scale roughly ~ 1/err)
+            guess = cur_err * min(max(est_w / mid_w, 1.25), 2.5)
+            cur_err = min(hi_bound, guess) if guess < hi_bound else 0.5 * (lo_bound + hi_bound)
+        else:
+            # Too few triangles -> need smaller error
+            hi_bound = cur_err
+            guess = cur_err * max(min(est_w / mid_w, 0.8), 0.4)
+            cur_err = max(lo_bound, guess) if guess > lo_bound else 0.5 * (lo_bound + hi_bound)
+        if abs(hi_bound - lo_bound) < 2e-4:
+            break
+
+    if best is None:
+        raise ValueError('Budget-guided simplification produced no valid mesh')
+    f_red, err_used, est_w, merr = best
+    info = {
+        'mode': 'budget_qem',
+        'err_used': round(float(err_used), 6),
+        'fraction_used': round(float(err_used) / 2.0, 6),
+        'meshopt_error': float(merr),
+        'est_wearable_tris': int(est_w),
+        'target_wear': [int(lo_w), int(hi_w)],
+        'base_mult': float(base_mult),
+        'trim_mult': float(trim_mult),
+        'iterations': len(trace),
+        'trace': trace,
+    }
+    return f_red, info
+
+
 def cancel_pairs_np(v, f):
     """adaptive_cleanup04.cancel_pairs without bpy: drop opposite-wound duplicate triangle pairs."""
     key = np.sort(f, axis=1)

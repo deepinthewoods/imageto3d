@@ -6,7 +6,7 @@ Runs inside the code snapshot (layers_code.py) extracted at /content/l3d/code/<h
 with the job's four input files (`<set>/<job>/<race>/<module>/` = the same last four path parts as on the PC: they are the build's identity).
 The command is the one the PC runs after its post-select step, CPU path:
 
-  tools/layers/build.py module <module dir> --lod <lod> --out <out root> --cpu [--expect-source-sha256 HEX] [--mirror SPEC]
+  tools/layers/build.py module <module dir> --lod <lod> --out <out root> --cpu [--expect-source-sha256 HEX] [--mirror SPEC] [--arm-align hand]
 
 Writes <result dir>/verdict.json = {verdict (build.py's last stdout line: the build record, or its failure), timings {build_s, total_s},
 host {cpus, ram_gb, python, numpy, scipy, max_child_rss_mb}, code, rid, remote_root} and, for a build that worked, <result dir>/build/ = the
@@ -73,6 +73,8 @@ def build_command(job, module, out_root, python=None):
         command += ['--expect-source-sha256', job['expect_source_sha256']]
     if job.get('mirror'):
         command += ['--mirror', job['mirror']]
+    if job.get('arm_align'):                                            # the hand-aligned variant build (user 2026-12-10)
+        command += ['--arm-align', job['arm_align']]
     return command
 
 

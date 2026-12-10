@@ -11,7 +11,7 @@ let current = null;
  * confirmDialog({title, lines: [text], confirm: 'Stop', danger: true}) -> Promise<boolean>
  * A second call while one is open resolves false at once.
  */
-export function confirmDialog({ title, lines = [], confirm = 'Confirm', danger = false, content = null } = {}) {   // PHASE 5: `content` (a Node: ticks, a view list) sits between the lines and the buttons
+export function confirmDialog({ title, lines = [], confirm = 'Confirm', danger = false, content = null, onConfirmButton = null } = {}) {   // PHASE 5: `content` (a Node: ticks, a view list) sits between the lines and the buttons
   if (current) return Promise.resolve(false);
   return new Promise(resolve => {
     const previous = document.activeElement;
@@ -31,6 +31,7 @@ export function confirmDialog({ title, lines = [], confirm = 'Confirm', danger =
     const ok = button(confirm, event => { if (!(held && event?.detail === 0)) done(true); }, danger ? 'danger' : 'primary');
     cancel.dataset.fk = 'confirm-cancel';
     ok.dataset.fk = 'confirm-ok';
+    if (typeof onConfirmButton === 'function') onConfirmButton(ok);
     function onKey(event) {
       if (activationRepeat(event)) { held = true; event.preventDefault(); }          // a held Enter / Space never activates a button
       else if (isActivationKey(event)) held = false;                                    // a fresh press starts over

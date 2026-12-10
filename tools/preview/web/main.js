@@ -17,6 +17,7 @@ import { showApproved } from './approved.js';
 import { showModel3d } from './model3d.js';
 import { showAligned, showCompleted } from './aligned.js';
 import { mountMix } from './mix.js';
+import { mountLodLab } from './lod_lab.js';
 import { mountQueue } from './queue.js';
 import { mountReleaseAll } from './release_all.js';
 import { saveStashedPaint } from './paint_stash.js';
@@ -85,7 +86,7 @@ function syncPage() {
   $('page').hidden = !isPage(active);
   $('filters').hidden = isPage(active);
   if (isPage(active) && !page && state.loaded) {
-    const mount = active === 'mix' ? mountMix : mountQueue;
+    const mount = active === 'mix' ? mountMix : active === 'lod_lab' ? mountLodLab : mountQueue;
     page = { tab: active, ...mount($('page')) };
   }
 }

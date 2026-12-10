@@ -679,7 +679,7 @@ class Orchestrator:
         else:
             if not args.get('module_dir') or args.get('lod') not in decisions.ALL_LODS:
                 return 'the task names no module / LOD'
-            ptr = builds.pointer_at(Path(args['module_dir']), args['lod'], fresh=True)
+            ptr = builds.pointer_at(Path(args['module_dir']), args['lod'], fresh=True, variant=builds.task_variant(task))   # (a variant task: its own pointer)
         if not ptr or ptr.get('build_id') != build_id:
             return f'the builder reported {build_id} but it is not the valid publication'
         return None
@@ -1015,6 +1015,9 @@ class Orchestrator:
     def _needs_work(self, info: dict) -> bool:
         if any(rec['status'] in ('none', builds.DAMAGED) for rec in info['builds'].values()):
             return True
+        # a hand-aligned variant build that is wanted ("Align arms by hand" on for its race) and not there (a lost queue row, a damaged build)
+        if any(parts[builds.HAND]['status'] in ('none', builds.DAMAGED) for parts in (info.get('build_parts') or {}).values()):
+            return True
         return any(not builds.bare_pointer(self.root, race) and (info.get('bare_builds') or {}).get(race, {}).get('status') != builds.CANCELLED
                    for race in info['races'])
 
@@ -1044,6 +1047,8 @@ class Orchestrator:
             return False
         entry = ((info['decisions']['lod_approval'] or {}).get('units') or {}).get(task.get('unit'))
         gen = decisions.approval_gen(info['decisions']['lod_approval'])
+        if builds.task_variant(task) and not actions.variant_wanted(info['decisions'], task):
+            return False                                       # a variant build nobody asks for any more ("Align arms by hand" unticked)
         return isinstance(entry, dict) and entry.get('job') == args.get('job') and entry.get('lod') == args.get('lod') and \
             bool(entry.get('glb_sha256')) and entry.get('glb_sha256') == args.get('glb_sha256') and task.get('approval_gen') in (None, gen)
 
@@ -1175,6 +1180,8 @@ class Orchestrator:
         argv = [sys.executable, str(POST_SELECT_PY), 'module', str(args['module_dir']), '--lod', str(args['lod']), '--out', str(Path(args['module_dir']) / 'layers')]
         if isinstance(args.get('glb_sha256'), str):
             argv += ['--expect-source-sha256', args['glb_sha256']]
+        if builds.task_variant(task):                          # the unit's hand-aligned variant build (user 2026-12-10): build.py --arm-align
+            argv += ['--arm-align', str(builds.task_variant(task))]
         return argv
 
     def colab_argv(self, task: dict) -> list[str]:
@@ -1185,6 +1192,8 @@ class Orchestrator:
                 '--out', str(Path(args['module_dir']) / 'layers'), '--root', str(self.root)]
         if isinstance(args.get('glb_sha256'), str):
             argv += ['--expect-source-sha256', args['glb_sha256']]
+        if builds.task_variant(task):                          # the hand-aligned variant build goes to Colab like any layer build
+            argv += ['--arm-align', str(builds.task_variant(task))]
         return argv
 
     def _bare_current(self, race: str) -> bool:
@@ -1209,11 +1218,14 @@ class Orchestrator:
         if running >= limit and room <= 0:
             return 0
         open_bare = {t['unit'] for t in self.queue.tasks(state=taskqueue.OPEN, lane='bare')}
+        present = bool((pool or {}).get('present'))
         started = 0
-        for task in self.queue.next_queued(LAYER_LANES, 100 + 2 * max(0, room), now):
+        for task in self.queue.next_queued(LAYER_LANES, 200 + 2 * max(0, room), now):
             if running >= limit and room <= 0:
                 break
             args = task.get('args') or {}
+            if args.get('away_only') and present:
+                continue                                       # away-only batch rebuilds wait until the user is idle >= AWAY_IDLE_S
             where = 'local'
             if task['lane'] == 'layers' and colab['location'] in ('colab', 'auto'):
                 if colab['location'] == 'colab' or (running >= limit and colab['ready']):
@@ -1243,10 +1255,18 @@ class Orchestrator:
 
     def _start_label_reviews(self, pool: dict, now: float) -> int:
         """The label review lane (label_review_lane.py): ONE at a time, outside the layer pool; nothing starts while the mode is `pause`.
-        A queued review whose set is not reviewable any more (trashed, approved, left the 3D stage) fails with that reason instead of starting."""
+        A queued review whose set is not reviewable any more (trashed, approved, left the 3D stage) fails with that reason instead of starting.
+        Tasks marked `away_only` wait while the user is at the PC (`pool['present']`), and any review waits while `colour_lod` tasks of the
+        same set are still queued or running."""
         if pool.get('mode') == 'pause' or self.queue.count(taskqueue.ACTIVE, lanes=(label_review_lane.LANE,)) >= label_review_lane.LIMIT:
             return 0
-        for task in self.queue.next_queued(label_review_lane.LANE, 20, now):
+        present = bool(pool.get('present'))
+        for task in self.queue.next_queued(label_review_lane.LANE, 200, now):
+            args = task.get('args') if isinstance(task.get('args'), dict) else {}
+            if args.get('away_only') and present:
+                continue
+            if task.get('set_name') and self.queue.count(taskqueue.OPEN, lanes=(colour_lod_lane.LANE,), set_name=task['set_name']) > 0:
+                continue                                       # wait for this set's colour LOD rebuilds to finish first
             ok, why = label_review_lane.wanted(self.root, task)
             if not ok:
                 self.queue.fail_queued(task['id'], f'not started: {why}')
@@ -1258,10 +1278,15 @@ class Orchestrator:
 
     def _start_colour_lods(self, pool: dict, now: float) -> int:
         """The colour LOD lane (colour_lod_lane.py): ONE at a time in the whole app, outside the layer pool; nothing starts while the mode is
-        `pause`. A queued task whose unit is not eligible any more (trashed, approved, left the 3D stage, converted again) fails with that reason."""
+        `pause`. Tasks marked `away_only` wait while the user is at the PC (`pool['present']`). A queued task whose unit is not eligible any
+        more (trashed, approved, left the 3D stage, converted again) fails with that reason."""
         if pool.get('mode') == 'pause' or self.queue.count(taskqueue.ACTIVE, lanes=(colour_lod_lane.LANE,)) >= colour_lod_lane.LIMIT:
             return 0
-        for task in self.queue.next_queued(colour_lod_lane.LANE, 20, now):
+        present = bool(pool.get('present'))
+        for task in self.queue.next_queued(colour_lod_lane.LANE, 200, now):
+            args = task.get('args') if isinstance(task.get('args'), dict) else {}
+            if args.get('away_only') and present:
+                continue
             ok, why = colour_lod_lane.wanted(self.root, task)
             if not ok:
                 self.queue.fail_queued(task['id'], f'not started: {why}')
@@ -1374,22 +1399,28 @@ def scan_stale(root: Path) -> dict:
                 continue
             races.add(unit['race'])
             module = builds.module_dir(root, unit['model_set'], unit['job'], unit['race'], unit['module'])
-            ptr = builds.pointer_at(module, rec['lod'])
-            if not ptr:
-                continue
-            try:
-                current = builds.fingerprint_module(module, rec['lod'])
-            except (OSError, ValueError):
-                continue
-            if ptr.get('fingerprint') != current:
-                units[f'{name}/{key}'] = {'build_id': ptr['build_id'], 'lod': rec['lod'], 'fingerprint': ptr.get('fingerprint'), 'current': current,
-                                          'kind': 'inputs', 'reason': builds.STALE_INPUTS}
-                continue
-            # label edits the build does not carry (a repaint; the shadow's fingerprint cannot see it: builds.edits_problem, user 2026-12-04)
-            why = builds.edits_problem(module, rec['lod'])
-            if why:
-                units[f'{name}/{key}'] = {'build_id': ptr['build_id'], 'lod': rec['lod'], 'fingerprint': ptr.get('fingerprint'), 'current': current,
-                                          'kind': 'edits', 'reason': why}
+            # every build of the unit: its normal one, and its hand-aligned variant ONLY while "Align arms by hand" is on for the race (user
+            # 2026-12-10; catalog.build_records): a variant pointer of a race whose choice is off is not read and never reported
+            for variant, part in catalog.build_records(info, key):
+                if not part or part['status'] not in builds.BUILT:
+                    continue
+                mark = builds.stale_key(name, key, variant)
+                ptr = builds.pointer_at(module, rec['lod'], variant=variant)
+                if not ptr:
+                    continue
+                try:
+                    current = builds.fingerprint_module(module, rec['lod'], variant)
+                except (OSError, ValueError):
+                    continue
+                if ptr.get('fingerprint') != current:
+                    units[mark] = {'build_id': ptr['build_id'], 'lod': rec['lod'], 'fingerprint': ptr.get('fingerprint'), 'current': current,
+                                   'kind': 'inputs', 'reason': builds.STALE_INPUTS}
+                    continue
+                # label edits the build does not carry (a repaint; the shadow's fingerprint cannot see it: builds.edits_problem, user 2026-12-04)
+                why = builds.edits_problem(module, rec['lod'])
+                if why:
+                    units[mark] = {'build_id': ptr['build_id'], 'lod': rec['lod'], 'fingerprint': ptr.get('fingerprint'), 'current': current,
+                                   'kind': 'edits', 'reason': why}
     for race in sorted(races):
         ptr = builds.bare_pointer(root, race)
         if ptr:
@@ -1724,6 +1755,7 @@ def task_view(task: dict, now: float, stall_minutes: int = DEFAULTS['build_stall
             'key': task['key'], 'generation': (task.get('args') or {}).get('frozen_sha') if task['lane'] == monster_lane.LANE else None,
             'stalled': stalled(task, now, stall_minutes), 'last_output': last_output(task) if task['state'] in taskqueue.ACTIVE else None,
             'kill_requested': bool(task.get('kill_requested')), 'orphan': task['state'] == 'orphan',
+            'variant': builds.task_variant(task) if task['lane'] == 'layers' else None,       # 'hand': the unit's hand-aligned variant build
             'token': task.get('token') if task['state'] in taskqueue.ACTIVE else None}
 
 

@@ -85,6 +85,7 @@ P = {
     'pool_mode': 'auto',               # 'strict': pooling follows the agreement of the full class; 'split': base/garment mass follows the silhouette only;
                                        # 'auto': strict when the design is asymmetric as a whole (global class agreement prior G = 0), else split
     'potts_lambda': .5, 'bare_cost': R.BARE_COST,
+    'crease_potts': False,             # Phase 1: signed-dihedral edge weights in potts_cost (True = snap boundaries to concave creases)
     'off_body': True,                  # high-poly off-body rule (needs off_dist / off_thr in the prep)
     'off_penalty': fl.OFF_BODY_PENALTY,  # base cost of a face fully outside the fitted body (clear texture = 1)
     'riser': True,                     # high-poly hem-riser rule
@@ -327,12 +328,19 @@ def pool_evidence(M, ev, mp, pooling=True):
 
 # ----------------------------------------------------------------------------------------------- C: labels, field, cut
 
-def potts_cost(evidence, pairs, bare_cost, base_cost=None, lam=None, iterations=14, seed=3):
+def potts_cost(evidence, pairs, bare_cost, base_cost=None, lam=None, iterations=14, seed=3, edge_weights=None):
     """segment_first.potts with a per-face cost of garment (module prior `bare_cost`) and of base (`base_cost`: the off-body rule,
-    a face clearly outside the fitted body cannot be bare skin). evidence = c * p (data cost c (1 - p[l]))."""
+    a face clearly outside the fitted body cannot be bare skin). evidence = c * p (data cost c (1 - p[l])).
+    `edge_weights`: optional (len(pairs),) float array (Phase 1 signed-dihedral weights; None = uniform 1.0)."""
     lam = P['potts_lambda'] if lam is None else lam
     n, K = evidence.shape
-    adj = sf.csr_adjacency(pairs, n)
+    if edge_weights is not None and len(pairs):
+        w = np.asarray(edge_weights, np.float32)
+        rows = np.concatenate([pairs[:, 0], pairs[:, 1]])
+        cols = np.concatenate([pairs[:, 1], pairs[:, 0]])
+        adj = sparse.csr_matrix((np.concatenate([w, w]), (rows, cols)), shape=(n, n))
+    else:
+        adj = sf.csr_adjacency(pairs, n)
     deg = np.asarray(adj.sum(1)).ravel()
     E = evidence.sum(1)
     unary = E[:, None] - evidence
@@ -346,12 +354,34 @@ def potts_cost(evidence, pairs, bare_cost, base_cost=None, lam=None, iterations=
             g = evidence[:, 1:].argmax(1) + 1
             lab = np.where(off, g, lab)
     rng = np.random.default_rng(seed)
+    known = (E > 0) if edge_weights is not None else np.ones(n, bool)
     for it in range(iterations):
-        onehot = sparse.csr_matrix((np.ones(n, np.float32), (np.arange(n), lab)), shape=(n, K))
+        # With crease-aware edge weights, unseen (E==0) faces stay silent during the first 2 warm-start
+        # passes so they inherit from seen convex/flat neighbours instead of locking into an arbitrary base island.
+        active = known if (edge_weights is not None and it < 2) else np.ones(n, bool)
+        onehot = sparse.csr_matrix((active.astype(np.float32), (np.arange(n), lab)), shape=(n, K))
         nb = (adj @ onehot).toarray()
-        new = (unary + lam * (deg[:, None] - nb)).argmin(1)
-        lab = np.where(rng.random(n) < (.5 if it < iterations - 1 else 1.), new, lab)
+        eff_deg = np.asarray(adj @ active.astype(np.float32)).ravel() if not active.all() else deg
+        new = (unary + lam * (eff_deg[:, None] - nb)).argmin(1)
+        if edge_weights is not None and it < 2:
+            # Pass 0: only flood across non-crease edges (>= 0.2) so concave grooves do not poison unseen strips
+            # before stronger convex/flat neighbours reach them.
+            min_nb = 0.2 if it == 0 else 1e-6
+            got = nb.sum(1) >= min_nb
+            known = known | got
+            pick = got & ((rng.random(n) < .5) | (E == 0))
+            lab = np.where(pick, new, lab)
+        else:
+            lab = np.where(rng.random(n) < (.5 if it < iterations - 1 else 1.), new, lab)
     return lab
+
+
+def signed_potts_weights(v, f, pairs, normals=None):
+    """Phase 1 signed-dihedral edge weights for high-poly Potts smoothing."""
+    if not len(pairs):
+        return np.zeros(0, np.float32)
+    s_deg = fl.signed_dihedrals(v, f, pairs[:, 0], pairs[:, 1], normals)
+    return fl.signed_edge_weights(s_deg).astype(np.float32)
 
 
 def flood_roles(role, free, pairs, rounds=200):
@@ -1030,7 +1060,8 @@ def run(prep_dir, out_dir, module, palette, plane, levels=('0p4', '0p2', '0p1'),
         excess = np.clip((M['off_dist'] - M['off_thr']) / fl.OFF_BODY_RAMP, 0, 1) * allowed
         off_info = {'enabled': True, 'faces_beyond_threshold': int((excess > 0).sum()), 'area_share_beyond_threshold': float(area[excess > 0].sum() / area.sum())}
     base_cost = P['off_penalty'] * excess if (excess > 0).any() else None
-    lab = potts_cost(pooled, pairs, bare_cost, base_cost)
+    potts_w = signed_potts_weights(v, f, pairs, mp['nrm']) if P.get('crease_potts') else None
+    lab = potts_cost(pooled, pairs, bare_cost, base_cost, edge_weights=potts_w)
     pooled_arg = np.where(pooled.sum(1) > 0, pooled.argmax(1), -1)
     off_flip = (excess > .5) & (lab > 0) & (pooled_arg == 0)
     off_info.update(faces_flipped_from_base=int(off_flip.sum()), area_share_flipped=float(area[off_flip].sum() / area.sum()))

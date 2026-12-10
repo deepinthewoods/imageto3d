@@ -177,12 +177,12 @@ def build_prep(dest, surface, cleaned_v, cleaned_f, part_fit, cameras, pal, modu
     t1 = time.monotonic()
     thr = fl.off_body_threshold(part, part_fit) if part_fit.clearance is not None else None
     if thr is not None:
-        allowed = R.part_tables(part_fit.names, module)['allowed'][part]
         role, w = pal.classify(colors.reshape(-1, 3).astype(np.float64))
         sure_garment = ((role >= 1) & (role <= pal.n_garments) & (w > .3)).reshape(-1, 3).all(1)
-        mask = allowed & ~sure_garment
-        idx = np.flatnonzero(mask)
-        dist = np.full(len(cleaned_f), -np.inf)
+        # Measure off-body distance & normal agreement on all non-sure-garment faces (including leg_stretch /
+        # arm_stretch.r so downstream colour_lod & label_review never see -inf blackouts on extended hems/cuffs).
+        idx = np.flatnonzero(~sure_garment)
+        dist = np.full(len(cleaned_f), 0.0)
         agree = np.ones(len(cleaned_f))
         if len(idx):
             dist[idx] = fl.off_body_distance(cleaned_v, cleaned_f[idx], part_fit)

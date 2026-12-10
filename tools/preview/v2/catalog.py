@@ -22,6 +22,7 @@ for _p in (HERE.parent, HERE):
         sys.path.insert(0, str(_p))
 import serve  # noqa: E402  (tools/preview/serve.py, used as a library)
 import auto_amount  # noqa: E402  (the automatic Amount and the worst-fit-first order, DESIGN_PHASE3.md K)
+import auto_lod  # noqa: E402  (automatic LOD display default for the 3D tab, 2026-12-06)
 import builds  # noqa: E402
 import convert_list  # noqa: E402
 import decisions  # noqa: E402
@@ -386,6 +387,10 @@ SHOE_JOINS = {'knee': ('outfit_above_knee', 'lower_leg'), 'ankle': ('outfit_abov
 FOREARM_GEN, HAND_GEN = ('forearm_gen.r', 'forearm_gen.l'), ('hand_gen.r', 'hand_gen.l')
 ARM_END_SLOTS = FOREARM_GEN + HAND_GEN
 HAND_JOINS = decisions.HAND_JOINS
+# "Arm ends from" (user 2026-12-10; tools/layers/layers.py ARM_END_MIRRORED, build contract 4): the arm ends of the OTHER side, each the reflection
+# of an arm end. from -> {side worn on: (forearm slot, hand slot)}; the side the choice names keeps its own forearm_gen / hand_gen
+ARM_END_FROM = {'right': {'l': ('forearm_gen_fromr.l', 'hand_gen_fromr.l')}, 'left': {'r': ('forearm_gen_froml.r', 'hand_gen_froml.r')}}
+ARM_END_MIRROR_SLOTS = tuple(slot for sides in ARM_END_FROM.values() for pair in sides.values() for slot in pair)
 
 
 def saved_amount(dec: dict, race: str, group: str) -> int | None:
@@ -462,16 +467,19 @@ def shoes_state(dec: dict, race: str, rec: dict | None) -> dict | None:
 
 
 def hand_pieces(choice: dict, own: set | dict, bare: set | dict) -> list[list[str]]:
-    """[[slot, 'own' | 'bare'], ...]: the arm-end layers shown with an outfit layer that ends at the elbows (`choice` = {join, game}; `own` = the
-    unit build's slots, `bare` = the race's bare build's slots), per side right then left:
+    """[[slot, 'own' | 'bare'], ...]: the arm-end layers shown with an outfit layer that ends at the elbows (`choice` = {join, game[, from]}; `own`
+    = the unit build's slots, `bare` = the race's bare build's slots), per side right then left:
       Game hands, wrist   own forearm_gen.<s> (when built: a long sleeve can leave none) + bare hand.<s> (own hand_gen.<s> when the bare build
                           has no hand layers: built before the hand joins)
       Game hands, elbow   bare lower_arm.<s> (the game forearm + hand)
       own hands           own forearm_gen.<s> (when built) + own hand_gen.<s> (bare hand.<s> when it was not built)
+    `from` right | left (user 2026-12-10, "Arm ends from"; absent = Own): the OTHER side's own pieces are the reflections of that arm's
+    (ARM_END_FROM: from right, the left arm shows forearm_gen_fromr.l / hand_gen_fromr.l), still source 'own' (slots of the same unit build).
     The client (aligned.js handPieces) applies the same rule."""
     out = []
+    mirrored = ARM_END_FROM.get(choice.get('from'), {})
     for s in 'rl':
-        fore, hand = f'forearm_gen.{s}', f'hand_gen.{s}'
+        fore, hand = mirrored.get(s, (f'forearm_gen.{s}', f'hand_gen.{s}'))
         if choice.get('game') and choice.get('join') == 'elbow':
             if f'lower_arm.{s}' in bare:
                 out.append([f'lower_arm.{s}', 'bare'])
@@ -492,11 +500,12 @@ def hands_state(dec: dict, race: str, rec: dict | None, bare_slots: set | dict |
     hand joins (`metrics.hands.active` is not true: a build from before 2026-12-03 shows its single layer with its own hands, a mirrored unit
     keeps its Mirror hand join, a body without arms):
       auto       {join, game: true, reason}: the builder's pick (layers.pick_hands: `metrics.hands`), Game hands on
-      saved      the user's choice in pipeline_v2.json `hands` ({join: auto | wrist | elbow, game}), or None
+      saved      the user's choice in pipeline_v2.json `hands` ({join: auto | wrist | elbow, game[, from: right | left]}), or None
       choice     what is shown: {join: wrist | elbow, game} (the saved one; its join 'auto' and an unsaved race take the builder's join, an
-                 unsaved race Game hands on)
+                 unsaved race Game hands on), with `from` only when it is saved and the build has that arm's reflections (else Own: no key)
       frozen     the choice the Aligned approval froze (None before it)
-      own        {slot: true} of the arm-end slots the build has (forearm_gen.r/.l, hand_gen.r/.l)
+      own        {slot: true} of the arm-end slots the build has (forearm_gen.r/.l, hand_gen.r/.l and, built since 2026-12-10, their reflections)
+      from_sides {right, left: bool}: the build has reflections of that arm's ends ("Arm ends from" offers it; both false = no control)
       bare_hands the race's bare build has hand.l/.r (built since the hand joins)
       pieces     hand_pieces(choice, own, bare_slots): the arm-end layers shown"""
     slots = rec.get('slots') if rec and rec.get('status') in builds.BUILT and isinstance(rec.get('slots'), dict) else None
@@ -509,11 +518,14 @@ def hands_state(dec: dict, race: str, rec: dict | None, bare_slots: set | dict |
     saved = dec['hands'].get(race)
     saved = dict(saved) if isinstance(saved, dict) and decisions.hand_choice_problem(saved) is None else None
     choice = {'join': join if not saved or saved['join'] == 'auto' else saved['join'], 'game': True if not saved else saved['game']}
+    from_sides = {side: any(slot in slots for pair in sides.values() for slot in pair) for side, sides in ARM_END_FROM.items()}
+    if saved and from_sides.get(saved.get('from')):
+        choice['from'] = saved['from']
     approval = dec['aligned_approval']
     frozen = (approval.get('hands') or {}).get(race) if approval and isinstance(approval.get('hands'), dict) else None
-    own = {slot: True for slot in ARM_END_SLOTS if slot in slots}
+    own = {slot: True for slot in ARM_END_SLOTS + ARM_END_MIRROR_SLOTS if slot in slots}
     return {'auto': auto, 'saved': saved, 'choice': choice, 'frozen': dict(frozen) if isinstance(frozen, dict) else None, 'own': own,
-            'bare_hands': all(f'hand.{s}' in bare for s in 'lr'), 'pieces': hand_pieces(choice, own, bare)}
+            'from_sides': from_sides, 'bare_hands': all(f'hand.{s}' in bare for s in 'lr'), 'pieces': hand_pieces(choice, own, bare)}
 
 
 def _bare_slots(info: dict, race: str) -> set:
@@ -626,6 +638,88 @@ def foot_fit_of_set(info: dict) -> dict:
         return {}
     return {race: foot_fit_state(info['decisions'], race, info['builds'].get(f'{race}/right_gauntlet_boot')) for race in info['races']
             if f'{race}/right_gauntlet_boot' in info['builds'] and _race_has_legs(race)}
+
+
+def _race_has_arms(race: str) -> bool:
+    """The race's game body has both whole arms (upper arm, forearm, hand): the outfit hand joins and the arm fit exist only there."""
+    try:
+        return len(builds.lb().body_arm_sides(race)) == 2
+    except (ValueError, OSError):
+        return False
+
+
+def hand_align_on(dec: dict, race: str) -> bool:
+    """The SAVED "Align arms by hand" choice of a race (pipeline_v2.json `hand_align` = {race: true}; user 2026-12-10, default off)."""
+    return dec.get('hand_align', {}).get(race) is True
+
+
+def hand_align_frozen(dec: dict, race: str) -> bool | None:
+    """The choice the Aligned approval froze for a race (`aligned_approval.hand_align`): None without an approval; False for an approval that
+    names no value for the race (made before 2026-12-10, or the race had no such choice then: it approved the normal build)."""
+    approval = dec.get('aligned_approval')
+    if not approval:
+        return None
+    frozen = approval.get('hand_align') if isinstance(approval.get('hand_align'), dict) else {}
+    return frozen.get(race) is True
+
+
+def hand_align_possible(unit: dict, approved: dict | None) -> bool:
+    """An approved unit can have the hand-aligned variant build: an `outfit` module, no Mirror choice frozen by the 3D approval, a race with
+    both arms."""
+    return unit.get('module') == 'outfit' and isinstance(approved, dict) and not approved.get('mirror') and _race_has_arms(unit['race'])
+
+
+def build_records(info: dict, key: str) -> list[tuple[str | None, dict]]:
+    """[(variant, build record)] of an approved unit: its normal build (variant None) and, only while the race's "Align arms by hand" is
+    on, its hand-aligned variant build (builds.HAND). `info['builds'][key]` is the one of them that is SHOWN (`_unit_builds`); the rebuild and
+    stale logic works on every record of this list, so a variant build is never built, rebuilt or reported for a race whose choice is off."""
+    parts = (info.get('build_parts') or {}).get(key)
+    if parts:
+        return [(None, parts['normal']), (builds.HAND, parts[builds.HAND])]
+    rec = (info.get('builds') or {}).get(key)
+    return [(None, rec)] if rec else []
+
+
+def hand_align_state(info: dict, race: str) -> dict | None:
+    """`item.hand_align[race]` of an outfit set (user 2026-12-10, the Hands box's "Align arms by hand" checkbox; default off), or None when the
+    race's outfit unit cannot have the variant (mirrored, no arms, not approved in 3D):
+      on         the saved choice (pipeline_v2.json `hand_align`)
+      shown      the layers shown ARE the hand-aligned build (on, and that build is published; the normal one is shown until then)
+      status     of the hand-aligned build while on: published | stale | queued | building | failed | cancelled | damaged | none; None while off
+      build_id   the hand-aligned build's id (when published), `normal_build_id` the normal build's
+      error, task, queue   of the hand-aligned build's task (as in a unit's build record)
+      frozen     the value the Aligned approval froze (None before it)
+      arm_fit    {side: {mode, hand_offset_mm, label_hand_offset_mm, hand_fallback}} of the hand-aligned build (its `metrics.arm_fit`)"""
+    key = f'{race}/outfit'
+    unit = next((u for u in info['units'] if u['race'] == race and u['module'] == 'outfit'), None)
+    approved = ((info['decisions']['lod_approval'] or {}).get('units') or {}).get(key)
+    if not unit or key not in info['builds'] or not hand_align_possible(unit, approved):
+        return None
+    dec = info['decisions']
+    on = hand_align_on(dec, race)
+    parts = (info.get('build_parts') or {}).get(key)
+    state = {'on': on, 'shown': False, 'status': None, 'build_id': None, 'normal_build_id': info['builds'][key].get('build_id'), 'error': None,
+             'task': None, 'queue': None, 'frozen': hand_align_frozen(dec, race), 'arm_fit': None}
+    if not on or not parts:
+        return state
+    vrec, normal = parts[builds.HAND], parts['normal']
+    sides = ((vrec.get('metrics') or {}).get('arm_fit') or {}).get('sides')
+    return state | {'shown': info['builds'][key].get('variant') == builds.HAND, 'status': vrec['status'], 'build_id': vrec.get('build_id'),
+                    'normal_build_id': normal.get('build_id'), 'error': vrec.get('error'), 'task': vrec.get('task'), 'queue': vrec.get('queue'),
+                    'arm_fit': {s: {k: n.get(k) for k in ('mode', 'hand_offset_mm', 'label_hand_offset_mm', 'hand_fallback', 'status') if n.get(k) is not None}
+                                for s, n in sides.items() if isinstance(n, dict)} if isinstance(sides, dict) else None}
+
+
+def hand_align_of_set(info: dict) -> dict:
+    """`{race: hand_align_state}` of an outfit set (empty for every other kind and before the 3D approval; no entry for a race that cannot have it)."""
+    if info.get('kind') != 'outfit' or not info.get('locked'):
+        return {}
+    out = {}
+    for race in info['races']:
+        state = hand_align_state(info, race)
+        if state:
+            out[race] = state
+    return out
 
 
 def _has_boots(info: dict, race: str) -> bool:
@@ -872,9 +966,14 @@ def rebuild_summary(unit_builds: dict[str, dict], bare_state: dict[str, dict]) -
             'position': min(positions) if positions else None}
 
 
-def _unit_builds(root: Path, set_name: str, units: list[dict], dec: dict, queue: dict | None = None) -> dict[str, dict]:
+def _unit_builds(root: Path, set_name: str, units: list[dict], dec: dict, queue: dict | None = None, parts: dict | None = None) -> dict[str, dict]:
     """`{"race/module": build record}` of the approved units of a set (empty without a 3D approval; see builds.unit_build: only the tasks of the
-    CURRENT approval generation count, re-check R11). pin_missing and dropped units have none: they cannot be built."""
+    CURRENT approval generation count, re-check R11). pin_missing and dropped units have none: they cannot be built.
+    HAND-ALIGNED ARMS (user 2026-12-10): an outfit unit whose race has "Align arms by hand" on (`hand_align_on`, `hand_align_possible`) has
+    TWO builds, the normal one and the variant (builds.HAND, its own pointer). Both records go into `parts[key]` = {'normal': rec, 'hand':
+    rec}; the record returned for the unit is the one SHOWN: the variant's once both are published (every layer of the unit then comes
+    from it: slots, metrics, build id), the normal one until then. A race whose choice is off has one record, exactly as before, and its
+    variant pointer is not even read."""
     gen = decisions.approval_gen(dec['lod_approval'])
     approved = (dec['lod_approval'] or {}).get('units')
     if not isinstance(approved, dict):
@@ -895,6 +994,13 @@ def _unit_builds(root: Path, set_name: str, units: list[dict], dec: dict, queue:
         key = f'{unit["race"]}/{unit["module"]}'
         if unit['status'] == 'reduced' and isinstance(approved.get(key), dict):
             out[key] = attach_queue(builds.unit_build(root, set_name, key, unit, approved[key], by_unit.get(key, []), stale, now, stall, gen), queue)
+            if hand_align_on(dec, unit['race']) and hand_align_possible(unit, approved[key]):
+                variant = attach_queue(builds.unit_build(root, set_name, key, unit, approved[key], by_unit.get(key, []), stale, now, stall, gen,
+                                                         variant=builds.HAND), queue)
+                if parts is not None:
+                    parts[key] = {'normal': out[key], builds.HAND: variant}
+                if variant['status'] in builds.BUILT and out[key]['status'] in builds.BUILT:
+                    out[key] = variant
     return out
 
 
@@ -917,7 +1023,7 @@ def bare_builds(root: Path, races: list[str], snaps: dict[str, tuple] | None = N
 
 
 def completed_problems(dec: dict, live_keys: list[str], unit_builds: dict[str, dict], races: list[str], ready: dict | None,
-                       bare_snaps: dict[str, tuple] | None = None, root: Path | None = None) -> list[str]:
+                       bare_snaps: dict[str, tuple] | None = None, root: Path | None = None, approved_rec=None) -> list[str]:
     """Why the Aligned approval does not hold any more (empty = Completed; phase 3 review F3): the approved unit set must be the live required
     unit set (frozen required races) and the 3D-approved set, every approved build id must be the published (fully validated, slot digests
     included: re-check R3) one, every approved bare build must still be the published bare build of its race, and models/<set>/ready.json must
@@ -931,7 +1037,9 @@ def completed_problems(dec: dict, live_keys: list[str], unit_builds: dict[str, d
     if set(pinned) != live:
         out.append('3D-approved units differ from the live units')
     for key in sorted(live):
-        rec, entry = unit_builds.get(key), approved.get(key)
+        # `approved_rec(key)` (user 2026-12-10): the record of the build the approval's "Align arms by hand" choice names (`_approved_record`);
+        # without it the shown record, as before
+        rec, entry = (approved_rec(key) if approved_rec else unit_builds.get(key)), approved.get(key)
         if not rec or rec['status'] not in builds.BUILT:
             out.append(f'{key}: no published build')
         elif not isinstance(entry, dict) or entry.get('build_id') != rec['build_id']:
@@ -947,6 +1055,32 @@ def completed_problems(dec: dict, live_keys: list[str], unit_builds: dict[str, d
     elif not ready.get('valid') or not approval.get('ready_sha256') or ready.get('sha256') != approval.get('ready_sha256'):
         out.append('ready.json is not the manifest this approval wrote (its bytes differ from ready_sha256)')
     return out
+
+
+def _approved_record(root: Path, set_name: str, key: str, units: list[dict], dec: dict, unit_builds: dict, build_parts: dict) -> dict | None:
+    """The build record the Aligned approval names for unit `key`: where the approval froze "Align arms by hand" ON
+    for an outfit unit, the hand-aligned variant build, whatever the saved choice is now (off: that record is read here, read-only: nothing
+    is queued for a race whose choice is off); where it froze it OFF, the normal build; else the shown record."""
+    race, module = key.split('/', 1)
+    frozen = hand_align_frozen(dec, race) if module == 'outfit' else None
+    if frozen is None:
+        return unit_builds.get(key)
+    parts = build_parts.get(key)
+    if parts:
+        return parts[builds.HAND] if frozen else parts['normal']
+    if not frozen:
+        return unit_builds.get(key)
+    unit = next((u for u in units if u['race'] == race and u['module'] == module), None)
+    approved = ((dec['lod_approval'] or {}).get('units') or {}).get(key)
+    if not unit or unit['status'] != 'reduced' or not hand_align_possible(unit, approved):
+        return None
+    return builds.unit_build(root, set_name, key, unit, approved, [], builds.stale_state(root)['units'], time.time(), builds.STALL_DEFAULT,
+                             decisions.approval_gen(dec['lod_approval']), variant=builds.HAND)
+
+
+def _hand_align_changed(dec: dict, races: list[str]) -> bool:
+    """The saved "Align arms by hand" choice differs from the one the Aligned approval froze (an approval without a value froze the normal build)."""
+    return any(hand_align_frozen(dec, race) is not None and hand_align_frozen(dec, race) != hand_align_on(dec, race) for race in races)
 
 
 def _shoes_changed(dec: dict, races: list[str]) -> bool:
@@ -999,7 +1133,7 @@ def _amount_changed(dec: dict, kind: str, races: list[str], auto: dict | None = 
 
 
 def derive_set(root: Path, set_name: str, jobs: list[dict], models: dict, races: list[str], fronts: dict | None = None,
-               intents: list[dict] | None = None, facts: progress.Facts | None = None) -> dict:
+               intents: list[dict] | None = None, facts: progress.Facts | None = None, compute_auto_lod: bool = True) -> dict:
     """The units, stage and decisions of one claimed set (DESIGN.md section 2). `intents` = the unresolved guard intents (read-only marker).
     `facts` (progress.Facts of the whole derivation) adds `unit["progress"]` (DESIGN_PHASE4.md H); derive_one leaves it None."""
     dec, dec_error = decisions.interpret(set_name, (models or {}).get('decisions'), (models or {}).get('decisions_error'))
@@ -1028,7 +1162,13 @@ def derive_set(root: Path, set_name: str, jobs: list[dict], models: dict, races:
             elif reduced:
                 chosen = pin if pin else max(reduced, key=lambda j: (reduced[j]['mtime'], j))
                 entry = reduced[chosen]
-                unit |= {'status': 'reduced', 'job': chosen, 'lod': entry['lod'] or DEFAULT_LOD, 'lod_saved': entry['lod'] is not None,
+                alod = None
+                if compute_auto_lod and not pin:
+                    mod_path = root / 'models' / entry['set'] / chosen / race / module
+                    alod = auto_lod.pick_for_unit(mod_path, module)
+                default_lv = alod['lod'] if (alod and alod.get('auto')) else DEFAULT_LOD
+                unit |= {'status': 'reduced', 'job': chosen, 'lod': entry['lod'] or default_lv, 'lod_saved': entry['lod'] is not None,
+                         'auto_lod': alod if (alod and alod.get('auto')) else None,
                          'model_set': entry['set'], 'multi': sorted(reduced) if len(reduced) > 1 else None, 'frozen': False,
                          'mirror': entry.get('mirror')}
                 if pin:
@@ -1065,7 +1205,8 @@ def derive_set(root: Path, set_name: str, jobs: list[dict], models: dict, races:
     blocking = [u for u in live if u['status'] not in ('reduced', 'pin_missing')]
     kind = _kind_of(modules)
     queue = layer_queue(root) if dec['lod_approval'] else {}          # ONE queue read for the units and the bare builds of this set
-    unit_builds = _unit_builds(root, set_name, units, dec, queue)
+    build_parts: dict[str, dict] = {}                                 # the units with two builds ("Align arms by hand" on): {key: {normal, hand}}
+    unit_builds = _unit_builds(root, set_name, units, dec, queue, build_parts)
     for unit in units:
         rec = unit_builds.get(f'{unit["race"]}/{unit["module"]}')
         unit['source_changed'] = bool(rec and rec['status'] == builds.SOURCE_CHANGED)
@@ -1083,7 +1224,8 @@ def derive_set(root: Path, set_name: str, jobs: list[dict], models: dict, races:
             stage = 'aligned'
             if dec['aligned_approval']:
                 not_completed = completed_problems(dec, [f'{u["race"]}/{u["module"]}' for u in live], unit_builds, live_races,
-                                                   (models or {}).get('ready'), snaps, root)
+                                                   (models or {}).get('ready'), snaps, root,
+                                                   lambda key: _approved_record(root, set_name, key, units, dec, unit_builds, build_parts))
                 if not not_completed:
                     stage = 'completed'
     else:
@@ -1092,7 +1234,10 @@ def derive_set(root: Path, set_name: str, jobs: list[dict], models: dict, races:
                      for r in races if r not in required]
     recovering = [rec for rec in (intents or []) if guard.intent_set(rec) == set_name]
     info = {'name': set_name, 'kind': kind, 'modules': modules, 'stage': stage, 'units': units,
-            'builds': unit_builds, 'build_counts': counts, 'rebuild': rebuild, 'bare_snaps': snaps, 'bare_builds': bare_state, 'amount_changed': False,
+            'builds': unit_builds, 'build_parts': build_parts, 'build_counts': counts, 'rebuild': rebuild, 'bare_snaps': snaps, 'bare_builds': bare_state, 'amount_changed': False,
+            # (only the races whose unit has the checkbox: a saved value of a unit that was mirrored since is not a choice any more)
+            'hand_align_changed': kind == 'outfit' and _hand_align_changed(dec, [u['race'] for u in live if hand_align_possible(
+                u, ((dec['lod_approval'] or {}).get('units') or {}).get(f'{u["race"]}/{u["module"]}'))]),
             'shoes_changed': kind == 'outfit' and _shoes_changed(dec, [u['race'] for u in live]),
             'hand_fit_changed': False, 'foot_fit_changed': False, 'hands_changed': False,        # (apply_auto: they need the effective fit values)
             'decisions': dec, 'decisions_error': dec_error, 'rev': dec['rev'], 'jobs': jobs,
@@ -1125,14 +1270,14 @@ def damaged_set(set_name: str, jobs: list[dict], models: dict | None, error: str
 
 
 def _derive_or_damaged(root: Path, set_name: str, jobs: list[dict], models: dict | None, races: list[str], fronts: dict | None,
-                       intents: list[dict], facts=None) -> dict:
+                       intents: list[dict], facts=None, compute_auto_lod: bool = True) -> dict:
     """derive_set, isolated per set (F14): a scan error of one of its jobs / model folders or an exception of the derivation gives the damaged
     set (with its error) instead of breaking the derivation of every set."""
     errors = _scan_errors(jobs, models)
     if errors:
         return damaged_set(set_name, jobs, models, '; '.join(errors)[:500])
     try:
-        return derive_set(root, set_name, jobs, models, races, fronts, intents, facts)
+        return derive_set(root, set_name, jobs, models, races, fronts, intents, facts, compute_auto_lod=compute_auto_lod)
     except Exception as exc:  # noqa: BLE001
         return damaged_set(set_name, jobs, models, f'{type(exc).__name__}: {exc}'[:500])
 
@@ -1144,7 +1289,7 @@ def _derive_all(root: Path) -> dict:
     fronts = fronts_index(root, races)
     intents = guard.list_intents(root)
     facts = progress.Facts(root, races, lambda prefix: job_set(prefix, races, root))
-    sets = {name: _derive_or_damaged(root, name, jobs[name], models.get(name), races, fronts.get(name), intents, facts) for name in sorted(jobs)}
+    sets = {name: _derive_or_damaged(root, name, jobs[name], models.get(name), races, fronts.get(name), intents, facts, compute_auto_lod=False) for name in sorted(jobs)}
     # sets in the trash (DESIGN.md section 7) are NOT in `sets`: nothing that walks the sets (cards of the stage tabs, reconcile, Mix / donor
     # layers, rebuild stale) sees them. `trashed` = {set: {marker, info | None}} for the Trash tab and for set_trash.enforce.
     for info in sets.values():        # an outfit showing another set's shoes: its `shoes` auto Amount is that set's curve (DESIGN_PHASE3.md K)
@@ -1314,6 +1459,8 @@ def set_card(root: Path, info: dict) -> dict:
         badges.append({'text': 'boot foot fit changed since approval', 'tone': 'warn'})
     if info.get('hands_changed'):
         badges.append({'text': 'hands changed since approval', 'tone': 'warn'})
+    if info.get('hand_align_changed'):
+        badges.append({'text': 'arm alignment changed since approval', 'tone': 'warn'})
     alerts = _alert_units(live)
     if alerts:
         badges.append({'text': f'warnings {alerts}', 'tone': 'warn'})
@@ -1371,6 +1518,67 @@ def _concept_kind(raw: dict) -> str:
         return 'legacy'
     modules = {m for race in raw.get('races', []) for m in race.get('images', {})}
     return 'armour' if modules & set(ARMOUR_MODULES) else 'outfit'
+
+
+VIEW_FILES = ('front.png', 'front_three_quarter.png', 'back.png', 'back_three_quarter.png')
+EXTRA_VIEW_FILES = ('front_three_quarter.png', 'back.png', 'back_three_quarter.png')
+
+
+def provisional_views_badge(root: Path, set_name: str) -> dict:
+    """Provisional-tab card badge showing whether views have been generated for `set_name`:
+    `views generated` (all 4 views exist for every found module), `views a/b` (partial), or `no views`."""
+    done = total = 0
+    # 1. Check multi-view subfolders directly under provisional/<set_name>/<race>/<module>/
+    pdir = root / 'provisional' / set_name
+    if pdir.is_dir():
+        try:
+            for race_dir in pdir.iterdir():
+                if not race_dir.is_dir() or race_dir.name.startswith('.'):
+                    continue
+                for mod_dir in race_dir.iterdir():
+                    if not mod_dir.is_dir() or mod_dir.name.startswith('.'):
+                        continue
+                    present = sum(1 for v in VIEW_FILES if (mod_dir / v).is_file())
+                    if present:
+                        done += present
+                        total += len(VIEW_FILES)
+                # Also check flat extra view files `<module>_back.png` etc. if any exist beside fronts
+                if total == 0:
+                    extra = [p for p in race_dir.iterdir() if p.is_file() and p.name.endswith(
+                        ('_front_three_quarter.png', '_back.png', '_back_three_quarter.png'))]
+                    if extra:
+                        done += len(extra)
+                        total += max(len(extra), len(EXTRA_VIEW_FILES))
+        except OSError:
+            pass
+    # 2. Check any existing pipeline job folder for this set (e.g., views generated before unapprove)
+    if total == 0:
+        for stage in JOB_STAGES:
+            sroot = root / stage
+            if not sroot.is_dir():
+                continue
+            try:
+                for jdir in sroot.iterdir():
+                    if not jdir.is_dir():
+                        continue
+                    prefix = jdir.name.split('--', 1)[0]
+                    if prefix != set_name and not prefix.startswith(set_name + '_'):
+                        continue
+                    for race_dir in jdir.iterdir():
+                        if not race_dir.is_dir() or race_dir.name.startswith('.'):
+                            continue
+                        for mod_dir in race_dir.iterdir():
+                            if not mod_dir.is_dir() or mod_dir.name.startswith('.'):
+                                continue
+                            done += sum(1 for v in VIEW_FILES if (mod_dir / v).is_file())
+                            total += len(VIEW_FILES)
+            except OSError:
+                continue
+    if total > 0 and done >= total:
+        return {'text': 'views generated', 'tone': 'ok'}
+    if done > 0:
+        return {'text': f'views {done}/{total}', 'tone': 'info'}
+    return {'text': 'no views', 'tone': ''}
 
 
 def concept_card(raw: dict, tab: str) -> dict:
@@ -1494,6 +1702,9 @@ def _build_state(root: Path) -> dict:
     claimed = set(derived['sets']) | set(trashed)           # leftover race fronts of a trashed set are no concept card either
     for stage in stages:
         tabs[stage] = [concept_card(c, stage) for c in futures['concepts'][stage].result() if c['name'] not in claimed or c['kind'] == 'legacy']
+    for card in tabs['provisional']:
+        if card.get('kind') != 'legacy':
+            card['badges'].append(provisional_views_badge(root, card['name']))
     views_only = convert_list.read_views_only(root)
     for card in tabs['approved']:          # approved with "Approve (views only)", not claimed yet: the claim is still to come
         if card['name'] in views_only:
@@ -1608,10 +1819,19 @@ def set_item_of(root: Path, info: dict) -> dict:
         views = {}
         if job:
             views = job['views'].get((unit['race'], unit['module']), {})
+        alod = unit.get('auto_lod')
+        lod_val = unit['lod']
+        if unit['status'] == 'reduced' and alod is None and unit.get('model_set') and unit.get('job'):
+            mod_path = root / 'models' / unit['model_set'] / unit['job'] / unit['race'] / unit['module']
+            picked = auto_lod.pick_for_unit(mod_path, unit['module'])
+            if picked.get('auto'):
+                alod = picked
+                if not unit['lod_saved'] and not unit.get('frozen'):
+                    lod_val = picked['lod']
         units.append({'race': unit['race'], 'module': unit['module'], 'status': unit['status'], 'job': unit['job'], 'jobs': unit['jobs'],
                       'folder': unit['folder'], 'views': views,
                       'lods': _lods_of(root, unit) if unit['status'] == 'reduced' else {},
-                      'lod': unit['lod'], 'lod_saved': unit['lod_saved'], 'frozen': bool(unit.get('frozen')),
+                      'lod': lod_val, 'lod_saved': unit['lod_saved'], 'auto_lod': alod, 'frozen': bool(unit.get('frozen')),
                       'mirror': unit.get('mirror'),          # an outfit unit's Mirror choice {side, snap} | null (user 2026-11-29)
                       'source_changed': bool(unit.get('source_changed')), 'needs_review': bool(unit.get('needs_review')),
                       'error': unit['error'], 'backend': unit['backend'],
@@ -1635,6 +1855,7 @@ def set_item_of(root: Path, info: dict) -> dict:
             'hand_fit': hand_fit_of_set(info),                       # an armour set's Fit glove hands checkbox per race (hand_fit_state)
             'foot_fit': foot_fit_of_set(info),                       # ... and its Fit boot feet checkbox per race with legs (foot_fit_state)
             'hands': hands_of_set(info),                             # an outfit's Hands box per race (hands_state; only builds with the hand joins)
+            'hand_align': hand_align_of_set(info),                   # ... and its "Align arms by hand" checkbox per race (hand_align_state; user 2026-12-10)
             # the automatic Amount per race and group ({value, share_at_0, p90_at_0, from_slot} | null = rebuild for auto) and the review order's
             # badness per race ({score, auto}); DESIGN_PHASE3.md K. {} before the 3D approval
             'auto_amount': info.get('auto_amount') or {},

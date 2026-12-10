@@ -345,8 +345,17 @@ class Palette:
 
     # ------------------------------------------------------------------ classification
 
-    def classify(self, colors):
-        """(class 0..K+1, weight 0..1) per colour sample (rows of sRGB 0..1)."""
+    def classify(self, colors, active_roles=None, anchor_allowed=None):
+        """(class 0..K+1, weight 0..1) per colour sample (rows of sRGB 0..1).
+
+        Optional Phase-1 anti-bleed controls (defaults None = exact legacy behaviour):
+        * `active_roles`: iterable of garment role names known to exist in this design (e.g. from the concept views);
+          garment roles outside this set are masked out so RGB boundary bleed (red+green -> yellow, red+blue -> magenta)
+          never fabricates phantom roles.
+        * `anchor_allowed`: bool array (N,) (or bool) indicating where the achromatic white anchor (head / left hand /
+          left foot) is geometrically plausible. Where False, low-saturation grey blends (blue+yellow or green+magenta
+          boundary mixes) are NOT classified as base anchor.
+        """
         colors = np.asarray(colors, float)
         names = [self.base_hex] + ([h for _, h in self.anchor_markers] if self.anchor_kind == 'hue' else []) \
             + [h for _, h in self.garments]
@@ -356,15 +365,75 @@ class Palette:
             centre_h = centre_h + np.array([self.hue_shift.get(n, 0.) for n in self.hue_names()])
         h, s, v = hsv(colors)
         dist = np.abs((h[:, None] - centre_h[None] + 180) % 360 - 180)
-        nearest = dist.argmin(1)
+        if active_roles is not None:
+            active_set = set(active_roles)
+            inactive_cols = [base_like + k for k, r in enumerate(self.roles) if r not in active_set]
+            if inactive_cols:
+                # Mask inactive garment columns out of nearest selection; samples whose true nearest colour was an
+                # inactive garment stay unusable rather than snapping to a distant colour.
+                raw_nearest = dist.argmin(1)
+                raw_min = dist.min(1)
+                dist_masked = dist.copy()
+                dist_masked[:, inactive_cols] = 999.0
+                nearest = dist_masked.argmin(1)
+                min_d = dist_masked.min(1)
+                # If the sample was squarely on the inactive role (outside HUE_TOLERANCE of every active role), min_d > HUE_TOLERANCE handles it.
+                # Also veto samples that sit closer to the inactive role than any active role.
+                veto_inactive = np.isin(raw_nearest, inactive_cols) & (raw_min < min_d)
+            else:
+                nearest = dist.argmin(1)
+                min_d = dist.min(1)
+                veto_inactive = np.zeros(len(colors), bool)
+        else:
+            nearest = dist.argmin(1)
+            min_d = dist.min(1)
+            veto_inactive = np.zeros(len(colors), bool)
         role = np.where(nearest < base_like, 0, nearest - base_like + 1)
-        weight = ramp(s, *SAT_RAMP) * ramp(v, *VAL_RAMP) * (dist.min(1) <= HUE_TOLERANCE)
+        weight = ramp(s, *SAT_RAMP) * ramp(v, *VAL_RAMP) * (min_d <= HUE_TOLERANCE) * (~veto_inactive)
         if self.anchor_kind == 'achromatic':
             anchor = (s < ANCHOR_SAT_MAX) & (v > ANCHOR_VAL_MIN)
+            if anchor_allowed is not None:
+                anchor = anchor & np.asarray(anchor_allowed, bool)
             anchor_weight = ramp(v, *ANCHOR_VAL_RAMP) * (1 - ramp(s, *ANCHOR_SAT_RAMP))
             role = np.where(anchor, 0, role)
             weight = np.where(anchor, anchor_weight, weight)
         return np.where(weight > 0, role, self.unusable), weight
+
+    def detect_active_roles(self, colors, min_share=0.008, min_sat=0.55, min_val=0.35):
+        """Infer which garment roles are genuinely present from clean, high-saturation colour samples (e.g. the 4 concept
+        views or interior high-poly pixels). Returns a list of role names in palette order."""
+        colors = np.asarray(colors, float)
+        if not len(colors):
+            return list(self.roles)
+        _, s, v = hsv(colors)
+        clean = (s >= min_sat) & (v >= min_val)
+        if not clean.any():
+            return list(self.roles)
+        role, weight = self.classify(colors[clean])
+        garment = (role >= 1) & (role <= self.n_garments)
+        if not garment.any():
+            return list(self.roles)
+        totals = np.bincount(role[garment], weights=weight[garment], minlength=self.n_garments + 1)[1:]
+        grand = float(totals.sum())
+        if grand <= 0:
+            return list(self.roles)
+        active = [r for r, t in zip(self.roles, totals) if t / grand >= min_share]
+        return active or [self.roles[int(totals.argmax())]]
+
+    def bleed_pairs(self):
+        """Pairs of roles (r_a, r_b) whose linear RGB midpoint lands inside a THIRD palette role `r_mid` (Phase 1
+        anti-bleed). Returns list of (mid_class_idx, a_class_idx, b_class_idx) using class indices 0=base, 1..K=garments."""
+        swatches = [swatch_rgb(self.base_hex)] + [swatch_rgb(h) for _, h in self.garments]
+        K = len(swatches)
+        out = []
+        for i in range(K):
+            for j in range(i + 1, K):
+                mid = 0.5 * (swatches[i] + swatches[j])
+                r_mid, w_mid = self.classify(mid[None, :])
+                c = int(r_mid[0])
+                if w_mid[0] > 0.1 and c < K and c != i and c != j:
+                    out.append((c, i, j))
+        return out
 
     def anchor_mask(self, colors):
         """bool per colour sample: looks like one of this palette's bare-anchor colours (achromatic rule, or

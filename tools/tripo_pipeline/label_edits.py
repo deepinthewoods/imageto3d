@@ -77,6 +77,19 @@ def edits_active(module_dir, lod):
     return isinstance(data, dict) and isinstance(data.get('faces'), dict) and bool(data['faces'])
 
 
+def stage2_cleanup_path(module_dir, lod):
+    return Path(module_dir) / 'post_select' / f'stage2_cleanup_lod_{lod}.json'
+
+
+def stage2_cleanup_active(module_dir, lod):
+    """Opt-in Stage-2 mesh cleanup (mesh_cleanup.py) on the post-select shadow of an already-approved *C LOD (never rewrites the GLB in models/)."""
+    try:
+        data = json.loads(stage2_cleanup_path(module_dir, lod).read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get('enabled') is True
+
+
 def shadow_dir(module_dir, lod):
     """The edited copy of a module for one LOD: `<project>/post_select/lod_<lod>/<set>/<job>/<race>/<module>` for a module at
     `<project>/models/<set>/<job>/<race>/<module>` (outside models/, so no catalog / finish_sets / offload scan sees it; the same last four path
@@ -302,6 +315,55 @@ def removal(module_dir, lod, edits, glb=None):
             'mesh_sha256': (cuts or {}).get('mesh_sha256'), 'effective_parent': res.parent, 'filled': res.filled, 'flat': res.filled,
             'roles': [str(r) for r in roles[res.parent]], 'removed': removed, 'effective_faces': len(tri),
             'info': {**res.info, 'faces': int(len(out)), 'effective_faces': int(len(tri))}}
+
+
+def apply_stage2_cleanup(module_dir, lod, roles, mesh=None, glb=None):
+    """Run Stage-2 constrained short-edge collapse + same-role quality flips (mesh_cleanup.py) on the shadow mesh (AFTER label edits, cuts,
+    and remove paint). Returns a mesh dict compatible with write_edited_glb / expand_colors_npz (tri, parent, bary, flat, source_faces, roles, info)."""
+    import numpy as np
+    import body_fit as bf
+    import mesh_cleanup
+    import mesh_remove
+    if mesh is not None:
+        tri = np.asarray(mesh['tri'], np.float64)
+        parent0 = np.asarray(mesh['parent'], np.int64)
+        n0 = int(mesh['source_faces'])
+        filled0 = np.asarray(mesh['filled'], bool) if mesh.get('filled') is not None else None
+        ops = mesh.get('ops') or []
+        mesh_sha = mesh.get('mesh_sha256')
+    else:
+        glb = glb or bf.Glb(source_glb(module_dir, lod))
+        tri, _normals = glb_triangles(glb)
+        n0 = len(tri)
+        parent0 = np.arange(n0, dtype=np.int64)
+        filled0 = None
+        ops = []
+        mesh_sha = None
+    roles_list = [str(r) for r in roles]
+    if len(tri) != len(roles_list):
+        raise EditsError(f'stage2_cleanup: {len(tri)} triangles, {len(roles_list)} roles')
+    uniq = sorted(set(roles_list))
+    to_id = {r: i for i, r in enumerate(uniq)}
+    role_ids = np.array([to_id[r] for r in roles_list], dtype=np.int64)
+    V, F = mesh_remove.weld(tri)
+    if len(V) == 0 or len(F) == 0:
+        raise EditsError('stage2_cleanup: empty mesh')
+    height = float(V[:, 1].max() - V[:, 1].min())
+    if height < 1e-4:
+        height = float(np.linalg.norm(V.max(0) - V.min(0))) or 2.0
+    res = mesh_cleanup.cleanup_mesh(V, F, role_ids, height=height)
+    if len(res.F) == 0:
+        raise EditsError('stage2_cleanup: produced empty mesh')
+    out_tri = res.V[res.F]
+    out_parent = parent0[res.parent]
+    bary = np.broadcast_to(np.eye(3), (len(res.F), 3, 3)).copy()
+    out_roles = [uniq[int(r)] for r in res.role]
+    out = {'tri': out_tri, 'parent': out_parent, 'bary': bary, 'flat': np.ones(len(res.F), dtype=bool),
+           'source_faces': n0, 'ops': ops, 'mesh_sha256': mesh_sha, 'roles': out_roles,
+           'info': {**res.info, 'faces_before': int(len(tri)), 'faces_after': int(len(res.F))}}
+    if filled0 is not None:
+        out['filled'] = filled0[res.parent]
+    return out
 
 
 def lod_mesh_review(module_dir, lod, manifest=None, glb=None, cuts=None):

@@ -893,7 +893,7 @@ export function createSections({ reload }) {
 
   function makeSettings() {
     const NUMBERS = [
-      ['view_parallel', 'Parallel view jobs', '1 to 16 Codex image jobs at once', 1, 16],
+      ['view_parallel', 'Parallel view jobs', '1 to 16 image generation jobs at once', 1, 16],
       ['layer_workers_present', 'Layer builds at once, me at the PC', '0 to 16 (0 = none while I am here)', 0, 16],
       ['layer_workers_away', 'Layer builds at once, me away', '0 to 16', 0, 16],
       ['build_stall_minutes', 'Stalled build after (minutes)', 'minutes without log output, 1 to 1440', 1, 1440],
@@ -928,6 +928,10 @@ export function createSections({ reload }) {
     }
     const rows = [
       ...NUMBERS.map(([key, label, hint, min, max]) => add(key, label, h('input', { type: 'number', min, max, step: 1, inputMode: 'numeric' }), hint, 'num')),
+      add('image_backend', 'Image generation backend', h('select', null,
+        h('option', { value: 'codex', text: 'codex (Codex built-in imagegen)' }),
+        h('option', { value: 'gemini', text: 'gemini (Gemini via Antigravity CLI)' })),
+        'Which backend tools/view_batch.py uses for new image jobs (other-race fronts, character views, monster extra views). Read every loop — takes effect on the next job launched without restarting the view runner', 'select'),
       add('tripo', 'Backend', h('select', null,
         h('option', { value: 'off', text: 'off (Hyper3D only, no Tripo credits)' }),
         h('option', { value: 'auto', text: 'auto (Tripo first, Hyper3D when it runs out)' }),

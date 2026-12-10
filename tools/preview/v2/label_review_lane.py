@@ -188,9 +188,16 @@ def enqueue(root, data: dict) -> dict:
             raise ValueError(f'Label review not queued: {external}')
         key = f'{LANE}:{set_name}:{time.strftime("%Y%m%dT%H%M%S")}'
         args = {'judges': int(app_settings.load(root)['label_review_judges']), 'judge_model': JUDGE_MODEL}
+        if data.get('use_claude') is False:
+            args['use_claude'] = False
+        if data.get('clean_hems') is True:
+            args['clean_hems'] = True
+        away_only = bool(data.get('away_only'))
+        if away_only:
+            args['away_only'] = True
         if units:
             args['units'] = units
-        task_id = taskqueue.for_root(root).enqueue(LANE, key, set_name, None, args, max_attempts=MAX_ATTEMPTS)
+        task_id = taskqueue.for_root(root).enqueue(LANE, key, set_name, None, args, priority=10 if away_only else 5, max_attempts=MAX_ATTEMPTS)
     catalog.invalidate()
     return {'ok': True, 'id': task_id, 'key': key, 'state': 'queued', 'label_review': status(root, info)}
 
@@ -243,7 +250,11 @@ def task_argv(root, task: dict, app_url: str | None = None) -> list[str]:
     except (TypeError, ValueError, KeyError):
         judges = 4
     argv = [sys.executable, '-X', 'utf8', str(FULL_PASS), str(task['set_name']), '--app', app_url or DEFAULT_APP, '--judges', str(judges),
-            '--judge-model', str(args.get('judge_model') or JUDGE_MODEL), '--run-id', str(task['key']), '--resume']
+            '--judge-model', str(args.get('judge_model') or JUDGE_MODEL), '--engine', 'v2', '--run-id', str(task['key']), '--resume']
+    if args.get('use_claude') is False:
+        argv.append('--no-claude')
+    if args.get('clean_hems') is True:
+        argv.append('--clean-hems')
     units = [u for u in args.get('units') or [] if isinstance(u, dict) and u.get('race') and u.get('module')]
     if units:                                  # a review of some units only: full_pass.py --units race/module:lod,...
         argv += ['--units', ','.join(f"{u['race']}/{u['module']}" + (f":{u['lod']}" if u.get('lod') else '') for u in units)]

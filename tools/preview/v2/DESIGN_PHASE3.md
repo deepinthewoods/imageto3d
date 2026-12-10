@@ -792,6 +792,94 @@ the arm short; human_female: long). Geometry: `tools/layers/README.md` "Outfit a
 7. Agents never set the Game hands checkbox or the join, and never approve them, on the user's behalf. An outfit unit gets the hand joins only after a
    rebuild with this code; the bare layers of a race get `hand.l/.r` only after their rebuild.
 
+### M as changed on 2026-12-10 (cuffs, body sleeves, Arm ends from)
+
+User report (african_tribal_outfit_05_sahel_indigo_farmer human_male): with Game hands at the wrist the left wrist's yellow cuff was missing, and
+with the Elbow join the game forearm poked through the robe's sleeve. Geometry and numbers: `tools/layers/README.md` "Outfit hand joins".
+
+1. **Builder, cuffs.** An arm-end piece goes with `hand_gen` only when at least 80 % of it is on the hand (`layers.HAND_WHOLE`); a cuff across the
+   wrist stays with `forearm_gen`, and a left / right pair of pieces is decided together from the mean of its two hand shares. (Before: half of the
+   piece's arm-end share, per side, so the same cuff at 47 % / 53 % went to `forearm_gen.r` and to `hand_gen.l`, which Game hands at the wrist
+   hides.) A divided sleeve's faces past the wrist go to `forearm_gen` too.
+2. **Builder, body sleeves.** A robe / coat whose sleeves are one colour piece with its body is divided at the elbows per face
+   (`layers.BODY_SLEEVE_SPLIT`): its forearm + hand faces go to `forearm_gen`, so every outfit layer ends at the elbow rings and Game hands at the
+   elbow shows the game forearm with no sleeve round it. Wrist + Game hands shows the same whole sleeve as before (outfit + `forearm_gen`).
+3. **Builder, the other side's arm ends (build contract 4).** Every unit with the hand joins also builds the reflection of each arm end as an
+   optional slot, each on its own: `forearm_gen_fromr.l`, `hand_gen_fromr.l` (the right arm's, worn on the left) and `forearm_gen_froml.r`,
+   `hand_gen_froml.r` (the left arm's, worn on the right); `metrics.hands.mirrored` says which were built. A contract-3 build has none and stays valid.
+4. **Item.** `item.hands[race]` gains `from_sides = {right, left: bool}` (the build has reflections of that arm's ends) and `own` lists the mirrored
+   slots too. The hands choice gains the optional key `from: right | left` (**Arm ends from**; Own is stored as NO key, so every saved, frozen
+   and approved choice from before means Own and compares equal to an Own choice made now). `choice` carries `from` only when it is saved and
+   `from_sides` has it (a saved Right on a build without the reflections shows Own). `pieces` (`catalog.hand_pieces`, `aligned.js handPieces`):
+   with `from: right` the LEFT arm's own pieces are `forearm_gen_fromr.l` / `hand_gen_fromr.l` in place of `forearm_gen.l` / `hand_gen.l`, with
+   `from: left` the right arm's are the `_froml.r` slots; source `own` (slots of the same unit build); the bare game pieces are unchanged, so with
+   Game hands at the elbow the choice changes nothing. A mirrored piece that was not built (its source arm has none) is simply absent: the side's
+   own piece is never shown in its place.
+5. **`POST /api/v2/hands`** takes `from: own | right | left` (absent = own); 400 for another value and for an arm whose reflections the published
+   build does not have. `join: null` still clears the whole saved choice.
+6. **Approve.** `args.hands[race]` may carry `from` and must equal the shown choice as before; `aligned_approval.hands` and `ready.json
+   races.<race>.hands = {join, game[, from], pieces}` freeze it. **For the game export:** nothing new to read: `pieces` already names the slots
+   (the mirrored ones are in `races.<race>.units.outfit.slots` like every own slot).
+7. **Aligned modal.** The Hands box gains the stepper **Arm ends from**: Own (default) / Right / Left, listing only the arms in `from_sides`;
+   shown only when the build has reflections and the outfit's own arm ends are in use (Game hands at the wrist, or Game hands off); saved at once
+   with the hands choice. The text forms (`handsText`: the layer notes, Completed, the "hands changed" notes) add "arm ends from the right / left".
+   Mix composes `hands.pieces` as before.
+8. Agents never set Arm ends from on the user's behalf. A unit gets the new rules and the mirrored slots only after a rebuild with this code.
+9. **Builder, the elbow border.** A divided sleeve is cut on the plane of the game body's elbow ring (faces split there), nothing moves that
+   border at Amount 0, and it has one Amount move in every layer (the full `outfit` layer's, imposed on the outfit layers above the shoe joins
+   and on `forearm_gen`), so the outfit and the own forearm meet at every Amount (measured 0.00 mm at 0 / 50 / 100 on three units; before: up to
+   55 mm apart at Amount 100, 8.5 mm at Amount 0). A mirrored forearm's border vertices are put on the other arm's border line and move along
+   it. Nothing for the app: the slots, the contract and the composition are the same.
+
+## U. Align arms by hand (user request 2026-12-10)
+
+**What the user gets.** In the Aligned modal's **Hands** box, per race, a checkbox **Align arms by hand** (default OFF; only for an unmirrored
+`outfit` unit of a race with arms). Ticked the first time, the server queues a second layer build of that race's outfit unit at its approved LOD
+at once: the HAND-ALIGNED VARIANT, whose arm fit anchors on the visible generated bare hand instead of the faces labelled hand
+(`tools/layers/README.md` "Hand-aligned arm fit": wide sleeves whose hands sit too high). The box says "Building hand-aligned arms..." and the
+normal build stays on screen; when the variant is published every layer of the unit comes from it. Unticking shows the normal build again at
+once, ticking again the variant at once: both builds are kept. **Agents never set it on the user's behalf.**
+
+**Storage.**
+
+- Layers: the variant is a build of its own beside the normal one: `build.py --arm-align hand`, fingerprint + `arm_align=hand`, build id
+  `<lod>__hand-<fp12>`, pointer `<module>/layers/current_<lod>__hand.json` (in the post-select shadow like every unit build). The normal
+  pointer `current_<lod>.json` is never replaced by it.
+- Decisions: `pipeline_v2.json` `hand_align` = `{race: true}` (an off race is absent), `decisions.set_hand_align`, history entry `hand_align`.
+  Frozen by the Aligned approval as `aligned_approval.hand_align` = `{race: bool}` for every race that has the checkbox.
+- `ready.json`: `races.<race>.hand_align` (bool) and, when true, the outfit unit's entry IS the variant build: its `build_id`, slot files and
+  hashes, plus `arm_align: "hand"`.
+
+**Server.**
+
+- `POST /api/v2/hand_align {id, race, on, rev}` (`actions.set_hand_align`): outfit set, approved in 3D, a live race whose unit can have the
+  variant (`catalog.hand_align_possible`), else 400; a stale rev 409. `on: true` saves and calls `_ensure_layers(..., variant='hand')`: a
+  missing / out-of-date variant gets a `layers` task (key `layers:<set>:<unit>:<lod>__hand:<job>:<sha12>[:fp12]`, `args.arm_align = "hand"`), a
+  current one is reused (`build: "current"`). It is an ordinary task of the `layers` lane: the Queue setting **Layer builds** (local / colab /
+  auto), the local pool's one-at-a-time-while-present rule, Pause all, Retry / Cancel and the publication check apply unchanged
+  (`Orchestrator.default_argv` / `colab_argv` add `--arm-align hand`; `_publication_problem` reads the variant's pointer). `on: false` saves
+  and builds nothing; the reconcile step cancels a still-queued variant task (`actions.variant_wanted`).
+- `catalog`: `info['builds'][key]` is the build SHOWN: the variant while the choice is on AND both builds are published (its record has
+  `variant: "hand"`), else the normal one. `info['build_parts'][key] = {normal, hand}` exists only while the choice is on;
+  `catalog.build_records(info, key)` lists the builds the rebuild / stale logic may touch. So GET `/api/v2/layers`, the Hands / Shoes / Amount
+  states, Mix and Completed read the chosen build without knowing about variants. `item.hand_align[race]` = `{on, shown, status, build_id,
+  normal_build_id, error, task, queue, frozen, arm_fit}`.
+- Approve (`actions.approve_aligned`): `args.hand_align` = the shown value of every race with the checkbox (absent = the saved values); another
+  value than the saved one, or an ON race whose variant is not the build shown yet, is a 409 `changed`. The fingerprint / snapshot / slot
+  checks run against the pointer of the build shown.
+- Completed: the set is certified against the build the approval froze (`catalog._approved_record`), so ticking / unticking afterwards does
+  not take it out of Completed; the card says "arm alignment changed since approval" until it is approved again (like the Shoes and Hands).
+- Stale / rebuild: Rebuild, Rebuild stale, Back to 3D's re-approval, the reconcile step and the stale scan work on `build_records`: the
+  variant only while its race's choice is on (stale key `<set>/<race>/outfit#hand`). A missing or old variant of an off race is never
+  reported, queued or rebuilt. `restamp.py` treats variant pointers as entries of their own.
+
+**Client** (`web/aligned.js`): the checkbox and its hint line in the Hands box (`drawAlign`), `pickAlign` (save, then reload), `watch()` polls
+while a wanted variant is queued / building (status "Building hand-aligned arms..."), Approve is off while an ON race's variant is not shown
+and sends `hand_align`. The Queue tab marks the task "hand-aligned arms". Completed shows "Arms aligned by hand: yes / no".
+
+**Tests.** `tools/layers/test_build.py` `ArmAlignTest`, `test_arm_fit_by_the_visible_hand`; `tools/preview/v2/test_phase3.py`
+`HandAlignTests`; `test_layers_colab.py` / `tools/pixal3d_colab_pipeline/test_colab_layers.py` (the option reaches Colab).
+
 ## N. Knife cuts in Paint (user request 2026-12-04)
 
 "Click a start and an end point and it creates edges in between, across as many faces as are in the way, with a preview of where the cut will

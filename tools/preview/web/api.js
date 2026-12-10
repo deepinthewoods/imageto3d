@@ -86,8 +86,10 @@ export const api = {
   /** Set an Amount: {id, race, group: outfit|shoes|body|gloves|boots|shoulders|glove_size|boot_tops|knee_size, value: 0..100 | null, rev}. */
   amount: body => request('/amount', { method: 'POST', json: body }),
   shoes: body => request('/shoes', { method: 'POST', json: body }),
-  /** POST /api/v2/hands {id, race, join: auto | wrist | elbow | null, game, rev}: an outfit's Hands box (user 2026-12-03). */
+  /** POST /api/v2/hands {id, race, join: auto | wrist | elbow | null, game, from: own | right | left, rev}: an outfit's Hands box (user 2026-12-03; `from` = Arm ends from, 2026-12-10). */
   hands: body => request('/hands', { method: 'POST', json: body }),
+  /** POST /api/v2/hand_align {id, race, on, rev}: an outfit race's "Align arms by hand" (user 2026-12-10); on also queues the hand-aligned variant build when it is missing. */
+  handAlign: body => request('/hand_align', { method: 'POST', json: body }),
   /** The Fit glove hands checkbox of one race of an armour set (Aligned, user 2026-12-01): {id, race, on: true|false, rev}. */
   handFit: body => request('/hand_fit', { method: 'POST', json: body }),
   /** The Fit boot feet checkbox of one race (with legs) of an armour set (Aligned, user 2026-12-01): {id, race, on: true|false, rev}. */
@@ -108,11 +110,13 @@ export const api = {
    * Queue the automatic label review of a set in the 3D stage (3D dialog). A refusal (400) carries the reason. `units` = [{race, module, lod}]
    * reviews only those (Re-review changed LODs, user 2026-11-29); without it the whole set.
    */
-  colourLods: (set, units) => request('/queue', { method: 'POST', json: { op: 'colour_lod', set, ...(units ? { units } : {}) }, quiet: true }),
-  labelReview: (set, units) => request('/queue', { method: 'POST', json: { op: 'label_review', set, ...(units ? { units } : {}) }, quiet: true }),
+  colourLods: (set, units, levels) => request('/queue', { method: 'POST', json: { op: 'colour_lod', set, ...(units ? { units } : {}), ...(levels?.length ? { levels } : {}) }, quiet: true }),
+  labelReview: (set, units, opts) => request('/queue', { method: 'POST', json: { op: 'label_review', set, ...(units ? { units } : {}), ...(opts?.use_claude === false ? { use_claude: false } : {}) }, quiet: true }),
   /** Clean hems of a set in the 3D stage (3D dialog; tools/preview/v2/clean_hems.py): runs at once, answers {totals, units, clean_hems}; and its Undo. */
   cleanHems: set => request('/queue', { method: 'POST', json: { op: 'clean_hems', set }, quiet: true }),
   cleanHemsUndo: set => request('/queue', { method: 'POST', json: { op: 'clean_hems_undo', set }, quiet: true }),
+  /** Yellow edges set-wide apply (3D dialog; tools/preview/v2/yellow_edges.py): spreads yellow onto perpendicular-ish edge faces at every unit's selected LOD. */
+  yellowEdges: (set, strength) => request('/queue', { method: 'POST', json: { op: 'yellow_edges', set, strength }, quiet: true }),
   /** Face label edits of a reduced LOD (3D modal paint mode): {id, race, module, lod} -> roles, triangle counts, GLB sha256, saved edits. */
   labelEdits: query => request('/label_edits', { query }),
   /** Save them: {id, race, module, lod, job, source_sha256, base_updated_at, faces, marks}. A 409 (glb / changed / job / locked) is the caller's to word. */
@@ -124,5 +128,9 @@ export const api = {
    * A cut that cannot be made is a 400 with the reason; the caller words every error.
    */
   cutMesh: body => request('/cut_mesh', { method: 'POST', json: body, quiet: true }),
+  /** LOD / decimation A/B Lab (tools/preview/v2/lod_trial.py; non-destructive under experiments/lod_ab_trial/). */
+  lodTrialList: () => request('/lod_trial'),
+  lodTrialUnit: query => request('/lod_trial', { query }),
+  lodTrialRun: body => request('/lod_trial', { method: 'POST', json: body, quiet: true }),
   thumbnail: (glbUrl, blob) => request('/thumbnail', { method: 'POST', query: { url: glbUrl }, blob }),
 };

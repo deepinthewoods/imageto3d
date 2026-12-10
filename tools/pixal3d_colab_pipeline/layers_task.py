@@ -2,7 +2,7 @@
 """One layer task of the preview app built on a Colab CPU runtime: the local client (tools/layers/COLAB.md).
 
     python tools/pixal3d_colab_pipeline/layers_task.py module <module_dir> --lod 0p2 --out <layers dir> [--expect-source-sha256 HEX]
-                                                             [--status-file FILE] [--root DIR] [--mirror SPEC]
+                                                             [--status-file FILE] [--root DIR] [--mirror SPEC] [--arm-align hand]
 
 The same command shape, stdout contract and exit codes as tools/tripo_pipeline/post_select.py `module` (the layer lane's local command): the
 app's orchestrator starts it through run_task.py, the LAST stdout line is the build's result JSON, exit 0 for `ok` / `current`. What differs
@@ -115,14 +115,15 @@ class FileLock:
 
 # ----------------------------------------------------------------------------------------------- the build's identity
 
-def capture_job(build, source, lod, out_root, expect, mirror):
+def capture_job(build, source, lod, out_root, expect, mirror, arm_align=None):
     """(job, None) = build.py's own job object for this build (race, kind, fingerprint and the way to recompute it, the source check), made by
     build.build_module itself with its publish step replaced; or (None, failure record) when build_module refused the inputs."""
     caught = []
     original = build._publish
     build._publish = lambda root, job: caught.append(job) or {'status': '_captured'}
     try:
-        answer = build.build_module(source, lod, out_root=out_root, gpu=False, expect_source_sha256=expect, mirror=mirror)
+        answer = build.build_module(source, lod, out_root=out_root, gpu=False, expect_source_sha256=expect, mirror=mirror,
+                                    **({'arm_align': arm_align} if arm_align else {}))
     except ValueError as error:
         return None, failure(f'invalid input: {error}', retryable=False)
     finally:
@@ -260,17 +261,19 @@ def commit(build, out_root, job, attempt, record, built_on):
             return failure('the Colab build did not pass the local check (retry): ' + '; '.join(problems)[:600], lod=job.lod, module=job.module_path)
         build._rename_dir(attempt, out_root / build_id)
         build._write_json_atomic(build._pointer(out_root, job.tag), rec)
-        last = build._read_json(out_root / 'last_failure.json')
+        failure_file = out_root / build.failure_name(job.tag)        # (a variant build has its own: last_failure__hand.json)
+        last = build._read_json(failure_file)
         if isinstance(last, dict) and last.get('lod') == job.lod and last.get('module') == job.module_path:
             with contextlib.suppress(OSError):
-                (out_root / 'last_failure.json').unlink()
+                failure_file.unlink()
         return dict(rec, out_root=str(out_root))
 
 
 # ----------------------------------------------------------------------------------------------- the task
 
-def run(module_dir, lod, out_root, expect=None, root=None, status_file=None, mirror_override=None, force_post_select=False):
-    """The whole task; returns the result dict (never raises for an expected failure)."""
+def run(module_dir, lod, out_root, expect=None, root=None, status_file=None, mirror_override=None, force_post_select=False, arm_align=None):
+    """The whole task; returns the result dict (never raises for an expected failure). `arm_align` 'hand' = the unit's hand-aligned variant
+    build (user 2026-12-10; build.py --arm-align: its own fingerprint, pointer and lid)."""
     import post_select  # noqa: PLC0415
     import label_edits  # noqa: PLC0415
     import build  # noqa: PLC0415
@@ -289,7 +292,7 @@ def run(module_dir, lod, out_root, expect=None, root=None, status_file=None, mir
     source = Path(record['build_source'])
     source_sha = label_edits.file_sha256(label_edits.source_glb(source, lod))
     # 2. the build's identity, as build.py makes it
-    job, refused = capture_job(build, source, lod, out_root, source_sha, mirror)
+    job, refused = capture_job(build, source, lod, out_root, source_sha, mirror, arm_align)
     if job is None:
         return refused
     try:
@@ -300,9 +303,10 @@ def run(module_dir, lod, out_root, expect=None, root=None, status_file=None, mir
     if got is not None:
         return got
     # 3. the build, on Colab
-    say(f'colab layers: layer build of {post_select.rel(source)} at {lod}' + (f' (mirror {mirror})' if mirror else '') + f', fingerprint {job.fp[:12]}')
+    say(f'colab layers: layer build of {post_select.rel(source)} at {lod}' + (f' (mirror {mirror})' if mirror else '') +
+        (f' (arm align {job.arm_align})' if job.arm_align else '') + f', fingerprint {job.fp[:12]}')
     try:
-        lid, adopted = lb.submit(root, source, lod, job.fp, mirror, source_sha, job.module_path)
+        lid, adopted = lb.submit(root, source, lod, job.fp, mirror, source_sha, job.module_path, **({'arm_align': job.arm_align} if job.arm_align else {}))
     except lb.Stop as error:
         return failure(str(error), retryable=False)
     say(f'colab layers: job {lid}' + (' (taken over from an earlier attempt)' if adopted else ''))
@@ -354,6 +358,7 @@ def main(argv=None):
     ap.add_argument('--status-file', help='a small JSON file kept up to date with the Colab state (the Queue tab shows it)')
     ap.add_argument('--root', help='the project root whose .codex_jobs/_batch holds the Colab job folders (default: this checkout)')
     ap.add_argument('--mirror', help='override the saved Mirror choice (scratch builds)')
+    ap.add_argument('--arm-align', dest='arm_align', help="hand: the unit's hand-aligned variant build (build.py --arm-align)")
     try:
         a = ap.parse_args(argv)
     except SystemExit as exc:
@@ -361,7 +366,7 @@ def main(argv=None):
             print(json.dumps({'status': 'failed', 'error': 'argument error: see stderr', 'retryable': False}), flush=True)
         raise
     try:
-        result = run(a.module_dir, a.lod, a.out, a.expect_source_sha256, a.root, a.status_file, a.mirror)
+        result = run(a.module_dir, a.lod, a.out, a.expect_source_sha256, a.root, a.status_file, a.mirror, arm_align=a.arm_align)
     except Exception as error:  # noqa: BLE001  (the verdict is printed on every path)
         import traceback  # noqa: PLC0415
         result = failure(f'colab client: {type(error).__name__}: {error}', traceback=traceback.format_exc()[-2000:])

@@ -194,10 +194,13 @@ export function createViewer(container, { background = '#323944' } = {}) {
   observer.observe(container);
   resize();
 
+  let paused = false;               // setPaused(true): covered by another view (Paint), so do not draw every frame behind it
   (function frameLoop() {
     if (!running) return;
-    nav.update();
-    renderer.render(scene, nav.camera());
+    if (!paused) {
+      nav.update();
+      renderer.render(scene, nav.camera());
+    }
     requestAnimationFrame(frameLoop);
   })();
 
@@ -492,6 +495,10 @@ export function createViewer(container, { background = '#323944' } = {}) {
     setColourByLayer(on) {
       tinted = !!on;
       applyTint();
+    },
+    /** Stop / resume drawing (the 3D modal pauses its viewer while the painter covers it). */
+    setPaused(on) {
+      paused = !!on;
     },
     dispose() {
       running = false;

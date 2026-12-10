@@ -617,8 +617,9 @@ class TaskQueue:
         sql = 'SELECT * FROM tasks' + (' WHERE ' + ' AND '.join(where) if where else '') + ' ORDER BY id DESC LIMIT ?'
         return self._run(sql, (*params, limit), write=False, many=True)
 
-    def count(self, state: str | tuple | list | None = None, since: float | None = None, lanes: tuple | list | None = None) -> int:
-        where, params = self._where(state, None, None, None, since)
+    def count(self, state: str | tuple | list | None = None, since: float | None = None, lanes: tuple | list | None = None,
+              set_name: str | None = None) -> int:
+        where, params = self._where(state, None, set_name, None, since)
         if lanes is not None:
             where.append(f'lane IN ({",".join("?" * len(lanes))})')
             params += list(lanes)

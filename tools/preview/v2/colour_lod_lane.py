@@ -145,16 +145,33 @@ def _contained(root, folder: Path) -> bool:
     return not folder.is_symlink()
 
 
+def _requested_levels(raw) -> list[str] | None:
+    """Validated, deduplicated colour levels in display order, or None when omitted (use colour_lod.py default)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f'levels must be a non-empty list of colour LOD ids {list(lod_levels.COLOUR)}')
+    out: list[str] = []
+    for lv in raw:
+        if not isinstance(lv, str) or not lod_levels.is_colour(lv):
+            raise ValueError(f'unknown colour LOD level {lv!r} (expected one of {list(lod_levels.COLOUR)})')
+        if lv not in out:
+            out.append(lv)
+    return lod_levels.order(out)
+
+
 def enqueue(root, data: dict) -> dict:
-    """POST /api/v2/queue {op: "colour_lod", set: "<S>" | id: "set:<S>", units?: [{race, module}]}: queue the colour levels of the given units
-    (the whole set's reduced units when `units` is absent). ValueError (400) with the reason when the set cannot get them or when no unit
-    could be queued; a unit that already has a task queued / running is skipped and reported, the others are queued.
-    Returns {ok, queued: [{race, module, id, key}], skipped: [{race, module, reason}], colour_lod: status}."""
+    """POST /api/v2/queue {op: "colour_lod", set: "<S>" | id: "set:<S>", units?: [{race, module}], levels?: ["0p2c", ...]}:
+    queue the requested colour levels (colour_lod.py default when `levels` is absent) of the given units (the whole set's reduced units
+    when `units` is absent). ValueError (400) with the reason when the set cannot get them or when no unit could be queued; a unit that
+    already has a task queued / running is skipped and reported, the others are queued.
+    Returns {ok, queued: [{race, module, id, key, levels?}], skipped: [{race, module, reason}], colour_lod: status}."""
     import catalog
     raw = data.get('set') if isinstance(data.get('set'), str) else data.get('id')
     set_name = raw[4:] if isinstance(raw, str) and raw.startswith('set:') else raw
     if not isinstance(set_name, str) or not NAME.fullmatch(set_name):
         raise ValueError('set (a set name, or id "set:<name>") is required')
+    wanted_levels = _requested_levels(data.get('levels'))
     set_trash.refuse_trashed(root, set_name, 'making its colour LODs')
     with _LOCK:
         info = catalog.derive_one(Path(root), set_name)
@@ -183,10 +200,20 @@ def enqueue(root, data: dict) -> dict:
             while queue.by_key(key):                                   # (a task of this unit finished within the same second)
                 n += 1
                 key = f'{LANE}:{set_name}:{ukey}:{stamp}-{n}'
+            existing = colour_levels(root, unit)
+            rebuild = bool(set(wanted_levels) & set(existing)) if wanted_levels else bool(existing)
             args = {'race': race, 'module': module, 'job': unit['job'], 'model_set': unit['model_set'],
-                    'module_dir': str(module_dir(root, unit)), 'rebuild': bool(colour_levels(root, unit))}
-            task_id = queue.enqueue(LANE, key, set_name, ukey, args, max_attempts=MAX_ATTEMPTS)
-            queued.append({'race': race, 'module': module, 'id': task_id, 'key': key})
+                    'module_dir': str(module_dir(root, unit)), 'rebuild': rebuild}
+            if wanted_levels:
+                args['levels'] = wanted_levels
+            away_only = bool(data.get('away_only'))
+            if away_only:
+                args['away_only'] = True
+            task_id = queue.enqueue(LANE, key, set_name, ukey, args, priority=10 if away_only else 5, max_attempts=MAX_ATTEMPTS)
+            q_entry = {'race': race, 'module': module, 'id': task_id, 'key': key}
+            if wanted_levels:
+                q_entry['levels'] = wanted_levels
+            queued.append(q_entry)
     if not queued:
         raise ValueError('Colour LODs not queued: ' + '; '.join(f'{s["race"]} {s["module"]}: {s["reason"]}' for s in skipped))
     catalog.invalidate()
@@ -218,12 +245,19 @@ def _requested_units(info: dict, raw) -> list[dict]:
 def task_argv(root, task: dict) -> list[str]:
     """The command of a colour task (run from the repo root, with this server's interpreter; the verdict is its last stdout line)."""
     args = task.get('args') if isinstance(task.get('args'), dict) else {}
-    return [sys.executable, '-X', 'utf8', str(COLOUR_LOD_PY), str(args['module_dir']), '--force']
+    argv = [sys.executable, '-X', 'utf8', str(COLOUR_LOD_PY), str(args['module_dir']), '--force']
+    levels = args.get('levels')
+    if isinstance(levels, list) and levels:
+        argv.extend(['--levels', ','.join(levels)])
+    return argv
 
 
 def step_of(root, task: dict) -> str | None:
-    """What the running task is doing (the Queue tab's strip): the generator reports no steps, so the unit."""
-    return f'colour LODs: {task.get("unit")}' if task.get('unit') else 'colour LODs'
+    """What the running task is doing (the Queue tab's strip): the generator reports no steps, so the unit (and requested levels)."""
+    args = task.get('args') if isinstance(task.get('args'), dict) else {}
+    levels = args.get('levels')
+    lv_tag = f' ({", ".join(lod_levels.label(lv) for lv in levels if lod_levels.is_colour(lv))})' if isinstance(levels, list) and levels else ''
+    return f'colour LODs{lv_tag}: {task.get("unit")}' if task.get('unit') else f'colour LODs{lv_tag}'
 
 
 _SHOWN = {'starting': 'running', 'orphan': 'running'}

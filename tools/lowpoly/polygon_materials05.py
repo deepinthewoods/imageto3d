@@ -98,7 +98,14 @@ class TextureSurface:
         self.tree = BVHTree.FromPolygons(self.v.tolist(), self.f.tolist(), all_triangles=True)
         self.image_name = image.name
 
-    def sample(self, points):
+    def sample(self, points, filter_mode="bilinear", gradient_sigma=None):
+        """Sample source UV texture at nearest source-surface points.
+
+        * `filter_mode="bilinear"` (default) reproduces legacy bilinear interpolation.
+        * `filter_mode="nearest"` avoids blending neighbouring texels across UV colour edges.
+        * `gradient_sigma` (float, e.g. 0.25): when set, also computes a per-sample anti-bleed weight
+          `exp(-(local_3x3_rgb_range / gradient_sigma)^2)` and returns `(rgb, distance, grad_weight)`.
+        """
         hits = [self.tree.find_nearest(Vector(p)) for p in points]
         hit = np.array([x[0] for x in hits])
         ids = np.array([x[2] for x in hits], int)
@@ -115,17 +122,36 @@ class TextureSurface:
         bary /= np.maximum(bary.sum(axis=1, keepdims=True), 1e-12)
         uv = np.einsum("ni,nij->nj", bary, self.uv[ids])
         h, w = self.pixels.shape[:2]
-        xy = np.clip(uv, 0, 1) * np.array([w, h]) - .5
-        xy = np.maximum(xy, 0); low = np.floor(xy).astype(int)
-        low[:, 0] = np.minimum(low[:, 0], w-1); low[:, 1] = np.minimum(low[:, 1], h-1)
-        high = np.minimum(low+1, [w-1, h-1]); t = xy-low
-        p00 = self.pixels[low[:, 1], low[:, 0], :3]
-        p10 = self.pixels[low[:, 1], high[:, 0], :3]
-        p01 = self.pixels[high[:, 1], low[:, 0], :3]
-        p11 = self.pixels[high[:, 1], high[:, 0], :3]
-        rgb = ((p00*(1-t[:, :1])+p10*t[:, :1])*(1-t[:, 1:])
-               +(p01*(1-t[:, :1])+p11*t[:, :1])*t[:, 1:])
-        return rgb, distance
+        if filter_mode == "nearest":
+            ix = np.clip(np.floor(np.clip(uv[:, 0], 0, 1) * w).astype(int), 0, w - 1)
+            iy = np.clip(np.floor(np.clip(uv[:, 1], 0, 1) * h).astype(int), 0, h - 1)
+            rgb = self.pixels[iy, ix, :3].copy()
+        else:
+            xy = np.clip(uv, 0, 1) * np.array([w, h]) - .5
+            xy = np.maximum(xy, 0); low = np.floor(xy).astype(int)
+            low[:, 0] = np.minimum(low[:, 0], w-1); low[:, 1] = np.minimum(low[:, 1], h-1)
+            high = np.minimum(low+1, [w-1, h-1]); t = xy-low
+            p00 = self.pixels[low[:, 1], low[:, 0], :3]
+            p10 = self.pixels[low[:, 1], high[:, 0], :3]
+            p01 = self.pixels[high[:, 1], low[:, 0], :3]
+            p11 = self.pixels[high[:, 1], high[:, 0], :3]
+            rgb = ((p00*(1-t[:, :1])+p10*t[:, :1])*(1-t[:, 1:])
+                   +(p01*(1-t[:, :1])+p11*t[:, :1])*t[:, 1:])
+            ix, iy = low[:, 0], low[:, 1]
+        if gradient_sigma is None:
+            return rgb, distance
+        # Local 3x3 max Euclidean RGB jump: texels right on a Tripo/Hyper3D colour border get downweighted.
+        grad = np.zeros(len(rgb), dtype=np.float64)
+        for dy in (-1, 0, 1):
+            ny = np.clip(iy + dy, 0, h - 1)
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                nx = np.clip(ix + dx, 0, w - 1)
+                d_rgb = np.linalg.norm(self.pixels[ny, nx, :3] - rgb, axis=1)
+                grad = np.maximum(grad, d_rgb)
+        grad_w = np.exp(-((grad / max(float(gradient_sigma), 1e-6)) ** 2))
+        return rgb, distance, grad_w
 
 
 def cluster_colors(rgb, k=12):

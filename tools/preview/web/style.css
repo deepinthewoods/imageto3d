@@ -208,6 +208,11 @@ header{padding:.6rem .8rem}nav,.filters{padding-left:.8rem;padding-right:.8rem}
 .mirror-pick .mirror-snap[hidden]{display:none}
 .mirror-pick .mirror-hands{display:flex;align-items:center;gap:.25rem;font-size:.8rem}
 .mirror-pick .mirror-hands[hidden]{display:none}
+.yellow-edges-pick{display:flex;align-items:center;gap:.3rem;white-space:nowrap;flex:none;color:#c9d1dd;font-size:.85rem;font-variant-numeric:tabular-nums}
+.yellow-edges-pick[hidden]{display:none}
+.yellow-edges-pick .yellow-dot{width:.65rem;height:.65rem;border-radius:2px;background:#F5DC14;border:1px solid #8a7c10;display:inline-block;flex:none}
+.yellow-edges-pick input[type=range]{width:6.5rem;accent-color:#F5DC14}
+.yellow-edges-pick .yellow-edges-val{min-width:4.4rem;text-align:right;color:#e5e9f0;font-size:.8rem}
 .lod-grid td.cell small.mirror,.confirm-box td small.mirror{display:block;font-size:.66rem;color:#8fb8ff;font-style:normal}
 .viewer-notes{position:absolute;left:.5rem;bottom:.5rem;z-index:3;max-width:min(60%,34rem);display:flex;flex-direction:column;gap:.25rem}
 .viewer-notes:empty{display:none}
@@ -245,6 +250,9 @@ header{padding:.6rem .8rem}nav,.filters{padding-left:.8rem;padding-right:.8rem}
 .confirm-box th.race-name{text-transform:capitalize}
 .confirm-box td{text-align:center;padding:.15rem .8rem;border:1px solid #2f3846;font-variant-numeric:tabular-nums}
 .confirm-box td.unsaved{color:#e0b86a;font-style:italic}
+.colour-levels{display:flex;flex-wrap:wrap;gap:.5rem .9rem;margin:.55rem 0;padding:.45rem .65rem;background:#131820;border:1px solid #2f3846;border-radius:8px}
+.colour-level-opt{display:inline-flex;align-items:center;gap:.3rem;font-size:.88rem;color:#e5ebf4;cursor:pointer}
+.colour-level-opt .colour-present{font-size:.75rem;color:#7fb79a}
 .confirm-buttons{display:flex;gap:.6rem;justify-content:flex-end;margin-top:.8rem}
 
 /* Aligned / Completed modal and the Mix tab */
@@ -444,6 +452,7 @@ details.q-sec>summary h3{margin:0;font-size:.95rem;text-transform:uppercase;lett
 .paint-lip-strength{display:flex;align-items:center;gap:.35rem}
 .paint-lip-slider{flex:1 1 auto;min-width:0}
 .paint-lip-value{width:2rem;text-align:right;color:#bfd0e9;font-variant-numeric:tabular-nums}
+.paint-ye-value{min-width:6.5rem;text-align:right;color:#f5dc14;font-variant-numeric:tabular-nums;white-space:nowrap}
 .paint-lip-count{color:#7fe9ff;font-variant-numeric:tabular-nums;min-height:1em}
 .paint-knife-hint{color:#ffe14a;line-height:1.3}
 .paint-knife-hint[hidden]{display:none}
@@ -478,3 +487,57 @@ details.q-sec>summary h3{margin:0;font-size:.95rem;text-transform:uppercase;lett
 .q-now-idle{color:#9ca6b8;font-size:.9rem}
 @media(max-width:900px){.q-now-item{grid-template-columns:1fr auto}.q-now-kind{grid-column:1/-1}}
 /* === end Queue "Now running" strip === */
+
+
+/* === LOD Lab (A/B mesh reduction & cleanup trial) === */
+.lod-lab-page{display:flex;height:100%;min-height:0;overflow:hidden}
+.lod-lab-side{flex:none;width:21rem;min-width:17rem;overflow:auto;padding:1rem;border-right:1px solid #2a303b;background:#141922;display:flex;flex-direction:column;gap:.7rem}
+.lod-lab-side .lbl{font-size:.82rem;color:#9ca6b8;margin-top:.2rem}
+.lod-lab-pick{display:flex;flex-direction:column;gap:.35rem}
+.lod-lab-row{display:flex;gap:.4rem}
+.lod-lab-row select{flex:none;padding:.35rem .5rem;font-size:.86rem}
+.lod-lab-search{flex:1 1 0;min-width:0;background:#1b2029;color:#f4f5f8;border:1px solid #465063;border-radius:8px;padding:.35rem .55rem;font-size:.86rem}
+.lod-lab-select{width:100%;padding:.4rem .55rem;font-size:.88rem}
+.lod-lab-auto{background:#1b2433;border:1px solid #354762;border-radius:8px;padding:.55rem .7rem;font-size:.86rem}
+.lod-lab-auto-title{font-weight:600;color:#d8e6ff}
+.lod-lab-auto-why{color:#a8b8d0;font-size:.8rem;margin-top:.15rem}
+.lod-lab-hp{font-size:.8rem;padding:.35rem .55rem;border-radius:6px}
+.lod-lab-hp.ok{background:#1d352a;color:#b8efd0;border:1px solid #305d47}
+.lod-lab-hp.warn{background:#42341a;color:#ffe29a;border:1px solid #6b5324}
+.lod-lab-methods{display:flex;flex-direction:column;gap:.3rem}
+.lod-lab-m-item{display:flex;align-items:center;gap:.45rem;font-size:.86rem;cursor:pointer;padding:.2rem .3rem;border-radius:6px}
+.lod-lab-m-item:hover{background:#1e2634}
+.lod-lab-m-item.disabled{opacity:.45;cursor:not-allowed}
+.lod-lab-params{background:#181e29;border:1px solid #2e3746;border-radius:8px;padding:.45rem .6rem;font-size:.84rem}
+.lod-lab-params summary{cursor:pointer;color:#c9d4e5;font-weight:500}
+.lod-lab-param-row{display:flex;align-items:center;justify-content:space-between;gap:.4rem;margin-top:.45rem}
+.lod-lab-param-row input,.lod-lab-param-row select{background:#10151e;color:#f4f5f8;border:1px solid #465063;border-radius:6px;padding:.2rem .35rem;font-size:.84rem}
+.lod-lab-pair{display:inline-flex;align-items:center;gap:.25rem}
+.lod-lab-force{display:flex;align-items:center;gap:.4rem;margin-top:.5rem;color:#b8c3d6;cursor:pointer}
+.lod-lab-run-row{display:flex;gap:.5rem}
+.lod-lab-run-row button{flex:1}
+.lod-lab-status{font-size:.82rem;color:#a5b4cb;min-height:1.2em}
+.lod-lab-main{flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.lod-lab-toolbar{flex:none;display:flex;align-items:center;flex-wrap:wrap;gap:.55rem;padding:.55rem .9rem;border-bottom:1px solid #2a303b;background:#141922}
+.lod-lab-ab-pick{display:inline-flex;align-items:center;gap:.35rem}
+.lod-lab-cand{padding:.35rem .55rem;font-size:.86rem;max-width:19rem}
+.lod-lab-toggles{margin-left:auto;display:inline-flex;align-items:center;flex-wrap:wrap;gap:.6rem}
+.lod-lab-split{flex:1 1 0;min-height:14rem;display:grid;grid-template-columns:1fr 1fr;gap:2px;background:#2a303b;overflow:hidden}
+.lod-lab-pane{display:flex;flex-direction:column;min-width:0;min-height:0;background:#1b2029}
+.lod-lab-pane-head{flex:none;display:flex;align-items:center;gap:.5rem;padding:.35rem .7rem;background:#181e28;border-bottom:1px solid #2a303b;font-size:.86rem;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.lod-lab-side-tag{display:inline-block;background:#476793;color:#fff;font-weight:700;border-radius:4px;padding:0 .4rem;font-size:.78rem}
+.lod-lab-pane-stats{color:#a8b8d0;font-size:.8rem;margin-left:auto}
+.lod-lab-viewer{flex:1 1 0;min-height:0;position:relative}
+.lod-lab-table-wrap{flex:none;max-height:15rem;overflow:auto;border-top:1px solid #2a303b;background:#12161f}
+.lod-lab-table{width:100%;border-collapse:collapse;font-size:.82rem}
+.lod-lab-table th,.lod-lab-table td{padding:.32rem .55rem;border-bottom:1px solid #232a36;text-align:left;white-space:nowrap}
+.lod-lab-table th{position:sticky;top:0;background:#181e29;color:#b8c7de;font-weight:600;z-index:1}
+.lod-lab-table td.num,.lod-lab-table th.num{text-align:right;font-variant-numeric:tabular-nums}
+.lod-lab-table tr.trial-row{background:#161e2a}
+.lod-lab-table tr.active-row{background:#1f2c3f}
+.lod-lab-table td.bad-metric{color:#ff9fa8;font-weight:600}
+.lod-lab-table td.notes-cell{color:#9ca8bc;white-space:normal;min-width:11rem}
+.lod-lab-table .ab-cell{display:flex;gap:.25rem}
+.lod-lab-table .ab-btn,.lod-lab-table .ab-on{padding:.15rem .45rem;font-size:.76rem;border-radius:5px}
+.lod-lab-table .ab-on{background:#476793;border-color:#80aaf0;color:#fff;font-weight:700}
+/* === end LOD Lab === */

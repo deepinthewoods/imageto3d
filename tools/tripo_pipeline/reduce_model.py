@@ -318,8 +318,14 @@ def canonical_order(v, f):
 
 def run(source, out, swatch_path=None, cameras_path=None, regions_path=None, module=None,
         parts_path=None, use_parts=True, interior_mode='auto', use_off_body=True, palette_path=None, mirror=None, separable=False, adaptive_hue='auto',
-        omit_views=(), wearable_method='cut', knee_cops=None, feature_labels=None, highpoly_blend=False, hem_rule_params=None):
+        omit_views=(), wearable_method='cut', knee_cops=None, feature_labels=None, highpoly_blend=False, hem_rule_params=None,
+        labelling_v2=None):
     omit_views = list(omit_views or ())
+    if labelling_v2 is None:
+        try:
+            labelling_v2 = bool((json.loads(CONFIG.read_text(encoding='utf-8-sig')).get('labelling_v2') or {}).get('enabled', False))
+        except (OSError, ValueError):
+            labelling_v2 = False
     # hem_rules.py after the off-body / riser rules (config.json hem_rules, default on; `hem_rule_params` overrides, e.g. {'enabled': False})
     hem_params = hem_rules.params(hem_rule_params)
     if feature_labels:
@@ -524,7 +530,11 @@ def run(source, out, swatch_path=None, cameras_path=None, regions_path=None, mod
         score = measure(v, f, tree, refpoints)
         points, owner, area, counts = texture_tools.polygon_samples(reduced.data,
                                                                      density=80000, minimum=24, maximum=384)
-        colors, projection = surface.sample(points)
+        if labelling_v2:
+            colors, projection, grad_weight = surface.sample(points, filter_mode='nearest', gradient_sigma=0.30)
+        else:
+            colors, projection = surface.sample(points)
+            grad_weight = None
         totals = np.bincount(owner, minlength=len(reduced.data.polygons))
         means = np.stack([np.bincount(owner, weights=colors[:, i], minlength=len(totals))
                           for i in range(3)], axis=1) / np.maximum(totals[:, None], 1)
@@ -542,7 +552,15 @@ def run(source, out, swatch_path=None, cameras_path=None, regions_path=None, mod
                 info['palette'] = pal.describe()
                 info['hue_fit'] = hue_fit
                 print('HUE_FIT', adaptive_hue, shifts or 'nominal', hue_fit.get('review') or '', flush=True)
-            sample_role, sample_weight = pal.classify(colors)
+            if labelling_v2:
+                face_anchor_ok = face_labels.anchor_part_mask(level_parts, part_fit.names) if part_fit is not None else None
+                sample_anchor_ok = face_anchor_ok[owner] if face_anchor_ok is not None else None
+                active_roles = pal.detect_active_roles(colors)
+                sample_role, sample_weight = pal.classify(colors, active_roles=active_roles, anchor_allowed=sample_anchor_ok)
+                if grad_weight is not None:
+                    sample_weight = sample_weight * grad_weight
+            else:
+                sample_role, sample_weight = pal.classify(colors)
             nearest = np.array([hi_tree.find_nearest(Vector(p))[2] for p in points], int)
             sample_weight = sample_weight * hi_vis[nearest]
             cent = v[f].mean(1)
@@ -558,7 +576,10 @@ def run(source, out, swatch_path=None, cameras_path=None, regions_path=None, mod
             labels, label_source, evidence_arrays = face_labels.resolve_faces(
                 v, f, owner, sample_role, sample_weight, prior,
                 module in face_labels.SYMMETRIC_MODULES, None if off is None else off[0],
-                garments=pal.n_garments, default_garment=1 if pal.is_legacy else None)
+                garments=pal.n_garments, default_garment=1 if pal.is_legacy else None,
+                crease_mode='signed' if labelling_v2 else 'unsigned',
+                lip_weight=0.65 if labelling_v2 else 0.0,
+                bleed_pairs=pal.bleed_pairs() if labelling_v2 else None)
             riser = None
             if off is not None:
                 labels, label_source, riser = face_labels.hem_risers(

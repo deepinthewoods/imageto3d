@@ -59,6 +59,7 @@ import { api } from './api.js';
 import { createCleanHems } from './cleanhems.js';
 import { createPainter } from './facepaint.js';
 import { decodeCutMesh, expandMirrorInfo } from './knife.js';
+import { lipPrep, YELLOW_LADDER_STEP, yellowEdgeMap, yellowEdgeParams } from './lips.js';
 import { buildMirror, HAND_JOIN_DEFAULT, HAND_JOINS, mirrorPrep, mirrorSpec, SNAP_DEFAULT, SNAP_MAX, SNAP_STEP } from './mirror3d.js';
 import { createViewer, fetchGlb, forgetGlb, hasGlb, prefetchGlb } from './viewer.js';
 import { raceVerb, undoAction } from './actions.js';
@@ -190,27 +191,31 @@ function flatFaces(gltf, info, cut = null) {
   for (const [role, hex] of Object.entries(info.colors || {})) colour[role] = new THREE.Color(hex);
   const pos0 = new Float32Array(n0 * 9);
   const base0 = [];
+  const origRoles0 = [];
   const v = new THREE.Vector3();
   let f = 0;
   for (const mesh of meshes) {
     const p = mesh.geometry.attributes.position;
     const idx = mesh.geometry.index;
     const base = mesh.material.color ? mesh.material.color : new THREE.Color(1, 1, 1);
+    const matName = mesh.material?.name || 'uncertain';
     for (let t = 0; t < count(mesh.geometry); t++, f++) {
       for (let k = 0; k < 3; k++) {
         v.fromBufferAttribute(p, idx ? idx.getX(t * 3 + k) : t * 3 + k).applyMatrix4(mesh.matrixWorld);
         pos0.set([v.x, v.y, v.z], f * 9 + k * 3);
       }
       base0.push(base);
+      origRoles0.push(matName);
     }
   }
   const n = cut ? cut.n : n0;
   const col = new Float32Array(n * 3);
+  const origRoles = cut ? Array.from(cut.parent, p => origRoles0[p]) : origRoles0;
   for (let i = 0; i < n; i++) {
     const c = edits[i] && colour[edits[i]] ? colour[edits[i]] : base0[cut ? cut.parent[i] : i];
     col.set([c.r, c.g, c.b], i * 3);
   }
-  return { meshes, n, pos: cut ? cut.pos : pos0, col, parent: cut ? cut.parent : null };
+  return { meshes, n, pos: cut ? cut.pos : pos0, col, parent: cut ? cut.parent : null, origRoles, base0 };
 }
 
 /** Replace `meshes` of a loaded GLB by one mesh of `count` triangles (`positions` in world space, one colour per source face `src[d]`). */
@@ -236,31 +241,40 @@ function replaceMeshes(gltf, meshes, positions, count, col, src, name) {
     old.material?.dispose?.();
   }
   gltf.scene.add(mesh);
+  return mesh;
 }
 
 /**
  * Replace the meshes of a loaded LOD GLB by the unit's MIRRORED model (choice = {side, snap, hand_join?}; mirror3d.js, the cut of the layer build),
- * every face in its role colour with the saved label edits applied (unless they are stale). False when it cannot be done (no plane
+ * every face in its role colour with the saved label edits applied (unless they are stale). Null when it cannot be done (no plane
  * data, a GLB that does not match the server's primitive list): the caller shows the plain model. `cut`: the effective mesh of the saved
  * knife cuts (the mirror then works on it, like the layer build does on the cut shadow).
  */
 function applyMirrorView(gltf, info, choice, cut = null) {
-  if (!info.mirror_info || !choice?.side) return false;
+  if (!info.mirror_info || !choice?.side) return null;
   const flat = flatFaces(gltf, info, cut);
-  if (!flat) return false;
+  if (!flat) return null;
   const prep = mirrorPrep(flat.pos, flat.n, flat.parent ? expandMirrorInfo(info.mirror_info, flat.parent) : info.mirror_info);
-  if (!prep) return false;
+  if (!prep) return null;
   const shown = buildMirror(prep, choice.side, choice.snap, choice.hand_join);
-  replaceMeshes(gltf, flat.meshes, shown.dpos, shown.count, flat.col, shown.dsrc, 'mirrored');
-  return true;
+  const mesh = replaceMeshes(gltf, flat.meshes, shown.dpos, shown.count, flat.col, shown.dsrc, 'mirrored');
+  return { mesh, dsrc: shown.dsrc, flat };
 }
 
-/** Replace the meshes of a loaded LOD GLB by the EFFECTIVE mesh of its saved knife cuts, with the saved paint. False: it cannot be done. */
+/** Replace the meshes of a loaded LOD GLB by the EFFECTIVE mesh of its saved knife cuts, with the saved paint. Null: it cannot be done. */
 function applyCutView(gltf, info, cut) {
   const flat = flatFaces(gltf, info, cut);
-  if (!flat) return false;
-  replaceMeshes(gltf, flat.meshes, flat.pos.slice(), flat.n, flat.col, null, 'cut');
-  return true;
+  if (!flat) return null;
+  const mesh = replaceMeshes(gltf, flat.meshes, flat.pos.slice(), flat.n, flat.col, null, 'cut');
+  return { mesh, dsrc: null, flat };
+}
+
+/** Replace the meshes of a loaded LOD GLB by one flat vertex-colored mesh (for live Yellow edges preview). Null: it cannot be done. */
+function applyEditableView(gltf, info, cut = null) {
+  const flat = flatFaces(gltf, info, cut);
+  if (!flat) return null;
+  const mesh = replaceMeshes(gltf, flat.meshes, flat.pos.slice(), flat.n, flat.col, null, cut ? 'cut' : 'editable');
+  return { mesh, dsrc: null, flat };
 }
 
 export async function showModel3d(modal, host) {
@@ -320,10 +334,17 @@ export async function showModel3d(modal, host) {
   const reviewButton = button('Queue label review', () => queueReview(), '', '');
   reviewButton.classList.add('label-review');
   reviewButton.hidden = true;
+  const claudeCheck = h('input', { type: 'checkbox', checked: true });
+  const claudeLabel = h('label', {
+    class: 'label-review-claude',
+    style: 'display:inline-flex;align-items:center;gap:4px;font-size:12px;margin:0 4px;cursor:pointer;user-select:none;',
+    title: 'When ticked, runs Sonnet judges over 4-panel Blender sheets (highest accuracy, ~15 min). Untick to test the fast local GNN + geometry + raw-RGB + enclosed-hole pass without Claude (~20 s, no API calls).',
+  }, claudeCheck, 'Claude');
+  claudeLabel.hidden = true;
   const rereviewButton = button('Re-review changed LODs', () => queueReview(true), '', '');
   rereviewButton.classList.add('label-review');
   rereviewButton.hidden = true;
-  const colourButton = button('Colour LODs', () => queueColour(), '', '');
+  const colourButton = button('Request LODs', () => queueColour(), '', '');
   colourButton.classList.add('label-review');
   colourButton.hidden = true;
   let colourBusy = false;
@@ -340,7 +361,7 @@ export async function showModel3d(modal, host) {
       await pollItem();
     },
   });
-  const approveSlot = h('span', { class: 'approve-slot' }, approveButton, reviewButton, rereviewButton, colourButton, cleanHems.button);
+  const approveSlot = h('span', { class: 'approve-slot' }, approveButton, reviewButton, claudeLabel, rereviewButton, colourButton, cleanHems.button);
   // Mirror: None / Left / Right as radio buttons + the centre snap slider (outfit units only; user 2026-11-29)
   const mirrorButtons = Object.fromEntries([['none', 'None', 'No mirror: the outfit as generated'],
     ['left', 'Left', 'The final outfit = its anatomical LEFT half + the reflection (the hands come from this half, the shoes still from the right)'],
@@ -365,12 +386,34 @@ export async function showModel3d(modal, host) {
   const handText = choice => (choice?.side === 'left' && choice.hand_join ? ` ${choice.hand_join}` : '');
   const mirrorBox = h('span', { class: 'mirror-pick', hidden: true }, 'Mirror', mirrorButtons.none, mirrorButtons.left, mirrorButtons.right, snapBox, handBox);
   let snapBefore;             // the saved choice while the slider is dragged (undefined = not dragging)
+  // Yellow edges (user request 2026-12-09): spreads yellow (`tertiary`) onto perpendicular-ish side/top/bottom bevel faces of primary/secondary/base.
+  // Previews live in-place as you drag, commits to label_edits on release (moving it back down reverts its own faces), plus "All" for the whole set.
+  let yeLive = null;          // live viewer handle for the currently shown unit + LOD (null while loading, locked, or no yellow role)
+  let yeBusy = false;
+  const yeValue = h('span', { class: 'yellow-edges-val', text: 'off' });
+  const yeSlider = h('input', { type: 'range', min: 0, max: 100, step: YELLOW_LADDER_STEP, value: 0,
+    title: 'Yellow edges: spread yellow (tertiary) onto perpendicular-ish side, top and bottom bevel faces of primary, secondary and skin. '
+      + 'Higher sensitivity includes gentler folds (75 deg down to 22 deg) and wider edges; strictly monotonic. 0 = off. Previews live; saves on release.' });
+  yeSlider.addEventListener('input', () => previewYellowEdges(Number(yeSlider.value)));
+  yeSlider.addEventListener('change', () => commitYellowEdges(Number(yeSlider.value)));
+  yeSlider.addEventListener('pointerup', () => yeSlider.blur());
+  const yeAllButton = button('All', () => applyYellowEdgesAll(), 'lod-all',
+    'Apply this Yellow edges sensitivity to every reduced unit of the set at its selected LOD (moving to 0 + All clears it across the set)');
+  const yeBox = h('span', { class: 'yellow-edges-pick', hidden: true },
+    h('span', { class: 'yellow-dot', title: 'Yellow edges: spread yellow onto perpendicular-ish side, top and bottom bevel faces' }),
+    yeSlider, yeValue, yeAllButton);
+  const lodLabButton = button('LOD Lab', () => {
+    const unit = current();
+    if (!unit || !item) return;
+    const params = new URLSearchParams({ set: unit.model_set || item.name, job: unit.job || '', race: unit.race, module: unit.module });
+    location.hash = `#lod_lab?${params.toString()}`;
+  }, '', 'Open this unit in the LOD Lab to A/B compare reduction methods (attr_qem, budget_qem, Stage-2 cleanup)');
   const lodNote = h('span', { class: 'lod-note', hidden: true, text: 'LOD view only: approved' });
   const backButton = button('Back to 3D', () => sendBack(), '', 'Clear the 3D approval so the LODs can be changed again');
   backButton.hidden = true;
   modal.actions.classList.add('model-actions');
   modal.actions.append(approveSlot, h('span', { class: 'entry-picker' }, prevRace, nextRace, raceSelect), moduleField,
-    field('LOD', lodSelect), allButton, mirrorBox, wireToggle.label, paintToggle.label, lodNote, backButton);
+    field('LOD', lodSelect), allButton, mirrorBox, yeBox, wireToggle.label, paintToggle.label, lodLabButton, lodNote, backButton);
 
   // ---- data -----------------------------------------------------------------------------------------------
   const units = () => item?.units || [];
@@ -484,8 +527,11 @@ export async function showModel3d(modal, host) {
     fillSelect(moduleSelect, modulesOf(sel.race).map(m => [m, pretty(m)]), sel.module);
     moduleField.hidden = allModules().length <= 1;
     const unit = current();
-    fillSelect(lodSelect, lodKeys(unit).map(l => [l, `${lodLabel(l)} · ${faceText(unit.lods[l].faces).replace(' faces', '')}`]), shownLod(unit));
+    const autoLv = unit?.auto_lod?.lod;
+    fillSelect(lodSelect, lodKeys(unit).map(l => [l, `${lodLabel(l)} · ${faceText(unit.lods[l].faces).replace(' faces', '')}${autoLv === l ? ' (auto)' : ''}`]), shownLod(unit));
     lodSelect.disabled = !hasLods(unit);
+    lodSelect.title = unit?.auto_lod?.reason ? `Level of detail · Auto suggestion: ${unit.auto_lod.reason}` : 'Level of detail kept by the Blender reduction';
+    lodLabButton.hidden = !hasLods(unit);
     allButton.disabled = locked || !hasLods(unit);
     allButton.hidden = locked;
     // (`'mirror' in unit`: an app server that was not restarted since 2026-11-29 does not know the choice; the control stays away)
@@ -506,6 +552,20 @@ export async function showModel3d(modal, host) {
       b.classList.toggle('on', (choice?.hand_join ?? HAND_JOIN_DEFAULT) === join);
       b.disabled = locked || !!item?.error;
     }
+    const unitKey = unit && hasLods(unit) ? infoKey(unit, lodSelect.value) : null;
+    const yeShown = !locked && !!unitKey && (yeLive ? yeLive.key === unitKey : true);
+    const yeReady = !!yeLive && !!unitKey && yeLive.key === unitKey;
+    const yeSaved = yeReady ? yeLive.savedStrength : (unit?.label_edits?.[lodSelect.value]?.yellow_edges ?? 0);
+    yeBox.hidden = !yeShown || (yeLive === false);
+    const yeDisabled = locked || painting || yeBusy || !!item?.error || !yeReady;
+    yeSlider.disabled = yeDisabled;
+    yeAllButton.disabled = locked || painting || yeBusy || !!item?.error || !unitKey;
+    yeAllButton.textContent = yeBusy ? 'Applying...' : 'All';
+    yeBox.title = yeBusy ? 'Applying Yellow edges to every unit of the set...' : painting ? 'In Paint mode use the Yellow edges slider in the Paint panel' : '';
+    if (document.activeElement !== yeSlider) {
+      yeSlider.value = String(yeSaved);
+      yeValue.textContent = yeLabel(yeSaved, yeReady && yeSaved > 0 ? yeLive.savedAppliedCount : null);
+    }
     lodNote.hidden = !locked;
     lodNote.title = 'The LOD of an approved set cannot change: use Back to 3D first. The selector only switches the displayed mesh.';
     backButton.hidden = !locked;
@@ -516,6 +576,8 @@ export async function showModel3d(modal, host) {
     const review = item?.label_review;
     reviewButton.hidden = locked || (item?.stage ?? tab) !== '3d' || !review;
     reviewButton.disabled = reviewBusy || !review?.can_queue || !!item?.error;
+    claudeLabel.hidden = reviewButton.hidden;
+    claudeCheck.disabled = reviewButton.disabled;
     reviewButton.title = review?.blocked ? `Not available: ${review.blocked}`
       : 'Run the automatic label review of the whole set (every race, at the LODs shown): prepare, Sonnet judges, apply. '
         + 'Nothing is approved; you correct the result in Paint as usual.';
@@ -524,8 +586,8 @@ export async function showModel3d(modal, host) {
     colourButton.hidden = locked || (item?.stage ?? tab) !== '3d' || !colour;
     colourButton.disabled = colourBusy || !colour?.can_queue || !!item?.error || !colourTargets(true).length;
     colourButton.title = colour?.blocked ? `Not available: ${colour.blocked}`
-      : 'Make the colour-guided LODs 0.8C / 0.4C / 0.2C / 0.1C of the units shown (the geometry follows the garment colour borders), beside the standard ones. '
-        + 'A background task per unit; the levels appear in the LOD menu when it is done.';
+      : 'Request extra smooth+cleanup LOD percentages (0.8C / 0.4C / 0.2C / 0.1C) for this race or the whole set, or rebuild an existing percentage. '
+        + 'A background task per unit; requested levels appear in the LOD menu when done.';
     const changed = changedLods();
     rereviewButton.hidden = reviewButton.hidden || !changed.length;
     rereviewButton.disabled = reviewBusy || !review?.can_queue || !!item?.error;
@@ -536,7 +598,9 @@ export async function showModel3d(modal, host) {
     const edits = unit?.label_edits?.[lodSelect.value];
     const editText = edits && (edits.faces || edits.marks || edits.cuts) ? ` · ${edits.faces || 0} painted · ${edits.marks || 0} marked`
       + (edits.cuts ? ` · ${edits.cuts} cut${edits.cuts === 1 ? '' : 's'}` : '') : '';
-    facesText.textContent = faces != null ? faceText(faces) + (unit.lod_saved || locked ? '' : ' · not saved') + editText : '';
+    const unsavedTag = unit.lod_saved || locked ? '' : (unit.auto_lod?.lod === lodSelect.value ? ' · auto (not saved)' : ' · not saved');
+    facesText.textContent = faces != null ? faceText(faces) + unsavedTag + editText : '';
+    facesText.title = unit?.auto_lod?.reason ? `Auto LOD: ${unit.auto_lod.reason}` : '';
     paintToggle.input.checked = painting;
     paintToggle.label.hidden = !hasLods(unit) && !painting;
     facesText.classList.toggle('unsaved', !!unit && !unit.lod_saved && !locked);
@@ -656,10 +720,14 @@ export async function showModel3d(modal, host) {
     const live = units().filter(u => u.status === 'reduced' && hasLods(u));
     const count = onlyChanged ? changed.length : live.length;
     const which = onlyChanged ? ` (${changed.map(m => `${pretty(m.race)} ${moduleShort(m.module)} ${lodLabel(m.selected_lod)}`).join(', ')})` : '';
+    const useClaude = claudeCheck.checked;
+    const modeDesc = useClaude
+      ? 'prepare (4-panel Blender renders), Sonnet judges, then the label edits are written.'
+      : 'fast automatic pass WITHOUT Claude (Mesh-GNN v2 + posed-base geometry + raw RGB + Lips + studs + enclosed-hole fill, ~20 s, no API calls).';
     const ok = await confirmDialog({
       title: onlyChanged ? `Re-review the changed LODs of ${card.title || pretty(card.name)}?` : `Queue the label review of ${card.title || pretty(card.name)}?`,
-      confirm: onlyChanged ? 'Re-review changed LODs' : 'Queue label review',
-      lines: [`${count} unit${count === 1 ? '' : 's'} at the LODs shown${which}: prepare (Blender renders), Sonnet judges, then the label edits are written.`,
+      confirm: onlyChanged ? 'Re-review changed LODs' : (useClaude ? 'Queue label review' : 'Run auto label pass (no Claude)'),
+      lines: [`${count} unit${count === 1 ? '' : 's'} at the LODs shown${which}: ${modeDesc}`,
         'Your own saved edits always win. Nothing is approved and no LOD changes. A queued review can be cancelled in the Queue tab.'] });
     if (!ok || reviewBusy || !host.isCurrent()) return;
     reviewBusy = true;
@@ -668,9 +736,9 @@ export async function showModel3d(modal, host) {
       if (painting) await painter?.flush();          // unsaved paint first: the review starts from the saved edits
       await writes.catch(() => {});                  // and from the LOD picks on screen
       const units = onlyChanged ? changed.map(m => ({ race: m.race, module: m.module, lod: m.selected_lod })) : undefined;
-      const result = await api.labelReview(item.name, units);
+      const result = await api.labelReview(item.name, units, { use_claude: useClaude });
       if (result?.label_review) item.label_review = result.label_review;
-      toast('Label review queued', { ms: 2500 });
+      toast(useClaude ? 'Label review queued' : 'Auto label pass (no Claude) queued', { ms: 2500 });
     } catch (error) {
       toast(`Label review not queued: ${error.message}`);
     } finally {
@@ -699,37 +767,71 @@ export async function showModel3d(modal, host) {
       ' · cancel or retry them in the Queue tab');
   }
 
-  /** The Colour LODs button: confirm, then one task per unit. The dialog lists the units; the tick (on by default, user 2026-11-29) makes it every race of the set. */
+  /** The Request LODs button: pick percentages (0.8C / 0.4C / 0.2C / 0.1C) + scope (selected race or whole set), then queue one task per unit. */
   async function queueColour() {
     if (colourBusy || !item?.colour_lod?.can_queue) return;
     const title = card.title || pretty(card.name);
-    let whole = true;                                    // every race by default (user 2026-11-29); untick for the selected race only
+    const LEVEL_OPTS = [
+      ['0p8c', '0.8%', 'coarser / fewer polygons'],
+      ['0p4c', '0.4%', 'standard default'],
+      ['0p2c', '0.2%', 'finer detail'],
+      ['0p1c', '0.1%', 'highest detail'],
+    ];
+    const haveCur = new Set(current()?.colour_lod?.levels || []);
+    const selected = new Set();
+    if (!haveCur.size) selected.add('0p4c');
+    else if (!haveCur.has('0p2c')) selected.add('0p2c');
+    else if (!haveCur.has('0p8c')) selected.add('0p8c');
+    else selected.add('0p4c');
+    // Default to selected race when requesting extra percentages for a unit that already has 0.4C; whole set when backfilling an older set.
+    let whole = !haveCur.size;
+    let okBtn = null;
     const list = h('div', { class: 'colour-units' });
+    const pickedLevels = () => LEVEL_OPTS.map(([id]) => id).filter(id => selected.has(id));
     const draw = () => {
       const targets = colourTargets(false, whole);
-      const rebuilt = targets.filter(u => (u.colour_lod?.levels || []).length);
-      list.replaceChildren(h('p', { text: `${targets.length} unit${targets.length === 1 ? '' : 's'}: ${targets.map(u => `${pretty(u.race)} ${moduleShort(u.module)}`).join(', ')}.` }),
-        rebuilt.length ? h('p', { class: 'warn', text: `Already has colour levels, they will be rebuilt and the paint on them set aside: ${rebuilt.map(u => `${pretty(u.race)} ${moduleShort(u.module)}`).join(', ')}.` }) : null);
+      const levels = pickedLevels();
+      const rebuilt = targets.filter(u => levels.some(lv => (u.colour_lod?.levels || []).includes(lv)));
+      const lvLabel = levels.map(lv => `${lv.slice(0, -1).replace('p', '.')}C`).join(', ');
+      list.replaceChildren(
+        h('p', { text: levels.length
+          ? `Will build ${lvLabel} for ${targets.length} unit${targets.length === 1 ? '' : 's'}: ${targets.map(u => `${pretty(u.race)} ${moduleShort(u.module)}`).join(', ')}.`
+          : 'Pick at least one percentage above.' }),
+        rebuilt.length ? h('p', { class: 'warn', text: `Will rebuild already-present percentage(s) and set aside their paint edits on: ${rebuilt.map(u => `${pretty(u.race)} ${moduleShort(u.module)}`).join(', ')}.` }) : null,
+      );
+      if (okBtn) okBtn.disabled = !levels.length || !targets.length;
     };
-    const tick = h('input', { type: 'checkbox', checked: true, onchange: () => { whole = tick.checked; draw(); } });
+    const levelBoxes = h('div', { class: 'colour-levels' }, ...LEVEL_OPTS.map(([id, pct, note]) => {
+      const cb = h('input', { type: 'checkbox', checked: selected.has(id), onchange: () => {
+        if (cb.checked) selected.add(id); else selected.delete(id);
+        draw();
+      } });
+      const tag = id.slice(0, -1).replace('p', '.') + 'C';
+      return h('label', { class: 'colour-level-opt', title: note },
+        cb, ` ${pct} (${tag})`, haveCur.has(id) ? h('span', { class: 'colour-present', text: ' present' }) : null);
+    }));
+    const tick = h('input', { type: 'checkbox', checked: whole, onchange: () => { whole = tick.checked; draw(); } });
     draw();
     const ok = await confirmDialog({
-      title: `Make colour LODs for ${title}?`, confirm: 'Make colour LODs',
-      lines: ['Makes the colour-guided levels 0.8C, 0.4C, 0.2C and 0.1C beside the existing LODs (same error as 0.8% / 0.4% / 0.2% / 0.1%, but the geometry follows the garment colour borders).',
-        'A background task per unit, one at a time; it can take several minutes each. The standard LODs stay. Nothing is approved and no LOD pick changes.'],
-      content: h('div', null, list, h('label', null, tick, ' every race of the set (not just the selected race)')) });
-    if (!ok || colourBusy || !host.isCurrent()) return;
+      title: `Request LODs for ${title}`, confirm: 'Queue LODs',
+      lines: ['Builds the selected smooth + cleanup LOD percentages. Existing percentages that you do not tick stay untouched along with their paint edits.',
+        'Runs as a background task per unit (one at a time). Nothing is approved and no LOD pick changes.'],
+      content: h('div', null, levelBoxes, list, h('label', null, tick, ' every race of the set (not just the selected race)')),
+      onConfirmButton: btn => { okBtn = btn; draw(); } });
+    const levels = pickedLevels();
+    if (!ok || !levels.length || colourBusy || !host.isCurrent()) return;
     const targets = colourTargets(false, whole);
     if (!targets.length) return;
     colourBusy = true;
     drawControls();
     try {
       await writes.catch(() => {});
-      const result = await api.colourLods(item.name, targets.map(u => ({ race: u.race, module: u.module })));
+      const result = await api.colourLods(item.name, targets.map(u => ({ race: u.race, module: u.module })), levels);
       if (result?.skipped?.length) toast(`Skipped: ${result.skipped.map(s => `${pretty(s.race)} ${moduleShort(s.module)} (${s.reason})`).join('; ')}`, { ms: 5000 });
-      toast(`Colour LODs queued for ${result?.queued?.length ?? targets.length} unit${(result?.queued?.length ?? targets.length) === 1 ? '' : 's'}`, { ms: 2500 });
+      const lvLabel = levels.map(lv => `${lv.slice(0, -1).replace('p', '.')}C`).join(', ');
+      toast(`Queued ${lvLabel} for ${result?.queued?.length ?? targets.length} unit${(result?.queued?.length ?? targets.length) === 1 ? '' : 's'}`, { ms: 2500 });
     } catch (error) {
-      toast(`Colour LODs not queued: ${error.message}`);
+      toast(`LOD request not queued: ${error.message}`);
     } finally {
       colourBusy = false;
     }
@@ -760,6 +862,7 @@ export async function showModel3d(modal, host) {
 
   async function show() {
     const mine = ++shown;
+    yeLive = null;
     drawControls();
     drawGrid();
     drawNotes();
@@ -768,6 +871,8 @@ export async function showModel3d(modal, host) {
     const url = unit?.lods?.[lod]?.url;
     if (painting && url) {
       setMessage(null);
+      await writes.catch(() => {});
+      if (mine !== shown) return;
       await painter.load({ itemId: item.id, race: unit.race, module: unit.module, job: unit.job, lod, url, locked: isLocked(), mirror: mirrorOf(unit) });
       if (mine === shown) schedulePrefetch();
       return;
@@ -791,7 +896,8 @@ export async function showModel3d(modal, host) {
       const mirror = mirrorOf(unit);
       prefetchGlb(url);                   // the GLB comes in while the label edits are read (both usually cached already)
       // and saved knife cuts are shown as the cut (effective) mesh, which the paint is numbered on (user 2026-12-04)
-      const info = (edits && (edits.faces || edits.cuts)) || mirror ? await infoFor(unit, lod).catch(() => null) : null;
+      const needInfo = !isLocked() || (edits && (edits.faces || edits.cuts)) || mirror;
+      const info = needInfo ? await infoFor(unit, lod).catch(() => null) : null;
       if (mine !== shown) return;
       let cut = null;
       let cutFailed = false;
@@ -799,14 +905,24 @@ export async function showModel3d(modal, host) {
         try { cut = await cutFor(unit, lod, info); } catch { cutFailed = true; }     // (not applicable: the uncut model, without the paint numbered on the cut one)
         if (mine !== shown) return;
       }
+      let nextYe = null;
       const onLoaded = info && info.job === unit.job ? gltf => {
         if (cutFailed) return;
-        if (mirror && applyMirrorView(gltf, info, mirror, cut)) return;
-        if (cut) { applyCutView(gltf, info, cut); return; }
-        if (!info.stale) applyLabelEdits(gltf, info);
+        const canYe = !isLocked() && Array.isArray(info.roles) && info.roles.includes('tertiary');
+        let rendered = null;
+        if (mirror) rendered = applyMirrorView(gltf, info, mirror, cut);
+        if (!rendered && cut) rendered = applyCutView(gltf, info, cut);
+        if (!rendered && canYe) rendered = applyEditableView(gltf, info, null);
+        if (!rendered && !info.stale) applyLabelEdits(gltf, info);
+        if (canYe && rendered) nextYe = makeYellowLive(unit, lod, info, cut, rendered);
+        else if (!isLocked() && Array.isArray(info.roles) && !info.roles.includes('tertiary')) nextYe = false;
       } : null;
       const result = await viewer.load(url, { view: viewer.hasModel ? null : carry.view, onLoaded });
-      if (mine === shown && result.applied) setMessage(null);
+      if (mine === shown && result.applied) {
+        yeLive = nextYe;
+        drawControls();
+        setMessage(null);
+      }
       if (mine === shown) schedulePrefetch();
     } catch (error) {
       if (mine === shown) setMessage(`Model not loaded: ${error.message}`);
@@ -829,7 +945,8 @@ export async function showModel3d(modal, host) {
   function paintSaved(saved) {
     const unit = units().find(u => u.race === saved.race && u.module === saved.module && u.job === saved.job);
     if (unit) {
-      unit.label_edits = { ...(unit.label_edits || {}), [saved.lod]: { faces: saved.faces, marks: saved.marks, cuts: saved.cuts || 0, updated_at: saved.updated_at } };
+      unit.label_edits = { ...(unit.label_edits || {}), [saved.lod]: { faces: saved.faces, marks: saved.marks, cuts: saved.cuts || 0,
+        ...(saved.yellow_edges ? { yellow_edges: saved.yellow_edges } : {}), updated_at: saved.updated_at } };
       fetchInfo(unit, saved.lod).catch(() => {});   // the cached answer is out of date now: read the saved edits again in the background
     }
     if (host.isCurrent()) { drawControls(); drawGrid(); }
@@ -841,6 +958,7 @@ export async function showModel3d(modal, host) {
     carry.paint = on;
     paintToggle.input.checked = on;
     wrap.classList.toggle('painting', on);
+    viewer.setPaused?.(on);           // its canvas is hidden under the painter: no full-resolution redraw every frame behind it
     if (on) {
       painter ??= createPainter(wrap, { onSaved: paintSaved, onExit: () => setPainting(false), info: painterInfo });
       painter.show();
@@ -959,6 +1077,188 @@ export async function showModel3d(modal, host) {
     if (!(await saving) && host.isCurrent()) show();
   }
 
+  // ---- yellow edges slider (lips.js yellowEdgePass; user request 2026-12-09) -------------------------------
+  function yeLabel(strength, count = null) {
+    const s = Math.max(0, Math.min(100, Math.round(Number(strength) || 0)));
+    if (s <= 0) return 'off';
+    const deg = Math.round(yellowEdgeParams(s).theta);
+    return count != null ? `${s} (${deg}° · +${count})` : `${s} (${deg}°)`;
+  }
+
+  /** Build the live preview state for the shown mesh (called inside onLoaded). `lipPrep` is computed lazily on first drag. */
+  function makeYellowLive(unit, lod, info, cut, rendered) {
+    const { mesh, dsrc, flat } = rendered;
+    const { n, pos, origRoles, base0 } = flat;
+    const roles = [...info.roles];
+    const roleIdx = name => {
+      let i = roles.indexOf(name);
+      if (i < 0) { roles.push(name); i = roles.length - 1; }
+      return i;
+    };
+    for (const r of origRoles) roleIdx(r);
+    const validEdits = !info.stale && info.edits && !info.edits.error ? info.edits : null;
+    const savedFaces = { ...(validEdits?.faces || {}) };
+    const savedYe = validEdits?.yellow_edges && typeof validEdits.yellow_edges === 'object' ? validEdits.yellow_edges : null;
+    const prevYeSet = new Set(
+      (Array.isArray(savedYe?.faces) ? savedYe.faces : [])
+        .filter(i => Number.isInteger(i) && i >= 0 && i < n && savedFaces[i] === 'tertiary'),
+    );
+    const baseFaces = {};
+    for (const [k, role] of Object.entries(savedFaces)) {
+      const i = Number(k);
+      if (Number.isInteger(i) && i >= 0 && i < n && !prevYeSet.has(i)) baseFaces[k] = role;
+    }
+    const baseLabels = new Int32Array(n);
+    const frozen = new Uint8Array(n);
+    for (let i = 0; i < n; i++) baseLabels[i] = roleIdx(origRoles[i]);
+    for (const [k, role] of Object.entries(baseFaces)) {
+      const i = Number(k);
+      baseLabels[i] = roleIdx(role);
+      frozen[i] = 1;
+    }
+    const colour = {};
+    for (const [role, hex] of Object.entries(info.colors || {})) colour[role] = new THREE.Color(hex);
+    const baseCol = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const c = baseFaces[i] && colour[baseFaces[i]] ? colour[baseFaces[i]] : base0[cut ? cut.parent[i] : i];
+      baseCol.set([c.r, c.g, c.b], i * 3);
+    }
+    const yellowIdx = roleIdx('tertiary');
+    const allowFrom = new Set(['primary', 'secondary', 'base'].map(r => roles.indexOf(r)).filter(i => i >= 0));
+    const yellowColor = colour.tertiary || new THREE.Color('#F5DC14');
+    const savedStrength = savedYe && Number(savedYe.strength) > 0 ? Math.max(0, Math.min(100, Math.round(Number(savedYe.strength)))) : 0;
+    return {
+      key: infoKey(unit, lod), unit, lod, info, cut, mesh, dsrc, n, pos, origRoles, roles,
+      yellowIdx, allowFrom, yellowColor, baseCol, baseFaces, baseLabels, frozen,
+      prep: null, trigger: null, savedStrength, savedAppliedCount: prevYeSet.size,
+      previewStrength: null, previewChanged: null,
+    };
+  }
+
+  /** Compute yellow-edge faces for `live` at `strength` (0..100) from the monotonic trigger table and repaint vertex colours in-place. */
+  function paintYellowPreview(live, strength) {
+    const s = Math.max(0, Math.min(100, Math.round(Number(strength) || 0)));
+    let changed;
+    if (s < YELLOW_LADDER_STEP) {
+      changed = new Int32Array(0);
+    } else {
+      live.prep ||= lipPrep(live.pos, live.n);
+      live.trigger ||= yellowEdgeMap(live.prep, live.baseLabels, {
+        target: live.yellowIdx, allowFrom: live.allowFrom, maxStrength: 100, frozen: live.frozen,
+      });
+      const list = [];
+      const trig = live.trigger;
+      for (let i = 0; i < live.n; i++) if (trig[i] > 0 && trig[i] <= s) list.push(i);
+      changed = Int32Array.from(list);
+    }
+    live.previewStrength = s;
+    live.previewChanged = changed;
+    const mask = new Uint8Array(live.n);
+    for (let k = 0; k < changed.length; k++) mask[changed[k]] = 1;
+    const attr = live.mesh.geometry.attributes.color;
+    const arr = attr.array;
+    const count = live.dsrc ? live.dsrc.length : live.n;
+    const yc = live.yellowColor;
+    for (let d = 0; d < count; d++) {
+      const src = live.dsrc ? live.dsrc[d] : d;
+      const r = mask[src] ? yc.r : live.baseCol[src * 3];
+      const g = mask[src] ? yc.g : live.baseCol[src * 3 + 1];
+      const b = mask[src] ? yc.b : live.baseCol[src * 3 + 2];
+      for (let k = 0; k < 3; k++) { arr[d * 9 + k * 3] = r; arr[d * 9 + k * 3 + 1] = g; arr[d * 9 + k * 3 + 2] = b; }
+    }
+    attr.needsUpdate = true;
+    return changed;
+  }
+
+  function previewYellowEdges(value) {
+    if (!yeLive || isLocked() || painting || yeBusy) return;
+    const s = Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
+    const changed = paintYellowPreview(yeLive, s);
+    yeValue.textContent = yeLabel(s, s > 0 ? changed.length : null);
+  }
+
+  async function commitYellowEdges(value) {
+    const live = yeLive;
+    if (!live || isLocked() || painting || yeBusy) return;
+    const s = Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
+    const changed = live.previewStrength === s && live.previewChanged ? live.previewChanged : paintYellowPreview(live, s);
+    const applied = [];
+    const newFaces = { ...live.baseFaces };
+    for (let k = 0; k < changed.length; k++) {
+      const idx = changed[k];
+      if (live.origRoles[idx] !== 'tertiary') {
+        newFaces[idx] = 'tertiary';
+        applied.push(idx);
+      }
+    }
+    const newYe = s > 0 ? { strength: s, faces: applied } : null;
+    const { unit, lod, info, cut } = live;
+    const validEdits = !info.stale && info.edits && !info.edits.error ? info.edits : null;
+    const baseUpdatedAt = info.edits && !info.edits.error ? (info.edits.updated_at ?? null) : null;
+    const body = {
+      id: item.id, race: unit.race, module: unit.module, lod, job: unit.job,
+      source_sha256: info.source_sha256, face_count: live.n, base_updated_at: baseUpdatedAt,
+      faces: newFaces, marks: validEdits ? (validEdits.marks || []) : [],
+      ...(validEdits?.lips ? { lips: validEdits.lips } : {}),
+      cuts: cut ? cut.ops : [],
+      yellow_edges: newYe,
+    };
+    const prevStrength = live.savedStrength;
+    try {
+      const result = await enqueue(() => api.saveLabelEdits(body));
+      live.savedStrength = s;
+      live.savedAppliedCount = applied.length;
+      info.stale = false;
+      info.edits = { ...(validEdits || {}), faces: newFaces, marks: body.marks, ...(body.lips ? { lips: body.lips } : {}),
+        ...(newYe ? { yellow_edges: newYe } : {}), updated_at: result.updated_at };
+      if (!newYe) delete info.edits.yellow_edges;
+      unit.label_edits = { ...(unit.label_edits || {}), [lod]: { faces: result.faces, marks: result.marks, cuts: cut ? cut.ops.length : 0,
+        ...(s > 0 ? { yellow_edges: s } : {}), updated_at: result.updated_at } };
+      if (host.isCurrent()) {
+        if (yeLive === live) {
+          yeSlider.value = String(s);
+          yeValue.textContent = yeLabel(s, s > 0 ? applied.length : null);
+        }
+        drawControls();
+        drawGrid();
+      }
+      toast(s > 0 ? `Yellow edges (${s}): ${applied.length} face${applied.length === 1 ? '' : 's'} (${pretty(unit.race)} ${moduleShort(unit.module)})`
+        : `Yellow edges cleared (${pretty(unit.race)} ${moduleShort(unit.module)})`, { ms: 2500 });
+    } catch (error) {
+      if (yeLive === live) {
+        paintYellowPreview(live, prevStrength);
+        yeSlider.value = String(prevStrength);
+        yeValue.textContent = yeLabel(prevStrength, prevStrength > 0 ? live.savedAppliedCount : null);
+      }
+      await failed(error, 'Yellow edges');
+    }
+  }
+
+  async function applyYellowEdgesAll() {
+    if (isLocked() || painting || yeBusy || !item) return;
+    const s = Math.max(0, Math.min(100, Math.round(Number(yeSlider.value) || 0)));
+    yeBusy = true;
+    drawControls();
+    try {
+      await writes.catch(() => {});
+      const result = await api.yellowEdges(item.name, s);
+      infos.clear();
+      const t = result.totals || {};
+      const skipped = t.skipped ? ` (${t.skipped} skipped)` : '';
+      toast(s > 0
+        ? `Yellow edges (${s}) applied to all: ${t.faces ?? 0} face${t.faces === 1 ? '' : 's'} across ${t.units ?? 0} unit${t.units === 1 ? '' : 's'}${skipped}`
+        : `Yellow edges cleared across ${t.applied ?? 0} unit${t.applied === 1 ? '' : 's'}${skipped}`, { ms: 3500 });
+      yeBusy = false;
+      await reload();
+    } catch (error) {
+      yeBusy = false;
+      await failed(error, 'Yellow edges');
+    } finally {
+      yeBusy = false;
+      if (host.isCurrent()) drawControls();
+    }
+  }
+
   async function setLod(lod) {
     const unit = current();
     if (!unit) return;
@@ -1018,7 +1318,14 @@ export async function showModel3d(modal, host) {
   async function reload() {
     try {
       item = adopt(await api.item(card.id));
-      if (host.isCurrent()) { pick(); show(); drawBadges(); drawBuild(); watch(); }
+      if (host.isCurrent()) {
+        pick();
+        const showing = show();
+        drawBadges();
+        drawBuild();
+        watch();
+        await showing;
+      }
     } catch (error) {
       toast(`Reload failed: ${error.message}`);
     }
@@ -1256,7 +1563,7 @@ export async function showModel3d(modal, host) {
       const colour = item.colour_lod;
       const colourBusyNow = !!(colour && (colour.queued || colour.running));
       if (colourSeen && !colourBusyNow) {
-        toast(colour?.failed ? 'Colour LODs failed: see the note above or the Queue tab' : 'Colour LODs done: the 0.8C / 0.4C / 0.2C / 0.1C levels are in the LOD menu', { ms: 6000 });
+        toast(colour?.failed ? 'LOD request failed: see the note above or the Queue tab' : 'LODs done: the requested levels are now in the LOD menu', { ms: 6000 });
       }
       colourSeen = colourBusyNow ? 'busy' : null;
     } catch { /* the next poll tries again */ }

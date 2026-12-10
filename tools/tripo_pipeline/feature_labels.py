@@ -76,6 +76,7 @@ P = {
     'spill_reach_r': 1.0,   # spill: tertiary component outside all studs within this x r of one
     'spill_max_studs': 6.,  # ... under this many stud areas
     'spill_raised_r': .5,   # ... whose faces are all flatter than this x seed height
+    'spill_protect_ev': 0.0,  # Phase 1 opt-in guard (e.g. 0.85): solid high-confidence yellow detail (>= 0.4 stud area) is NOT spill
 }
 
 
@@ -402,8 +403,10 @@ def studs(v, f, lab, ev_ter, ter, params=None, log=print):
                 comp_area = float(a[grp].sum())
                 near = float(dist_full[grp].min())
                 flat = bool((hf[grp] < p['spill_raised_r'] * seed_thr).all() or np.quantile(hf[grp], .9) < p['spill_raised_r'] * seed_thr)
-                take = near <= p['spill_reach_r'] * r and comp_area <= p['spill_max_studs'] * stud_area and flat
-                sp_rows.append({'faces': int(len(grp)), 'area': comp_area, 'near': near, 'flat': flat, 'spill': bool(take)})
+                prot = float(p.get('spill_protect_ev') or 0.0)
+                solid_yellow = bool(prot > 0 and comp_area >= 0.4 * stud_area and float(np.median(ev_ter[grp])) >= prot)
+                take = near <= p['spill_reach_r'] * r and comp_area <= p['spill_max_studs'] * stud_area and flat and not solid_yellow
+                sp_rows.append({'faces': int(len(grp)), 'area': comp_area, 'near': near, 'flat': flat, 'solid_yellow': solid_yellow, 'spill': bool(take)})
                 if take:
                     spill[grp] = True
         spill_info.update(components_near=len(sp_rows), spill_components=int(sum(1 for x in sp_rows if x['spill'])),

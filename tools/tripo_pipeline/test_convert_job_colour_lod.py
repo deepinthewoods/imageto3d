@@ -18,7 +18,7 @@ import convert_job  # noqa: E402
 import lod_levels  # noqa: E402
 from test_convert_job_colab import Base  # noqa: E402
 
-ALL = list(lod_levels.order(lod_levels.COLOUR))
+ALL = ['0p4c']            # user decision 2026-12-06: default config.json colour_lod.levels = 0.4% smooth+cleanup only; others on demand
 
 
 def write_levels(out, levels):
@@ -101,7 +101,7 @@ class LocalTests(ColourBase):
         self.assertEqual(list(self.entry(record)['colour_lod']['levels']), ['0p4c', '0p2c'])
 
     def test_config_defaults(self):
-        enabled, levels = convert_job.colour_lod_config()       # the checked-in config.json: on, all four
+        enabled, levels = convert_job.colour_lod_config()       # the checked-in config.json: on, 0.4% and 0.2%
         self.assertTrue(enabled)
         self.assertEqual(levels, ALL)
 
@@ -180,8 +180,9 @@ class ColabTests(ColourBase):
 
     def test_a_partial_remote_result_is_completed_locally(self):
         self.downloaded({'status': 'failed', 'levels': {}, 'error': 'x', 'where': 'colab'}, ['0p4c'])
-        code, record = self.run_main()
-        self.assertEqual(self.colour_runs[0]['levels'], ALL)     # colour_lod.py itself skips a level that is still fresh
+        with mock.patch.object(convert_job, 'colour_lod_config', lambda: (True, ['0p4c', '0p2c'])):
+            code, record = self.run_main()
+        self.assertEqual(self.colour_runs[0]['levels'], ['0p4c', '0p2c'])     # colour_lod.py itself skips a level that is still fresh
         self.assertEqual(self.entry(record)['colour_lod']['status'], 'done')
 
     def test_the_hand_over_spec_names_the_switch(self):

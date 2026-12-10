@@ -95,10 +95,12 @@ class StubLayers:
         self.delay = 0.0
         self._LAYER_BODY = {}
         self.mirror_seen = []              # per call: the `mirror` argument, or 'not passed' (an unmirrored build passes none)
+        self.arm_align_seen = []           # per call: the `arm_align` argument, or 'not passed' (only the hand-aligned variant build passes one)
 
-    def module_layers(self, mod, lod, out_dir, mirror='not passed'):
+    def module_layers(self, mod, lod, out_dir, mirror='not passed', arm_align='not passed'):
         self.calls += 1
         self.mirror_seen.append(mirror)
+        self.arm_align_seen.append(arm_align)
         out = Path(out_dir)
         if self.hook:
             self.hook()
@@ -830,7 +832,7 @@ class OutfitShoesTest(Base):
         self.assertEqual(build.body_foot_sides('human_male'), ('l', 'r'))
         self.assertEqual(build.body_foot_sides('gnome_female'), ())
         with self.assertRaises(ValueError):
-            build.required_slots('outfit', 'human_male', contract=4)
+            build.required_slots('outfit', 'human_male', contract=5)
 
     def test_both_joins_and_the_mirrored_shoes_are_published(self):
         r = self.build()
@@ -916,6 +918,7 @@ class OutfitShoesTest(Base):
 
 
 ARM_END = ['forearm_gen.r', 'forearm_gen.l', 'hand_gen.r', 'hand_gen.l']
+ARM_MIRROR = ['forearm_gen_fromr.l', 'hand_gen_fromr.l', 'forearm_gen_froml.r', 'hand_gen_froml.r']    # contract 4 (user 2026-12-10): the arm ends of the other side
 HANDS = {'active': True, 'join': 'wrist', 'reason': 'garment on the forearms (stub)', 'pieces': {k: 'built' for k in ARM_END}}
 
 
@@ -941,7 +944,8 @@ class HandJoinsTest(Base):
         self.stub.arm_fit = {'status': 'ok', 'sides': {'r': {'status': 'ok', 'hand_offset_mm': {'before': 40.0, 'after': 0.1}}}}
 
     def test_contract_lists(self):
-        self.assertEqual(sorted(build.optional_slots('outfit', 'human_male')), sorted(SHOE_SLOTS + ARM_END))
+        self.assertEqual(sorted(build.optional_slots('outfit', 'human_male')), sorted(SHOE_SLOTS + ARM_END + ARM_MIRROR))
+        self.assertEqual(sorted(build.optional_slots('outfit', 'human_male', contract=3)), sorted(SHOE_SLOTS + ARM_END))
         self.assertEqual(sorted(build.optional_slots('outfit', 'human_male', contract=2)), sorted(SHOE_SLOTS))
         self.assertEqual(build.optional_slots('outfit', 'gnome_female'), [])                  # (the stub gnome body has no upper arms)
         self.assertEqual(build.body_arm_sides('human_male'), ('l', 'r'))
@@ -951,10 +955,31 @@ class HandJoinsTest(Base):
     def test_the_arm_ends_are_published_with_the_metrics(self):
         r = self.build()
         self.assertEqual(r['status'], 'ok', r.get('error'))
-        self.assertEqual((r['contract'], r['optional']), (3, sorted(SHOE_SLOTS + ARM_END)))
+        self.assertEqual((r['contract'], r['optional']), (4, sorted(SHOE_SLOTS + ARM_END)))
         self.assertEqual(r['metrics']['mirrored_from_right'], ['foot.l', 'lower_leg.l'])      # the arm ends are each side's own: never mirrored
+        self.assertNotIn('mirrored_from_left', r['metrics'])
         self.assertEqual((r['metrics']['hands'], r['metrics']['arm_fit']), (HANDS, self.stub.arm_fit))
         self.assertEqual(build.validate_build(self.out / r['build_id']), [])
+
+    def test_the_mirrored_arm_ends_are_optional_slots_each_on_its_own(self):
+        """Contract 4 (user 2026-12-10): the reflections of the arm ends for the other side are optional slots without a pair rule; the ones made
+        from the right arm are listed as mirrored_from_right, the ones made from the left as mirrored_from_left; a contract-3 record (a build
+        from before) stays valid and cannot carry them."""
+        self.stub.optional = list(SHOE_SLOTS) + ARM_END + ARM_MIRROR
+        self.stub.skipped = {'forearm_gen_froml.r': 'no garment in this slot'}                  # (the left forearm has nothing of its own)
+        r = self.build()
+        self.assertEqual(r['status'], 'ok', r.get('error'))
+        built = [k for k in ARM_MIRROR if k != 'forearm_gen_froml.r']
+        self.assertEqual((r['contract'], r['optional']), (4, sorted(SHOE_SLOTS + ARM_END + built)))
+        self.assertEqual(r['metrics']['mirrored_from_right'], ['foot.l', 'forearm_gen_fromr.l', 'hand_gen_fromr.l', 'lower_leg.l'])
+        self.assertEqual(r['metrics']['mirrored_from_left'], ['hand_gen_froml.r'])
+        d = self.out / r['build_id']
+        self.assertEqual(build.validate_build(d), [])
+        rec = json.loads((d / 'build.json').read_text(encoding='utf-8'))
+        self.assertTrue(build.contract_problems(dict(rec, contract=3)))                      # contract 3 has no mirrored arm ends
+        old = dict(rec, contract=3, optional=[k for k in rec['optional'] if k not in ARM_MIRROR])
+        old['slots'] = {k: v for k, v in rec['slots'].items() if k not in ARM_MIRROR}
+        self.assertEqual(build.contract_problems(old), [])                                     # a contract-3 build stays valid
 
     def test_one_forearm_without_its_twin_publishes(self):
         self.stub.skipped = {'forearm_gen.r': 'no garment in this slot'}
@@ -970,7 +995,7 @@ class HandJoinsTest(Base):
     def test_bare_layers_with_hands(self):
         self.stub.bare = ('head', 'torso', 'lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r', 'hand.l', 'hand.r')
         r = build.build_bare('human_male', self.out / 'bare', gpu=False)
-        self.assertEqual((r['status'], r['contract']), ('ok', 3), r.get('error'))
+        self.assertEqual((r['status'], r['contract']), ('ok', build.CONTRACT), r.get('error'))
         d = self.out / 'bare' / r['build_id']
         rec = json.loads((d / 'build.json').read_text(encoding='utf-8'))
         old = dict(rec, contract=2, required=[k for k in rec['required'] if not k.startswith('hand.')])
@@ -1350,6 +1375,91 @@ class MirrorTest(Base):
         self.assertIn('mirror must be none, left or right', res['error'])
 
 
+class ArmAlignTest(Base):
+    """The hand-aligned variant build of an unmirrored outfit unit (user 2026-12-10, `arm_align='hand'`): its own fingerprint, build id,
+    pointer and failure file BESIDE the unit's normal build, which it never replaces or touches; without the option nothing changes."""
+
+    def setUp(self):
+        super().setUp()
+        self.mod = make_module(self.tmp, set_name='set_o', kind='outfit')
+        self.stub.module = 'outfit'
+        self.stub.expected = ['outfit']
+
+    def test_fingerprint_and_names(self):
+        plain = build.fingerprint_module(self.mod, '0p2')
+        self.assertEqual(build.fingerprint_module(self.mod, '0p2', arm_align=None), plain)
+        self.assertEqual(build.fingerprint_module(self.mod, '0p2', arm_align='none'), plain)   # no option: the fingerprint it always had
+        hand = build.fingerprint_module(self.mod, '0p2', arm_align='hand')
+        self.assertNotEqual(hand, plain)
+        self.assertEqual((build.variant_tag('0p2'), build.variant_tag('0p2', 'hand')), ('0p2', '0p2__hand'))
+        self.assertEqual((build.pointer_name('0p2'), build.pointer_name('0p2__hand')), ('current_0p2.json', 'current_0p2__hand.json'))
+        self.assertEqual((build.failure_name('0p2'), build.failure_name('0p2__hand')), ('last_failure.json', 'last_failure__hand.json'))
+        self.assertIsNone(build.arm_align_spec(None))
+        with self.assertRaises(ValueError):
+            build.arm_align_spec('wrist')
+        with self.assertRaises(ValueError):
+            self.build(arm_align='wrist')
+
+    def test_the_variant_is_published_beside_the_normal_build(self):
+        plain = self.build()
+        self.assertEqual((plain['status'], self.stub.arm_align_seen), ('ok', ['not passed']))  # the layer code is called exactly as before
+        self.assertNotIn('arm_align', plain)
+        normal_pointer = (self.out / 'current_0p2.json').read_bytes()
+        res = self.build(arm_align='hand')
+        self.assertEqual((res['status'], res['arm_align']), ('ok', 'hand'), res)
+        self.assertEqual(self.stub.arm_align_seen[-1], 'hand')
+        self.assertEqual(self.stub.mirror_seen[-1], 'not passed')
+        self.assertTrue(res['build_id'].startswith('0p2__hand-'), res['build_id'])
+        self.assertEqual(res['fingerprint'], build.fingerprint_module(self.mod, '0p2', arm_align='hand'))
+        self.assertEqual(build.validate_build(self.out / res['build_id'], fp=res['fingerprint']), [])
+        # its own pointer; the normal one is byte for byte what it was, and its build folder is still there
+        self.assertEqual(self.pointer('0p2__hand')['build_id'], res['build_id'])
+        self.assertEqual(self.pointer('0p2__hand')['arm_align'], 'hand')
+        self.assertEqual((self.out / 'current_0p2.json').read_bytes(), normal_pointer)
+        self.assertTrue((self.out / plain['build_id'] / 'build.json').is_file())
+        self.assertNotIn('arm_align', json.loads((self.out / plain['build_id'] / 'build.json').read_text(encoding='utf-8')))
+        # each is current on its own: nothing is built again in either order
+        calls = self.stub.calls
+        self.assertEqual(self.build(arm_align='hand')['status'], 'current')
+        self.assertEqual((self.build()['status'], self.build()['build_id']), ('current', plain['build_id']))
+        self.assertEqual(self.stub.calls, calls)
+        # a forced normal build leaves the variant alone, and the other way round
+        again = self.build(force=True)
+        self.assertEqual(again['status'], 'ok')
+        self.assertEqual(self.pointer('0p2__hand')['build_id'], res['build_id'])
+
+    def test_a_failed_variant_never_touches_the_normal_build(self):
+        plain = self.build()
+        self.stub.mode = 'raise'
+        res = self.build(arm_align='hand')
+        self.assertEqual(res['status'], 'failed')
+        self.assertFalse((self.out / 'current_0p2__hand.json').exists())
+        self.assertTrue((self.out / 'last_failure__hand.json').is_file())                       # its own failure file
+        self.assertFalse((self.out / 'last_failure.json').exists())
+        self.assertEqual(self.pointer()['build_id'], plain['build_id'])
+        self.stub.mode = 'ok'
+        self.assertEqual(self.build(arm_align='hand')['status'], 'ok')
+        self.assertFalse((self.out / 'last_failure__hand.json').exists())                       # (cleared by the success, like last_failure.json)
+
+    def test_only_unmirrored_outfits(self):
+        armour = make_module(self.tmp, set_name='set_a2')
+        self.stub.module, self.stub.expected = 'right_gauntlet_boot', ['lower_arm.r', 'lower_arm.l']
+        res = build.build_module(armour, '0p2', self.tmp / 'out2', gpu=False, arm_align='hand')
+        self.assertEqual(res['status'], 'failed')
+        self.assertIn('outfit modules only', res['error'])
+        res = self.build(arm_align='hand', mirror='left:1.0')
+        self.assertEqual(res['status'], 'failed')
+        self.assertIn('unmirrored units only', res['error'])
+        self.assertEqual(self.stub.calls, 0)
+        self.assertEqual(list(self.out.glob('current_*.json')) if self.out.exists() else [], [])
+
+    def test_cli(self):
+        cli = CliTest.run_cli
+        code, res, p = cli(self, 'module', str(self.mod), '--lod', '0p2', '--out', str(self.out), '--cpu', '--arm-align', 'wrist')
+        self.assertEqual((code, res['status']), (1, 'failed'), p.stderr[-300:])
+        self.assertIn('arm_align must be one of', res['error'])
+
+
 class CliTest(Base):
     def run_cli(self, *args):
         p = subprocess.run([sys.executable, str(HERE / 'build.py'), *args], capture_output=True, text=True, cwd=str(self.tmp), timeout=120)
@@ -1612,6 +1722,85 @@ print(json.dumps({'status': notes['status'], 'r': notes['sides']['r']['status'],
         self.assertAlmostEqual(out['upper']['angle_deg'], 15.0, delta=1.0)
         self.assertLess(out['reported']['after'], 2.0)
 
+    def test_arm_fit_by_the_visible_hand(self):
+        """geodiv.fit_outfit_arms(anchor='hand') (user 2026-12-10): the generated right arm is turned 15 degrees down and carries a WIDE SLEEVE
+        END whose faces are labelled hand (a garment tube hanging below the hand). The normal fit puts the centre of everything labelled hand
+        on the game hand, which leaves the bare hand off it; the hand anchor puts the bare hand there. An arm whose hand has no bare skin falls
+        back to the normal fit for that side, with the reason, and gives exactly the normal fit's coordinates."""
+        code = r'''
+import json, sys, types
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import geodiv as gd
+from shell_slots import Mesh
+names = ['spine_01.x', 'arm_stretch.r', 'forearm_stretch.r', 'hand.r', 'arm_stretch.l', 'forearm_stretch.l', 'hand.l']
+k = 12
+ang = np.linspace(0, 2 * np.pi, k, endpoint=False)
+def tube(xs, radius, dz=0.0):
+    V = np.concatenate([np.stack([np.full(k, x), radius * np.cos(ang), 1.4 + dz + radius * np.sin(ang)], 1) for x in xs])
+    F = []
+    for i in range(len(xs) - 1):
+        for j in range(k):
+            a, b, c, d = i * k + j, i * k + (j + 1) % k, (i + 1) * k + j, (i + 1) * k + (j + 1) % k
+            F += [(a, c, b), (b, c, d)]
+    return V, np.array(F)
+def part_of(x):
+    s = 0 if x > 0 else 3
+    ax = abs(x)
+    return 0 if ax < 0.2 else s + 1 if ax < 0.5 else s + 2 if ax < 0.75 else s + 3
+V, F = tube(np.linspace(-0.9, 0.9, 73), 0.05)
+part = np.array([part_of(x) for x in V[F].mean(1)[:, 0]])
+body = types.SimpleNamespace(V=V, F=F, part=part, part_names=names, H=1.0)
+rig = {'arm_stretch.r': np.array([0.2, 0., 1.4]), 'arm_stretch.l': np.array([-0.2, 0., 1.4])}
+SV, SF = tube(np.linspace(0.6, 0.85, 11), 0.12, dz=-0.06)          # the sleeve end: a wide tube hanging below the forearm and half the hand
+spart = np.array([part_of(x) for x in SV[SF].mean(1)[:, 0]])
+J0 = np.array([0.2, 0., 1.4])
+t = np.radians(-15)
+R = np.array([[np.cos(t), 0, -np.sin(t)], [0, 1, 0], [np.sin(t), 0, np.cos(t)]])
+def module(bare=True):
+    W = np.r_[V, SV]
+    r = W[:, 0] > 0.2
+    W[r] = J0 + (W[r] - J0) @ R.T
+    role = np.array(['skin'] * len(F) + ['primary'] * len(SF), object)
+    if not bare:
+        role[:len(F)][part == 3] = 'primary'                       # a glove: no bare skin on the right hand
+    return Mesh(W, np.r_[F, SF + len(V)], list(role), np.r_[part, spart], 'tripo')
+hand = np.flatnonzero(part == 3)
+c = lambda X: gd._area_centroid(X, F[hand])
+off = lambda X: float(np.linalg.norm(c(X) - c(V)) * 1000)
+out = {}
+for name, kw, bare in (('label', {}, True), ('hand', {'anchor': 'hand'}, True), ('glove_label', {}, False), ('glove_hand', {'anchor': 'hand'}, False)):
+    m = module(bare)
+    before = m.V.copy()
+    notes = gd.fit_outfit_arms(m, body, rig, **kw)
+    n0 = np.cross(before[m.F[:, 1]] - before[m.F[:, 0]], before[m.F[:, 2]] - before[m.F[:, 0]])
+    n1 = np.cross(m.V[m.F[:, 1]] - m.V[m.F[:, 0]], m.V[m.F[:, 2]] - m.V[m.F[:, 0]])
+    out[name] = {'status': notes['status'], 'mode': notes.get('mode'), 'side': {k_: v for k_, v in notes['sides']['r'].items() if k_ != 'hand_skin'},
+                 'before_mm': off(before), 'after_mm': off(m.V), 'turned': int(((n0 * n1).sum(1) < 0).sum()), 'V': m.V.round(9).tolist()}
+out['same_fallback'] = out['glove_label'].pop('V') == out['glove_hand'].pop('V')
+out['label'].pop('V'); out['hand'].pop('V')
+print(json.dumps(out, default=float))
+'''
+        out = self.run_py(code)
+        lab, hand = out['label'], out['hand']
+        self.assertEqual((lab['status'], hand['status']), ('ok', 'ok'), out)
+        self.assertIsNone(lab['mode'])                                                          # the normal fit's notes are what they were
+        self.assertNotIn('mode', lab['side'])
+        self.assertGreater(lab['before_mm'], 80)
+        self.assertGreater(lab['after_mm'], 15, lab)                                            # the labelled hand is on the game hand, the bare one is not
+        self.assertEqual((hand['mode'], hand['side']['mode']), ('hand', 'hand'))
+        self.assertLess(hand['after_mm'], 3.0, hand)                                            # the bare hand is on the game hand
+        self.assertLess(hand['side']['hand_offset_mm']['after'], 2.0)
+        self.assertGreater(hand['side']['label_hand_offset_mm']['after'], 10)
+        self.assertEqual(hand['turned'], 0)
+        for key in ('upper', 'fore'):                                                           # the same caps as the normal fit
+            self.assertLessEqual(hand['side'][key]['angle_deg'], 35.0)
+            self.assertTrue(0.8 <= hand['side'][key]['stretch'] <= 1.25, hand['side'][key])
+        glove = out['glove_hand']
+        self.assertEqual(glove['side']['mode'], 'label')
+        self.assertIn('bare skin', glove['side']['hand_fallback'])
+        self.assertTrue(out['same_fallback'])                                                   # exactly the normal fit for that side
+
     def test_a_hem_next_to_a_seam_is_split_at_the_ring(self):
         """layers.select_layer, HEM_SPLIT (2026-12-05, the see-through gap at the knee): a garment tube on the thigh whose hem ends 15 mm above
         the knee ring (inside SEAM_SNAP_MM), bare skin below it. The hem's vertices are the layer's own garment on the slot's side, so they are
@@ -1713,6 +1902,200 @@ print(json.dumps({'codes': got, 'split': split, 'notes': notes, 'pick': [L.pick_
         self.assertEqual(out['notes']['sleeves_split'], {'r': 0, 'l': 1})
         self.assertEqual(out['pick'], ['elbow', 'wrist', 'wrist', None])
         self.assertTrue(0.55 < out['evidence'] < 0.75, out['evidence'])          # (sleeve end + cuff on over a third of the forearm)
+
+    def test_arm_garment_cuffs_rings_and_body_sleeves(self):
+        """layers.arm_garment (user 2026-12-10): a cuff across the wrist stays with the forearm on BOTH sides whatever its hand share (44 % / 56 %:
+        the old rule sent the second to hand_gen); a ring 90 % on the hand goes with hand_gen; a left / right pair is decided from the mean of its
+        two hand shares (75 % / 86 %: both hand_gen with the mirror plane, one each without); a divided sleeve's faces past the wrist go to
+        forearm_gen; the sleeves of a robe that is one piece with the body are divided at the elbows (BODY_SLEEVE_SPLIT), a few stray forearm
+        faces are not."""
+        code = r'''
+import json, sys, types
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+import geodiv as gd
+from shell_slots import Mesh
+names = ['spine_01.x', 'arm_stretch.r', 'forearm_stretch.r', 'hand.r', 'arm_stretch.l', 'forearm_stretch.l', 'hand.l']
+xs = np.round(np.linspace(-0.9, 0.9, 73), 6)      # 25 mm segments: spine |x| < 0.2, upper arm to 0.5, forearm to 0.75, hand to 0.9; right = x > 0
+k = 12
+ang = np.linspace(0, 2 * np.pi, k, endpoint=False)
+V = np.concatenate([np.stack([np.full(k, x), 0.05 * np.cos(ang), 1.4 + 0.05 * np.sin(ang)], 1) for x in xs])
+F = []
+for i in range(len(xs) - 1):
+    for j in range(k):
+        a, b, c, d = i * k + j, i * k + (j + 1) % k, (i + 1) * k + j, (i + 1) * k + (j + 1) % k
+        F += [(a, c, b), (b, c, d)]
+F = np.array(F)
+X = V[F].mean(1)[:, 0]
+J = np.arange(len(F)) % (2 * k)                   # the face's place round its segment (0..23, neighbours in order)
+part = np.array([0 if abs(x) < 0.2 else (0 if x > 0 else 3) + (1 if abs(x) < 0.5 else 2 if abs(x) < 0.75 else 3) for x in X])
+body = types.SimpleNamespace(V=V, F=F, part=part, part_names=names, H=1.0)
+def run(paint, x0=0.0):
+    role = np.array(['skin'] * len(F), dtype='<U10')
+    paint(role)
+    code, notes = L.arm_garment(Mesh(V, F, role, part, 'tripo'), body, gd, x0)
+    by = lambda sel: sorted(set(code[sel].tolist()))
+    return role, by, notes
+out = {}
+def cuffs(role):
+    role[(X > 0.625) & (X < 0.85)] = 'tertiary'   # right: 5 segments on the forearm, 4 on the hand (44 % on the hand)
+    role[(X < -0.65) & (X > -0.875)] = 'tertiary' # left: 4 on the forearm, 5 on the hand (56 %)
+role, by, notes = run(cuffs)
+out['cuffs'] = {'r': by((role == 'tertiary') & (X > 0)), 'l': by((role == 'tertiary') & (X < 0)), 'pairs': notes['hand_pairs'],
+                'shares': sorted(p['hand_share'] for p in notes['arm_pieces'])}
+role, by, notes = run(cuffs, None)
+out['cuffs_unpaired'] = {'r': by((role == 'tertiary') & (X > 0)), 'l': by((role == 'tertiary') & (X < 0)), 'shares': sorted(p['hand_share'] for p in notes['arm_pieces'])}
+def ring(role):
+    role[(X > 0.75) & (X < 0.825)] = 'accent'                       # 3 segments on the right hand (72 faces) ...
+    role[(X > 0.725) & (X < 0.75) & (J < 8)] = 'accent'             # ... + 8 faces on the forearm: 90 % on the hand
+role, by, notes = run(ring)
+out['ring'] = {'codes': by(role == 'accent'), 'share': notes['arm_pieces'][0]['hand_share'], 'hand_gen.r': notes['hand_gen.r']}
+def pair(role):
+    role[(X > 0.725) & (X < 0.825)] = 'accent'                      # right: 1 forearm segment + 3 hand segments (75 %)
+    role[(X < -0.75) & (X > -0.825)] = 'accent'                     # left: 12 forearm faces + 3 hand segments (86 %)
+    role[(X < -0.725) & (X > -0.75) & (J < 12)] = 'accent'
+role, by, notes = run(pair)
+out['pair'] = {'r': by((role == 'accent') & (X > 0)), 'l': by((role == 'accent') & (X < 0)), 'pairs': notes['hand_pairs']}
+role, by, notes = run(pair, None)
+out['pair_unpaired'] = {'r': by((role == 'accent') & (X > 0)), 'l': by((role == 'accent') & (X < 0)), 'pairs': notes['hand_pairs']}
+def sleeve(role):
+    role[(X > 0.3) & (X < 0.8)] = 'secondary'                       # a right sleeve from the upper arm to past the wrist
+role, by, notes = run(sleeve)
+out['sleeve'] = {'upper': by((role == 'secondary') & (part == 1)), 'fore': by((role == 'secondary') & (part == 2)), 'hand': by((role == 'secondary') & (part == 3)),
+                 'split': notes['sleeves_split']}
+def robe(role):
+    role[(X > -0.7) & (X < 0.8)] = 'primary'                        # one piece: the body, both upper arms, both forearms, the right one past the wrist
+res = {}
+for on in (True, False):
+    L.BODY_SLEEVE_SPLIT = on
+    role, by, notes = run(robe)
+    g = role == 'primary'
+    res[on] = {'body': by(g & np.isin(part, [0, 1, 4])), 'fore_r': by(g & (part == 2)), 'hand_r': by(g & (part == 3)), 'fore_l': by(g & (part == 5)),
+               'split': notes['body_sleeves_split'], 'sleeves': notes['sleeves_split'], 'cm2': notes['garment_cm2']}
+L.BODY_SLEEVE_SPLIT = True
+out['robe'], out['robe_off'] = res[True], res[False]
+def stray(role):
+    role[(X > -0.5) & (X < 0.5)] = 'primary'                        # a tunic to the elbows ...
+    role[(X > 0.5) & (X < 0.525) & (J < 12)] = 'primary'            # ... + half a segment of forearm faces (5 % of the forearm): stays whole
+role, by, notes = run(stray)
+out['stray'] = {'codes': by(role == 'primary'), 'split': notes['body_sleeves_split']}
+print(json.dumps(out))
+'''
+        out = self.run_py(code)
+        self.assertEqual((out['cuffs']['r'], out['cuffs']['l'], out['cuffs']['pairs']), ([1], [2], 1), out['cuffs'])     # both with the forearm
+        self.assertEqual(out['cuffs']['shares'], [0.5, 0.5])                                                             # (the pair's mean)
+        self.assertEqual((out['cuffs_unpaired']['r'], out['cuffs_unpaired']['l']), ([1], [2]), out['cuffs_unpaired'])     # ... also each on its own share
+        self.assertEqual(out['cuffs_unpaired']['shares'], [0.444, 0.556])
+        self.assertEqual((out['ring']['codes'], out['ring']['share'], out['ring']['hand_gen.r']), ([3], 0.9, 1), out['ring'])
+        self.assertEqual((out['pair']['r'], out['pair']['l'], out['pair']['pairs']), ([3], [4], 1), out['pair'])         # decided together
+        self.assertEqual((out['pair_unpaired']['r'], out['pair_unpaired']['l'], out['pair_unpaired']['pairs']), ([1], [4], 0), out['pair_unpaired'])
+        self.assertEqual(out['sleeve'], {'upper': [0], 'fore': [1], 'hand': [1], 'split': {'r': 1, 'l': 0}})             # past the wrist: still the forearm's
+        self.assertEqual({k: out['robe'][k] for k in ('body', 'fore_r', 'hand_r', 'fore_l', 'split', 'sleeves')},
+                         {'body': [0], 'fore_r': [1], 'hand_r': [1], 'fore_l': [2], 'split': {'r': 1, 'l': 1}, 'sleeves': {'r': 0, 'l': 0}}, out['robe'])
+        self.assertGreater(out['robe']['cm2']['forearm_gen.r'], out['robe']['cm2']['forearm_gen.l'])
+        self.assertEqual({k: out['robe_off'][k] for k in ('body', 'fore_r', 'hand_r', 'fore_l', 'split')},
+                         {'body': [0], 'fore_r': [0], 'hand_r': [0], 'fore_l': [0], 'split': {'r': 0, 'l': 0}}, out['robe_off'])
+        self.assertEqual(out['stray'], {'codes': [0], 'split': {'r': 0, 'l': 0}})
+
+    def test_sleeves_are_cut_on_the_elbow_plane_and_share_one_move(self):
+        """layers.elbow_cut / ElbowSeam (user 2026-12-10): a divided sleeve is cut on the plane of the game body's elbow ring (new vertices on the
+        plane, the mesh stays welded, no area lost), the outfit's part and forearm_gen share the border's vertices, and after ElbowSeam the border
+        has the recorded layer's Amount move in the following layer (vertices far from it keep their own); a mirrored forearm's border lies on the
+        other arm's border line at Amount 0 and 100."""
+        code = r'''
+import json, sys, types
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+import geodiv as gd
+from shell_slots import Mesh
+names = ['spine_01.x', 'arm_stretch.r', 'forearm_stretch.r', 'hand.r', 'arm_stretch.l', 'forearm_stretch.l', 'hand.l']
+k = 12
+ang = np.linspace(0, 2 * np.pi, k, endpoint=False)
+def tube(xs, radius):
+    V = np.concatenate([np.stack([np.full(k, x), radius(x) * np.cos(ang), 1.4 + radius(x) * np.sin(ang)], 1) for x in xs])
+    F = []
+    for i in range(len(xs) - 1):
+        for j in range(k):
+            a, b, c, d = i * k + j, i * k + (j + 1) % k, (i + 1) * k + j, (i + 1) * k + (j + 1) % k
+            F += [(a, c, b), (b, c, d)]
+    return V, np.array(F)
+def parts(V, F):
+    X = V[F].mean(1)[:, 0]
+    return X, np.array([0 if abs(x) < 0.2 else (0 if x > 0 else 3) + (1 if abs(x) < 0.5 else 2 if abs(x) < 0.75 else 3) for x in X])
+BV, BF = tube(np.round(np.linspace(-0.9, 0.9, 73), 6), lambda x: 0.04)      # the game body: elbow rings at x = +-0.5, right = x > 0
+body = types.SimpleNamespace(V=BV, F=BF, part=parts(BV, BF)[1], part_names=names, H=1.0)
+planes = L.elbow_planes(body, gd)
+V, F = tube(np.round(np.linspace(-0.89, 0.91, 73), 6), lambda x: 0.05 if x > 0 else 0.06)   # the module: rings 10 mm off the body's, the left arm thicker
+X, part = parts(V, F)
+role = np.array(['skin'] * len(F), dtype='<U10')
+role[(np.abs(X) > 0.3) & (np.abs(X) < 0.7)] = 'primary'                    # a sleeve on each arm, across the elbow
+m = Mesh(V, F, role, part, 'tripo')
+detail = {}
+code, notes = L.arm_garment(m, body, gd, 0.0, detail)
+def open_edges(Fx):
+    e = np.sort(np.concatenate([Fx[:, [0, 1]], Fx[:, [1, 2]], Fx[:, [2, 0]]]), 1)
+    return int((np.unique(e, axis=0, return_counts=True)[1] == 1).sum())
+m2, code2, borders, cn = L.elbow_cut(m, code, detail['divided'], body, gd)
+g = m2.role != 'skin'
+cx = m2.V[m2.F].mean(1)[:, 0]
+out = {'planes': {s: [round(float(planes[s][0][0]), 6), round(float(planes[s][1][0]), 6)] for s in 'rl'}, 'split': notes['sleeves_split'], 'cut': cn,
+       'open': [open_edges(m.F), open_edges(m2.F)], 'area': [float(m.tri_area().sum()), float(m2.tri_area().sum())],
+       'garment_area': [float(m.tri_area()[role != 'skin'].sum()), float(m2.tri_area()[g].sum())],
+       'border_x': {s: sorted(set(np.round(borders[s]['P'][:, 0], 9).tolist())) for s in 'rl'},
+       'codes': {'r_before': sorted(set(code2[g & (cx > 0) & (cx < 0.5)].tolist())), 'r_beyond': sorted(set(code2[g & (cx > 0.5)].tolist())),
+                 'l_before': sorted(set(code2[g & (cx < 0) & (cx > -0.5)].tolist())), 'l_beyond': sorted(set(code2[g & (cx < -0.5)].tolist()))}}
+# two layers with different Amount moves: the outfit part of the sleeves, and the right forearm part
+seam = L.ElbowSeam(borders, 0.0)
+def layer(mesh, mask):
+    lay = gd.compact(mesh.subset(mask))
+    return lay
+lo = layer(m2, code2 == 0)
+Uo = lo.V + [0, 0, 0.01]
+out['record'] = seam.apply('outfit', lo, Uo, gd)['sides']['r']['found']
+lf = layer(m2, code2 == 1)
+Uf = lf.V + [0, 0, 0.03]
+nt = seam.apply('forearm_gen.r', lf, Uf, gd)
+on = np.abs(lf.V[:, 0] - 0.5) < 1e-9
+far = lf.V[:, 0] > 0.5 + L.ELBOW_SEAM_BLEND_MM / 1000 + 0.03
+out['follow'] = {'found': nt['sides']['r']['found'], 'border_dz_mm': sorted(set(np.round((Uf - lf.V)[on, 2] * 1000, 6).tolist())),
+                 'far_dz_mm': sorted(set(np.round((Uf - lf.V)[far, 2] * 1000, 6).tolist())), 'border': int(on.sum()),
+                 'between': bool((((Uf - lf.V)[~on & ~far, 2] > 0.01 - 1e-9) & ((Uf - lf.V)[~on & ~far, 2] < 0.03 + 1e-9)).all())}
+out['hold'] = [len(seam.hold('forearm_gen.r')), seam.hold('hand_gen.r') is None, round(float(seam.hold('forearm_gen_froml.r')[:, 0].min()), 6)]
+# the left forearm part mirrored onto the right arm: radius 60 mm against the right sleeve's 50 mm
+ml = gd.mirror_mesh(m2, 0.0, body)
+lm = layer(ml, code2 == 2)
+Um = lm.V + [0, 0, 0.03]
+nm = seam.apply('forearm_gen_froml.r', lm, Um, gd)
+Q, E, D = borders['r']['P'], borders['r']['E'], seam.D['r']
+def to_line(P, Qx):
+    A, B = Qx[E[:, 0]], Qx[E[:, 1]]
+    t = np.clip(((P[:, None] - A[None]) * (B - A)[None]).sum(2) / ((B - A) ** 2).sum(1)[None], 0, 1)
+    return float(np.linalg.norm(A[None] + t[..., None] * (B - A)[None] - P[:, None], axis=2).min(1).max())
+bm = np.abs(lm.V[:, 0] - 0.5) < 1e-9
+out['mirror'] = {'found': nm['sides']['r']['found'], 'to_line_mm_max': nm['sides']['r']['to_line_mm_max'], 'border': int(bm.sum()),
+                 'a0_mm': to_line(lm.V[bm], Q) * 1000, 'a100_mm': to_line(Um[bm], Q + D) * 1000}
+print(json.dumps(out))
+'''
+        out = self.run_py(code)
+        self.assertEqual(out['planes'], {'r': [0.5, 1.0], 'l': [-0.5, -1.0]})                    # through the ring, towards the hand
+        self.assertEqual(out['split'], {'r': 1, 'l': 1})
+        self.assertEqual((out['cut']['r']['edges_split'], out['cut']['r']['border_vertices'], out['cut']['r']['border_edges']), (24, 24, 24), out['cut'])
+        self.assertEqual(out['open'][0], out['open'][1])                                          # still welded: only the tube's two ends are open
+        self.assertAlmostEqual(out['area'][0], out['area'][1], places=9)
+        self.assertAlmostEqual(out['garment_area'][0], out['garment_area'][1], places=9)
+        self.assertEqual(out['border_x'], {'r': [0.5], 'l': [-0.5]})                             # a straight border on the plane
+        self.assertEqual(out['codes'], {'r_before': [0], 'r_beyond': [1], 'l_before': [0], 'l_beyond': [2]})
+        self.assertEqual((out['record'], out['follow']['found'], out['follow']['border']), (24, 24, 24))
+        self.assertEqual(out['follow']['border_dz_mm'], [10.0])                                   # the recorded layer's move, not its own 30 mm
+        self.assertEqual(out['follow']['far_dz_mm'], [30.0])
+        self.assertTrue(out['follow']['between'])
+        self.assertEqual(out['hold'], [24, True, 0.5])
+        self.assertEqual((out['mirror']['found'], out['mirror']['border']), (24, 24))
+        self.assertGreater(out['mirror']['to_line_mm_max'], 9.0)                                  # 60 mm against 50 mm: it was moved onto the line
+        self.assertLess(out['mirror']['a0_mm'], 1e-6)
+        self.assertLess(out['mirror']['a100_mm'], 1e-6)
 
     def test_shoulder_split_on_synthetic_meshes(self):
         """The shoulder split (user 2026-12-03, layers.SHOULDER_SPLIT_RACES): on a sphere body with a head cap, two arm patches and a spine, a

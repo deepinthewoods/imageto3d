@@ -195,6 +195,18 @@ class SnapshotTest(unittest.TestCase):
 # ============================================================================================================== backend
 
 class BackendTest(Case):
+    def test_a_hand_aligned_variant_is_its_own_job(self):
+        """`arm_align` (user 2026-12-10): recorded in the job's spec and job.json only when set; the variant's fingerprint gives it its own lid."""
+        plain = self.submit()
+        self.assertNotIn('arm_align', self.state(plain)['spec'])
+        fp = build.fingerprint_module(self.mod, LOD, arm_align='hand')
+        lid = lb.submit(self.root, self.mod, LOD, fp, arm_align='hand')[0]
+        self.assertNotEqual(lid, plain)
+        state = self.state(lid)
+        self.assertEqual(state['spec']['arm_align'], 'hand')
+        _folder, job = lb.stage_inputs(lb.job_dir(self.root, lid), state, 'h1', self.root)
+        self.assertEqual((job['arm_align'], job['fingerprint']), ('hand', fp))
+
     def test_submit_writes_the_job_and_stage_packs_the_four_inputs(self):
         lid = self.submit(mirror=None, expect_source_sha256='ab' * 32, module_path='models/x')
         self.assertTrue(lid.startswith(f'set_a__job1__human_male__right_gauntlet_boot__{LOD}__{self.fingerprint()[:12]}__r1'))
@@ -441,6 +453,10 @@ class RunnerTest(Case):
         command = layers_runner.build_command({'lod': '0p4', 'expect_source_sha256': 'ab' * 32, 'mirror': 'left:1.0'}, Path('m'), Path('o'), python='py')
         self.assertEqual(command, ['py', '-X', 'utf8', str(layers_runner.BUILD_PY), 'module', 'm', '--lod', '0p4', '--out', 'o', '--cpu',
                                    '--expect-source-sha256', 'ab' * 32, '--mirror', 'left:1.0'])
+        # the hand-aligned variant build (user 2026-12-10): the job's `arm_align` becomes build.py --arm-align; absent = the command it was
+        command = layers_runner.build_command({'lod': '0p4', 'arm_align': 'hand'}, Path('m'), Path('o'), python='py')
+        self.assertEqual(command[-2:], ['--arm-align', 'hand'])
+        self.assertNotIn('--arm-align', layers_runner.build_command({'lod': '0p4'}, Path('m'), Path('o'), python='py'))
 
     def test_a_build_of_other_inputs_or_code_is_reported_as_inputs_changed(self):
         archive = self.remote_result(fingerprint='0' * 64)

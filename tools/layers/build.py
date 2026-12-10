@@ -1,6 +1,7 @@
 """The layer builder as a tool (pipeline v2, phase 2): per-module API, fingerprint, validated atomic publish, CLI.
 
     python tools/layers/build.py module <module_dir> --lod 0p2 [--out DIR] [--cpu] [--force] [--expect-source-sha256 HEX] [--mirror left:1.0]
+                                                                [--arm-align hand]
     python tools/layers/build.py bare <race> [--out DIR] [--cpu] [--force]
     python tools/layers/build.py parity <ref_dir> <ref_set> <new_dir> [--lod 0p2] [--json FILE]
 
@@ -39,12 +40,23 @@ CONTRACT 3 (2026-12-03, the outfit hand joins; README "Outfit hand joins"): an o
 hand_gen.r/.l on a body with both whole arms (body_arm_sides; each on its own: no left / right pair rule, ARM_END_LIMBS, never mirrored_from_right),
 and the bare layers require hand.l/.r where the body has hands. Contract-2 records (outfit layers with their own hands, bare without hand.*) stay
 valid. build.json `metrics.hands` (layers.pick_hands + pieces) and `metrics.arm_fit` (geodiv.fit_outfit_arms) record what the outfit build did.
+CONTRACT 4 (user 2026-12-10, the arm ends of the other side; README "Outfit hand joins"): an outfit's OPTIONAL slots add, on the same bodies, the
+reflections of its arm ends: forearm_gen_fromr.l / hand_gen_fromr.l (the right arm's, worn on the left; listed in `metrics.mirrored_from_right`) and
+forearm_gen_froml.r / hand_gen_froml.r (the left arm's, worn on the right; `metrics.mirrored_from_left`), each on its own like the arm ends
+(ARM_END_MIRROR_SLOTS; `metrics.hands.mirrored` says which were built). Nothing else changed: contract-3 records (no mirrored arm ends) stay valid.
 
 MIRROR (user 2026-11-29; outfit_mirror.py): `--mirror none | left[:snap[:hand_join]] | right[:snap]` (build_module `mirror` = the same spec, or a choice
 dict) builds an OUTFIT unit as its anatomical-left / right half plus the reflection (the shoes always from the right; snap = the centre
 snap in % of the model's height; with Left the hand join `wrist` (default, no suffix: 'left:1.0'), `elbow` or `mirrored`: 'left:1.0:elbow' = the
 right forearm + hand at the elbow ring, 'left:1.0:mirrored' = the left half's own hand; Right has none). The choice is part of the fingerprint ('mirror=left:1.0'; nothing is added without one, so an unmirrored
 unit keeps the fingerprint and build id it would have had) and is recorded as build.json `mirror` (the spec) and `metrics.mirror`.
+
+ARM ALIGN (user 2026-12-10; README "Hand-aligned arm fit"): `--arm-align hand` (build_module `arm_align='hand'`) builds the OPTIONAL variant of an
+UNMIRRORED outfit unit whose arm fit anchors on the visible bare hand (geodiv.fit_outfit_arms `anchor='hand'`). It is a build of its own BESIDE
+the unit's normal build: the option is part of the fingerprint ('arm_align=hand'; nothing is added without it), the build id is
+'<lod>__hand-<fp[:12]>', the pointer `current_<lod>__hand.json` and the failure file `last_failure__hand.json` (`variant_tag`, `pointer_name`,
+`failure_name`); `current_<lod>.json` and `last_failure.json` are never touched by it. build.json records `arm_align: 'hand'` (absent on every
+other build) and `metrics.arm_fit.mode: 'hand'`. Not with a Mirror choice and not for another kind (a failed result, nothing written).
 
 RADIAL MORPHS (user 2026-12-05; limb_morphs.py): the gloves of a right_gauntlet_boot build (lower_arm.*, lower_arm_handfit.*) have one more morph
 target 'glove_size' (slimmer across the arm's bones, never shorter) and its boots (lower_leg.*, lower_leg_footfit.*) 'boot_top' (the shaft above the
@@ -114,22 +126,27 @@ MODULE_KINDS = ('outfit', 'body_armor', 'right_gauntlet_boot')
 LEG_SLOTS = ('lower_leg.l', 'lower_leg.r')
 FOOT_SLOTS = ('foot.l', 'foot.r')
 ABOVE_KNEE, ABOVE_ANKLE = 'outfit_above_knee', 'outfit_above_ankle'   # the outfit above each shoe join (layers.ABOVE)
-CONTRACT = 3                                                        # what a build written now holds (see CONTRACT in the module doc)
-CONTRACTS = (1, 2, 3)
+CONTRACT = 4                                                        # what a build written now holds (see CONTRACT in the module doc)
+CONTRACTS = (1, 2, 3, 4)
 SLOT_MIN = {'outfit': ('outfit',), 'body_armor': ('torso',), 'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r'),
             'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r')}
 HANDFIT_SLOTS = ('lower_arm_handfit.r', 'lower_arm_handfit.l')       # a gauntlet module's optional hand-fitted gloves (layers.HANDFIT, geodiv.fit_glove_hand)
 FOOTFIT_SLOTS = ('lower_leg_footfit.r', 'lower_leg_footfit.l')       # ... and foot-fitted boots, only where the race has legs (layers.FOOTFIT, geodiv.fit_boot_foot)
 HAND_SLOTS = ('hand.l', 'hand.r')                                    # the bare game hands (contract 3: the outfit hand joins' Game hands at the wrist)
 ARM_END_SLOTS = ('forearm_gen.r', 'forearm_gen.l', 'hand_gen.r', 'hand_gen.l')   # an outfit's generated arm ends (layers.ARM_END_SLOTS, contract 3), each on its own
-ARM_END_LIMBS = ('forearm_gen', 'hand_gen')                          # (no left / right pair rule: a long sleeve can leave one forearm with nothing of its own)
+ARM_END_FROM_RIGHT = ('forearm_gen_fromr.l', 'hand_gen_fromr.l')    # the arm ends of the other side (layers.ARM_END_MIRRORED, contract 4): the right arm's reflected
+ARM_END_FROM_LEFT = ('forearm_gen_froml.r', 'hand_gen_froml.r')     # onto the left, the left arm's onto the right; each on its own
+ARM_END_MIRROR_SLOTS = ARM_END_FROM_RIGHT + ARM_END_FROM_LEFT
+ARM_END_LIMBS = ('forearm_gen', 'hand_gen', 'forearm_gen_fromr', 'hand_gen_fromr', 'forearm_gen_froml', 'hand_gen_froml')   # (no left / right pair rule: a long sleeve can leave one forearm with nothing of its own)
 SLOT_ALLOWED = {'outfit': ('outfit', ABOVE_KNEE, ABOVE_ANKLE), 'body_armor': ('torso',),
                 'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r') + LEG_SLOTS + HANDFIT_SLOTS + FOOTFIT_SLOTS,
                 'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r') + LEG_SLOTS + FOOT_SLOTS + HAND_SLOTS}
 SLOT_PROTOTYPE = {'outfit': ('outfit',), 'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r') + LEG_SLOTS, 'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r') + LEG_SLOTS}   # what the prototype built (parity)
 SLOT_LABEL = {'outfit': 'outfit', 'torso': 'armour', 'lower_arm': 'glove', 'lower_leg': 'boot', 'head': 'head', 'foot': 'shoe',
               'lower_arm_handfit': 'glove (hand fitted)', 'lower_leg_footfit': 'boot (foot fitted)', ABOVE_KNEE: 'outfit above the knee', ABOVE_ANKLE: 'outfit above the ankle',
-              'hand': 'hand', 'forearm_gen': 'outfit forearm', 'hand_gen': 'outfit hand'}
+              'hand': 'hand', 'forearm_gen': 'outfit forearm', 'hand_gen': 'outfit hand',
+              'forearm_gen_fromr': 'outfit forearm (from the right)', 'hand_gen_fromr': 'outfit hand (from the right)',
+              'forearm_gen_froml': 'outfit forearm (from the left)', 'hand_gen_froml': 'outfit hand (from the left)'}
 RACE_RE = re.compile(r'[a-z][a-z0-9_]*')
 BUILD_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')               # a build id (a single folder name)
 SHA256_RE = re.compile(r'[0-9a-f]{64}')
@@ -140,6 +157,8 @@ ATTEMPT_STALE_S = 3600.0                                            # an '.attem
 ATTEMPT_MAX_S = 24 * 3600.0                                         # ... and one older than this is abandoned whoever owns the pid (a reused pid)
 LOCK_TIMEOUT_S = 300.0
 SOURCE_CHANGED = 'source changed: the LOD GLB is not the one the 3D approval pinned (send the set back to 3D)'
+ARM_ALIGN = ('hand',)                                               # the optional variants of an outfit unit's arm fit (layers.ARM_ALIGN; see ARM ALIGN in the module doc)
+VARIANT_SEP = '__'                                                  # '<lod>__<variant>': the tag of a variant build (its pointer, build id, attempt folder, failure file)
 
 
 # ----------------------------------------------------------------------------------------------- fingerprint
@@ -189,6 +208,33 @@ def mirror_spec(mirror):
     return outfit_mirror.spec(outfit_mirror.parse(mirror))
 
 
+def arm_align_spec(arm_align):
+    """The canonical value of the arm-align option: None (no variant: None, '', 'none', False) or one of ARM_ALIGN ('hand'). ValueError for anything else."""
+    if arm_align is None or arm_align is False or arm_align in ('', 'none'):
+        return None
+    if isinstance(arm_align, str) and arm_align in ARM_ALIGN:
+        return arm_align
+    raise ValueError(f'arm_align must be one of {ARM_ALIGN} (or none), got {arm_align!r}')
+
+
+def variant_tag(lod, arm_align=None):
+    """The tag of a module build: the LOD, or '<lod>__<variant>' for a variant build (`arm_align`). It names the pointer, the build id's first
+    part, the attempt folder and the failure file, so a variant never shares any of them with the unit's normal build."""
+    arm_align = arm_align_spec(arm_align)
+    return f'{lod}{VARIANT_SEP}{arm_align}' if arm_align else lod
+
+
+def pointer_name(tag):
+    """'current_<tag>.json': current_0p2.json, current_bare.json, current_0p2__hand.json."""
+    return f'current_{tag}.json'
+
+
+def failure_name(tag):
+    """'last_failure.json' for a normal build (a LOD or 'bare'), 'last_failure__<variant>.json' for a variant build's tag."""
+    variant = str(tag or '').partition(VARIANT_SEP)[2]
+    return f'last_failure{VARIANT_SEP}{variant}.json' if variant else 'last_failure.json'
+
+
 def mirror_choice(module_dir):
     """The saved Mirror choice of a module folder (`<module>/mirror_choice.json`, written by the 3D tab): {'side', 'snap'} (+ 'hand_join' for Left's elbow / mirrored) or None. Outfit
     modules only (the file of another kind is ignored); an unreadable file counts as none here (the build itself reads it strictly: post_select)."""
@@ -196,10 +242,11 @@ def mirror_choice(module_dir):
     return outfit_mirror.read_choice(module_dir) if Path(module_dir).name == 'outfit' else None
 
 
-def fingerprint_module(module_dir, lod, mirror=None, code=None):
+def fingerprint_module(module_dir, lod, mirror=None, code=None, arm_align=None):
     """sha256 over the code (CODE_DEPS), the module identity and kind, the race's game body caches, the module's fit/align.json, the LOD GLB
     (+ colours npz), reduced/manifest.json and the LOD; with a Mirror choice (`mirror` = its spec, user 2026-11-29) also that spec. Without one
-    nothing is added: the fingerprint of an unmirrored unit is what it was. `code`: see `_code` (restamp.py only)."""
+    nothing is added: the fingerprint of an unmirrored unit is what it was. `code`: see `_code` (restamp.py only). `arm_align` ('hand', user
+    2026-12-10): the hand-aligned variant build's fingerprint ('arm_align=hand' is added; without it nothing is)."""
     module_dir = Path(module_dir).resolve()
     race = module_race(module_dir)
     red = module_dir / 'reduced'
@@ -214,6 +261,9 @@ def fingerprint_module(module_dir, lod, mirror=None, code=None):
     spec = mirror_spec(mirror) if mirror else None
     if spec:
         parts.append(('mirror', spec))
+    arm_align = arm_align_spec(arm_align)
+    if arm_align:
+        parts.append(('arm_align', arm_align))
     return _combine(parts)
 
 
@@ -529,7 +579,8 @@ def required_slots(kind, race, contract=CONTRACT):
 def optional_slots(kind, race, contract=CONTRACT):
     """The slots a build of `kind` MAY have besides the required ones: an outfit's shoes (lower_leg.l/.r at the knee join, foot.l/.r at the
     ankle join, where the body has them), built only when the right leg has footwear there, and (contract 3, a body with both arms) its
-    generated arm ends forearm_gen.r/.l and hand_gen.r/.l (each on its own, no pair rule); a gauntlet module's hand-fitted gloves
+    generated arm ends forearm_gen.r/.l and hand_gen.r/.l (each on its own, no pair rule) and (contract 4) their reflections for the other side
+    (ARM_END_MIRROR_SLOTS, the same rule); a gauntlet module's hand-fitted gloves
     (lower_arm_handfit.r/.l, built when the hand fit worked, as a pair) and, where the race has legs, foot-fitted boots (lower_leg_footfit.r/.l,
     the same). Empty for every other kind and for contract 1."""
     if contract < 2:
@@ -540,7 +591,7 @@ def optional_slots(kind, race, contract=CONTRACT):
     if kind != 'outfit':
         return []
     legs, feet, _hands, arms = _body_sides(_race_checked(race))
-    return [f'lower_leg.{s}' for s in legs] + [f'foot.{s}' for s in feet] + (list(ARM_END_SLOTS) if contract >= 3 and len(arms) == 2 else [])
+    return [f'lower_leg.{s}' for s in legs] + [f'foot.{s}' for s in feet] + (list(ARM_END_SLOTS) if contract >= 3 and len(arms) == 2 else []) +         (list(ARM_END_MIRROR_SLOTS) if contract >= 4 and len(arms) == 2 else [])
 
 
 def contract_problems(rec):
@@ -752,8 +803,9 @@ def _race_problem(race):
 class _Job:
     """What one build is: tag ('0p2' | 'bare'), lod, race, kind, fingerprint and the way to recompute it, and how to run the layer code."""
 
-    def __init__(self, tag, lod, race, kind, module_path, fp, fp_fn, gpu, force, run, source_ok=None):
+    def __init__(self, tag, lod, race, kind, module_path, fp, fp_fn, gpu, force, run, source_ok=None, arm_align=None):
         self.tag, self.lod, self.race, self.kind, self.module_path = tag, lod, race, kind, module_path
+        self.arm_align = arm_align                                   # None, or the variant ('hand'): `tag` is then '<lod>__hand'
         self.fp, self.fp_fn, self.gpu, self.force, self.run = fp, fp_fn, gpu, force, run
         self.source_ok = source_ok                                   # None, or () -> bool: the pinned source GLB is still the one asked for
         self.base_id = f'{tag}-{fp[:12]}'
@@ -761,11 +813,15 @@ class _Job:
 
     def expect(self):
         """What build.json of a build of this job must say (validate_build `expect`)."""
-        return {'kind': self.kind, 'race': self.race, 'module': self.module_path, 'lod': self.lod}
+        return {'kind': self.kind, 'race': self.race, 'module': self.module_path, 'lod': self.lod} | ({'arm_align': self.arm_align} if self.arm_align else {})
 
 
 def _pointer(out_root, tag):
-    return Path(out_root) / f'current_{tag}.json'
+    return Path(out_root) / pointer_name(tag)
+
+
+def _failure_path(out_root, tag):
+    return Path(out_root) / failure_name(tag)
 
 
 def _previous_build(out_root, tag):
@@ -783,12 +839,12 @@ def _failure(out_root, job_or_none, error, *, module_path=None, lod=None, tag=No
     return dict(fail, out_root=str(out_root) if out_root else None)
 
 
-def _write_failure(out_root, fail):
-    """last_failure.json under the publish lock (best effort)."""
+def _write_failure(out_root, fail, tag=None):
+    """last_failure.json (a variant build: its own file, `failure_name`) under the publish lock (best effort)."""
     try:
         Path(out_root).mkdir(parents=True, exist_ok=True)
         with _publish_lock(out_root, 30.0):
-            _write_json_atomic(Path(out_root) / 'last_failure.json', {k: v for k, v in fail.items() if k != 'out_root'})
+            _write_json_atomic(_failure_path(out_root, tag), {k: v for k, v in fail.items() if k != 'out_root'})
     except Exception as error:  # noqa: BLE001
         fail['failure_file_error'] = f'{type(error).__name__}: {error}'
 
@@ -796,7 +852,7 @@ def _write_failure(out_root, fail):
 def _fail_early(out_root, module_path, lod, message, tag, write=True):
     fail = _failure(out_root, None, message, module_path=module_path, lod=lod, tag=tag)
     if write:
-        _write_failure(out_root, fail)
+        _write_failure(out_root, fail, tag)
     return fail
 
 
@@ -818,6 +874,9 @@ def _record(res, build_id, job, seconds, gpu_used, folder):
                'ring_vertices_merged': {k: st['ring_original_merged'] for k, st in sorted(res['slots'].items()) if st.get('ring_original_merged')},
                'ring_vertices_inserted': {k: st['ring_line_vertices'] for k, st in sorted(res['slots'].items()) if st.get('ring_line_vertices')},
                'skipped': dict(res['skipped']), 'mirrored_from_right': mirrored}
+    from_left = sorted(k for k in res['slots'] if k in ARM_END_FROM_LEFT and k in optional)      # an outfit's right arm ends made from its left arm (contract 4)
+    if from_left:
+        metrics['mirrored_from_left'] = from_left
     # the inside curve of every slot (layers.inside_curve, user 2026-12-02): the app's automatic Amount and worst-fit-first order read it
     inside = {k: st['inside'] for k, st in sorted(res['slots'].items()) if isinstance(st.get('inside'), dict)}
     if inside:
@@ -860,6 +919,8 @@ def _record(res, build_id, job, seconds, gpu_used, folder):
     if res.get('mirror'):                                            # the unit's Mirror choice (user 2026-11-29) and what the cut did
         metrics['mirror'] = res['mirror']
         extra['mirror'] = mirror_spec(res['mirror'])
+    if job.arm_align:                                                # the hand-aligned variant (user 2026-12-10): absent on every other build
+        extra['arm_align'] = job.arm_align
     return extra | {'build_id': build_id, 'fingerprint': job.fp, 'lod': job.lod, 'status': 'ok', 'time': _now(), 'seconds': seconds, 'slots': slots,
             'contract': CONTRACT, 'required': list(res['expected']), 'optional': optional, 'warnings': warnings, 'metrics': metrics, 'gpu': gpu_used,
             'module': job.module_path, 'race': res['race'], 'set': res['set'], 'kind': res['module'], 'peak_rss_mb': _peak_mb()}
@@ -985,10 +1046,10 @@ def _commit(out_root, job, attempt, res, seconds):
             raise RuntimeError('build check failed: ' + '; '.join(problems))
         _rename_dir(attempt, out_root / build_id)
         _write_json_atomic(_pointer(out_root, job.tag), rec)
-        lf = _read_json(out_root / 'last_failure.json')
+        lf = _read_json(_failure_path(out_root, job.tag))
         if isinstance(lf, dict) and lf.get('lod') == job.lod and lf.get('module') == job.module_path:      # (a failure of another LOD stays)
             with contextlib.suppress(OSError):
-                (out_root / 'last_failure.json').unlink()
+                _failure_path(out_root, job.tag).unlink()
         return dict(rec, out_root=str(out_root))
 
 
@@ -1004,7 +1065,7 @@ def _fail_build(out_root, job, attempt, error, t0):
             elif not job.force and _inputs_problem(out_root, job) is None and (got := _adopt(out_root, job)) is not None:
                 return got
             else:
-                _write_json_atomic(Path(out_root) / 'last_failure.json', {k: v for k, v in fail.items() if k != 'out_root'})
+                _write_json_atomic(_failure_path(out_root, job.tag), {k: v for k, v in fail.items() if k != 'out_root'})
     except Exception as e2:  # noqa: BLE001
         fail['failure_file_error'] = f'{type(e2).__name__}: {e2}'
     return fail
@@ -1054,7 +1115,7 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_source_sha256=None, mirror=None):
+def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_source_sha256=None, mirror=None, arm_align=None):
     """Build every layer slot of one generated module (models/<set>/<job>/<race>/<module>) at reduction level `lod` ('0p4' | '0p2' | '0p1').
     out_root defaults to <module_dir>/layers. `force` builds even when a valid build with this fingerprint is published (the old one is never touched;
     the new build gets a '-r<n>' id). Returns the build record (the pointer's content) with status 'ok' (built now), 'current' (the same fingerprint was
@@ -1062,10 +1123,14 @@ def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_s
     `expect_source_sha256`: the sha256 the 3D approval pinned for reduced/lod_error_<lod>.glb; checked before building and again under the publish
     lock (a mismatch fails with SOURCE_CHANGED, not retryable).
     `mirror`: the unit's Mirror choice ('left:1.0' / a choice dict; None or 'none' = unmirrored, exactly as before), outfit modules only.
-    ValueError for a bad lod, a bad digest, a bad mirror spec or a module dir that does not exist."""
+    `arm_align`: 'hand' = the hand-aligned variant of an unmirrored outfit unit (user 2026-12-10; ARM ALIGN in the module doc): a build of its
+    own with the pointer current_<lod>__hand.json; None / 'none' = the unit's normal build, exactly as before.
+    ValueError for a bad lod, a bad digest, a bad mirror spec, a bad arm_align or a module dir that does not exist."""
     if lod not in LODS:
         raise ValueError(f'lod must be one of {LODS}, got {lod!r}')
     mirror = mirror_spec(mirror)
+    arm_align = arm_align_spec(arm_align)
+    tag = variant_tag(lod, arm_align)
     if expect_source_sha256 is not None and not (isinstance(expect_source_sha256, str) and SHA256_RE.fullmatch(expect_source_sha256)):
         raise ValueError('expect_source_sha256 must be 64 lowercase hex digits')
     module_dir = Path(module_dir).resolve()
@@ -1075,15 +1140,19 @@ def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_s
     mp_ = _rel(module_dir)
     kind, race = module_dir.name, module_race(module_dir)
     if kind not in MODULE_KINDS:
-        return _fail_early(out_root, mp_, lod, f'unknown module {kind!r} (expected one of {MODULE_KINDS})', lod)
+        return _fail_early(out_root, mp_, lod, f'unknown module {kind!r} (expected one of {MODULE_KINDS})', tag)
     if mirror and kind != 'outfit':
-        return _fail_early(out_root, mp_, lod, f'mirror is for outfit modules only, not {kind!r}', lod)
+        return _fail_early(out_root, mp_, lod, f'mirror is for outfit modules only, not {kind!r}', tag)
+    if arm_align and kind != 'outfit':
+        return _fail_early(out_root, mp_, lod, f'arm_align is for outfit modules only, not {kind!r}', tag, write=False)
+    if arm_align and mirror:
+        return _fail_early(out_root, mp_, lod, 'arm_align is for unmirrored units only (a mirrored unit has its Mirror hand join)', tag, write=False)
     missing = [str(module_dir / x) for x in (f'reduced/lod_error_{lod}.glb', 'reduced/manifest.json', 'fit/align.json') if not (module_dir / x).is_file()]
     if missing:
-        return _fail_early(out_root, mp_, lod, 'missing input: ' + ', '.join(missing), lod)
+        return _fail_early(out_root, mp_, lod, 'missing input: ' + ', '.join(missing), tag)
     problem = _race_problem(race)
     if problem:
-        return _fail_early(out_root, mp_, lod, problem, lod)
+        return _fail_early(out_root, mp_, lod, problem, tag)
     source_ok = None
     if expect_source_sha256 is not None:
         glb = module_dir / 'reduced' / f'lod_error_{lod}.glb'
@@ -1094,19 +1163,22 @@ def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_s
             except OSError:
                 return False
         if not source_ok():
-            return _fail_early(out_root, mp_, lod, SOURCE_CHANGED, lod, write=False)
+            return _fail_early(out_root, mp_, lod, SOURCE_CHANGED, tag, write=False)
     fp_fn = (lambda: fingerprint_module(module_dir, lod, mirror)) if mirror else (lambda: fingerprint_module(module_dir, lod))   # (no choice: the call it was)
+    if arm_align:
+        fp_fn = lambda: fingerprint_module(module_dir, lod, arm_align=arm_align)   # noqa: E731
     try:
         fp = fp_fn()
     except OSError as error:
-        return _fail_early(out_root, mp_, lod, f'cannot read the inputs: {type(error).__name__}: {error}', lod)
+        return _fail_early(out_root, mp_, lod, f'cannot read the inputs: {type(error).__name__}: {error}', tag)
 
     def run(attempt):
         import layers
         import outfit_mirror
         choice = outfit_mirror.parse(mirror)
-        return layers.module_layers(module_dir, lod, attempt, **({'mirror': choice} if choice else {}))   # (no choice: the call is what it was)
-    return _publish(out_root, _Job(lod, lod, race, kind, mp_, fp, fp_fn, gpu, force, run, source_ok))
+        return layers.module_layers(module_dir, lod, attempt, **({'mirror': choice} if choice else {}),   # (no choice: the call is what it was)
+                                    **({'arm_align': arm_align} if arm_align else {}))
+    return _publish(out_root, _Job(tag, lod, race, kind, mp_, fp, fp_fn, gpu, force, run, source_ok, arm_align))
 
 
 def build_bare(race, out_root=None, gpu=True, force=False):
@@ -1341,6 +1413,7 @@ def _main(argv):
     a.add_argument('--force', action='store_true')
     a.add_argument('--expect-source-sha256', dest='expect_source_sha256')
     a.add_argument('--mirror', help='none | left[:snap[:wrist|elbow|mirrored]] | right[:snap]: the Mirror choice of an outfit unit (snap in %% of the height)')
+    a.add_argument('--arm-align', dest='arm_align', help='none | hand: the hand-aligned variant build of an unmirrored outfit unit (its own pointer current_<lod>__hand.json)')
     b = sub.add_parser('bare')
     b.add_argument('race')
     b.add_argument('--out')
@@ -1367,14 +1440,14 @@ def _main(argv):
         return _emit(res, 0 if res['status'] == 'ok' else 1)
     if args.cmd == 'module':
         out = Path(args.out) if args.out else Path(args.module_dir) / 'layers'
-        tag = args.lod
+        tag = args.lod + (f'{VARIANT_SEP}{args.arm_align}' if args.arm_align in ARM_ALIGN else '')
     else:
         out = Path(args.out) if args.out else BARE_ROOT / args.race
         tag = 'bare'
     try:
         if args.cmd == 'module':
             res = build_module(args.module_dir, args.lod, args.out, gpu=not args.cpu, force=args.force, expect_source_sha256=args.expect_source_sha256,
-                               mirror=args.mirror)
+                               mirror=args.mirror, arm_align=args.arm_align)
         else:
             res = build_bare(args.race, args.out, gpu=not args.cpu, force=args.force)
     except ValueError as error:                                       # bad arguments (no such module dir)
