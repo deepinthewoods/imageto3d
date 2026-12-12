@@ -68,7 +68,7 @@ PLACEHOLDER = ('<!doctype html><html><head><meta charset="utf-8"><title>Preview 
                '<p>Preview v2 backend is running. The web app (tools/preview/web/index.html) has not been written yet.</p></body></html>')
 META = re.compile(r'<meta\s+name="v2-token"[^>]*>', re.I)
 BAD_PATH_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')       # drive letters / alternate streams / wildcards: none belongs in a served path
-POST_PATHS = ('/api/v2/action', '/api/v2/lod', '/api/v2/thumbnail', '/api/v2/amount', '/api/v2/shoes', '/api/v2/hands', '/api/v2/hand_fit', '/api/v2/foot_fit', '/api/v2/hand_align', '/api/v2/queue',
+POST_PATHS = ('/api/v2/action', '/api/v2/lod', '/api/v2/thumbnail', '/api/v2/amount', '/api/v2/shoes', '/api/v2/hands', '/api/v2/hand_fit', '/api/v2/foot_fit', '/api/v2/hand_align', '/api/v2/aligned_mirror', '/api/v2/stitch', '/api/v2/decimate', '/api/v2/queue',
               '/api/v2/label_edits', '/api/v2/mirror', '/api/v2/cut_mesh', '/api/v2/lod_trial')
 COMPUTE_POSTS = ('/api/v2/cut_mesh', '/api/v2/lod_trial')   # POSTs that only compute an answer or write scratch trials under experiments/: answered by a read-only server too
 SERVICES_OFF = 'service management is off (start the server with --manage-services)'
@@ -497,7 +497,7 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                 body = json.loads(self.read_body(paint_labels.POST_LIMIT if split.path in ('/api/v2/label_edits', '/api/v2/cut_mesh') else BODY_LIMIT))
                 import lod_trial
                 handler = {'/api/v2/action': actions.perform, '/api/v2/lod': actions.set_lod, '/api/v2/amount': actions.set_amount, '/api/v2/shoes': actions.set_shoes, '/api/v2/hands': actions.set_hands,
-                           '/api/v2/hand_fit': actions.set_hand_fit, '/api/v2/foot_fit': actions.set_foot_fit, '/api/v2/hand_align': actions.set_hand_align, '/api/v2/queue': lambda r, b: actions.queue_op(r, b, ctx), '/api/v2/label_edits': paint_labels.save,
+                           '/api/v2/hand_fit': actions.set_hand_fit, '/api/v2/foot_fit': actions.set_foot_fit, '/api/v2/hand_align': actions.set_hand_align, '/api/v2/aligned_mirror': actions.set_aligned_mirror, '/api/v2/stitch': actions.set_stitch, '/api/v2/decimate': actions.set_decimate, '/api/v2/queue': lambda r, b: actions.queue_op(r, b, ctx), '/api/v2/label_edits': paint_labels.save,
                            '/api/v2/mirror': actions.set_mirror, '/api/v2/cut_mesh': paint_labels.cut_mesh, '/api/v2/lod_trial': lod_trial.run_trial}[split.path]
                 result = handler(root, body)
                 if split.path == '/api/v2/queue' and isinstance(body, dict) and body.get('op') == 'settings' and ctx.get('hosts') is not None:

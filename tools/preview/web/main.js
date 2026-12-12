@@ -15,6 +15,7 @@ import { $, badge, pretty, shortcutKey, storage } from './util.js';
 import { showConcept } from './concept.js';
 import { showApproved } from './approved.js';
 import { showModel3d } from './model3d.js';
+import { showMultiPaint } from './multipaint.js';
 import { showAligned, showCompleted } from './aligned.js';
 import { mountMix } from './mix.js';
 import { mountLodLab } from './lod_lab.js';
@@ -126,8 +127,9 @@ function render() {
     onOpen: card => openCard(card),
     // 3D / Aligned / Completed sets: every verb (approve, back to 3D, unapprove) needs what the modal shows (LODs, Amounts, rev), so a
     // hover button only opens the modal. The exception is Trash (a claimed set of any stage, confirmed first: actions.js trashSet).
+    // Multi-paint (user request 2026-12-11) is its own full-window dialog: not openCard (no history entry, no prev / next).
     onAction: (card, verb) => monsterAction(card, verb, active, openCard)
-      || (verb === 'trash' && card.id.startsWith('set:') ? trashSet(card, active)
+      || (verb === 'multi_paint' ? showMultiPaint(card) : verb === 'trash' && card.id.startsWith('set:') ? trashSet(card, active)
         : MODEL_TABS.includes(active) && card.id.startsWith('set:') ? openCard(card) : runAction(card, verb, { tab: active })),
   });
   applySize();

@@ -34,9 +34,11 @@ import serve  # noqa: E402  (tools/preview/serve.py, used as a library)
 import builds  # noqa: E402
 import catalog  # noqa: E402
 import convert_list  # noqa: E402
+import decimate_lane  # noqa: E402  (Decimate: the lane of the limb pieces' bakes, user 2026-12-11)
 import decisions  # noqa: E402
 import guard  # noqa: E402
 import label_review_lane  # noqa: E402  (the label_review lane: 3D dialog, Queue label review)
+import mirror_lane  # noqa: E402  (Mirror in Aligned: the lane of the fast mirror builds, user 2026-12-10)
 import colour_lod_lane  # noqa: E402  (the colour_lod lane: 3D dialog, Colour LODs)
 import modes  # noqa: E402
 import monster_lane  # noqa: E402  (phase 5: the monster_convert lane)
@@ -849,7 +851,9 @@ def _ensure_bare(root: Path, race: str, retry_failed: bool, explicit: bool = Fal
 def _ensure_layers(root: Path, set_name: str, unit: dict, approved: dict, retry_failed: bool, gen: str | None, explicit: bool = False,
                    away_only: bool = False, variant: str | None = None) -> str:
     """`_ensure` for the layer build of one approved unit. `variant` builds.HAND (user 2026-12-10): the unit's hand-aligned variant build
-    instead: its own task key, fingerprint and pointer (`args.arm_align` tells the dispatcher), the same lane, priority and rules."""
+    instead: its own task key, fingerprint and pointer (`args.arm_align` tells the dispatcher), the same lane, priority and rules.
+    `variant` builds.PACK (user 2026-12-11): the unit's stitch pack (`args.stitch_pack`), the same but at a LOWER priority
+    (builds.PACK_PRIORITY: the queue starts every normal layer build first, so a pack never delays one)."""
     key, lod, job, sha = _unit_key(unit), approved['lod'], approved['job'], approved.get('glb_sha256')
     if not isinstance(sha, str) or not sha:
         return builds.NEEDS_REVIEW                             # an older pin without the source digest is never built (re-check R10)
@@ -868,11 +872,13 @@ def _ensure_layers(root: Path, set_name: str, unit: dict, approved: dict, retry_
     largs = _layer_args(root, unit, lod, sha)
     if away:
         largs['away_only'] = True
-    if variant:
+    if variant == builds.HAND:
         largs['arm_align'] = variant
+    elif variant == builds.PACK:                               # the stitch pack (user 2026-12-11): build.py --stitch-pack
+        largs['stitch_pack'] = True
     return _ensure(taskqueue.for_root(root), 'layers', builds.layer_key(set_name, key, lod, job, sha, variant=variant),
                    fp_key, current, retry_failed,
-                   set_name, key, largs, 10 if away else 5, gen, explicit)
+                   set_name, key, largs, (10 if away else 5) + (builds.PACK_PRIORITY - 5 if variant == builds.PACK else 0), gen, explicit)
 
 
 def task_gen(root: Path, task: dict) -> str | None:
@@ -928,7 +934,12 @@ def variant_wanted(dec: dict, task: dict) -> bool:
     unit = str(task.get('unit') or '')
     race, _sep, module = unit.partition('/')
     entry = ((dec.get('lod_approval') or {}).get('units') or {}).get(unit)
-    return builds.task_variant(task) in builds.VARIANTS and module == 'outfit' and isinstance(entry, dict) and not entry.get('mirror') and \
+    variant = builds.task_variant(task)
+    if variant == builds.PACK:
+        # the STITCH PACK (`args.stitch_pack`, user 2026-12-11): wanted for every approved unit that can have limb pieces, whatever the
+        # races' Stitch methods are (it is built automatically)
+        return builds.packs_on() and module in builds.LIMB_SLOTS and isinstance(entry, dict)
+    return variant == builds.HAND and module == 'outfit' and isinstance(entry, dict) and not entry.get('mirror') and \
         catalog.hand_align_on(dec, race)
 
 
@@ -1121,12 +1132,12 @@ def _shoe_donor(root: Path, set_name: str, race: str, join: str, donor: str) -> 
     build_id}. ValueError when that set has no such published pair (same race, same join: the seams differ per race and per join)."""
     low = catalog.SHOE_JOINS[join][1]
     other = catalog.derive_one(root, donor) if donor != set_name else None
-    rec = other['builds'].get(f'{race}/outfit') if other and other['kind'] == 'outfit' and other['locked'] else None
+    rec = catalog.source_record(other, f'{race}/outfit') if other and other['kind'] == 'outfit' and other['locked'] else None
     unit = next((u for u in other['units'] if u['race'] == race and u['module'] == 'outfit' and u['status'] == 'reduced'), None) if rec else None
     if not unit or rec['status'] not in builds.BUILT or not all(f'{low}.{side}' in rec['slots'] for side in 'lr'):
         raise ValueError(f'{donor} has no published shoes for {race} at the {join}')
     return {'set': donor, 'module': builds.module_dir(root, unit['model_set'], unit['job'], race, 'outfit'), 'job': unit['job'], 'lod': rec['lod'],
-            'build_id': rec['build_id']}
+            'build_id': rec['build_id'], 'skin_filled': all(catalog.skin_filled(rec, f'{low}.{side}') for side in 'lr')}
 
 
 def _shoe_choice(root: Path, set_name: str, race: str, state: dict, choice: object) -> tuple[dict, dict | None]:
@@ -1229,6 +1240,106 @@ def _hand_align_arg(raw: object, states: dict) -> dict[str, bool]:
     return dict(raw)
 
 
+def _aligned_mirror_arg(raw: object, states: dict) -> dict[str, dict | None]:
+    """args.mirror = {race: null | {side, snap}} of an outfit set: the Mirror in Aligned choice the client displayed for every race that has the
+    control (catalog.aligned_mirror_of_set, `possible`; user 2026-12-10). Another set of races or another value than the saved one is a 409
+    `changed`, a malformed value a 400; a race with a side whose mirror build is not the one shown yet (still being made, failed) a 409: the
+    approval freezes the build that is shown. Absent (a client from before the control): the saved values."""
+    states = {race: state for race, state in states.items() if state['possible']}
+    if raw is None:
+        raw = {race: state['choice'] for race, state in states.items()}
+    if not isinstance(raw, dict):
+        raise ValueError('args.mirror must be {race: null | {side, snap}} for every race with the choice')
+    given = {}
+    for race, choice in raw.items():
+        if choice is not None and not isinstance(choice, dict):
+            raise ValueError(f'args.mirror.{race} must be null or {{side, snap}}')
+        try:
+            given[race] = builds.lmir().normalise(choice.get('side'), choice.get('snap')) if choice else None
+        except ValueError as exc:
+            raise ValueError(f'args.mirror.{race}: {exc}') from None
+
+    def words(choice):
+        return f"{choice['side']} (snap {choice['snap']})" if choice else 'none'
+    diffs = _diff('mirror', given, {race: state['choice'] for race, state in states.items()}, words)
+    if diffs:
+        raise guard.Changed('the Mirror choice changed since the set was displayed (' + '; '.join(diffs[:6]) + '); review it again', changes=diffs)
+    waiting = [race for race, choice in given.items() if choice and not states[race]['shown']]
+    if waiting:
+        raise guard.Changed('Mirror is on for ' + ', '.join(waiting) + ' but its mirrored layers are not made yet: wait for them (or set Mirror to '
+                            'None)', changes=[f'mirror {race}: the mirror build is {states[race]["status"] or "not made"}' for race in waiting])
+    return given
+
+
+def _stitch_arg(raw: object, states: dict) -> dict[str, str | None]:
+    """args.stitch = {race: 'weld' | 'strip' | 'socket' | 'garment'} of a set with limb pieces: the Stitch method the client displayed for
+    every race that has the menu (catalog.stitch_of_set; user 2026-12-11). Another set of races or another method than the saved one is a
+    409 `changed`, an unknown method a 400; a race with a method whose pieces are not shown yet (the unit's stitch pack is still being built,
+    failed, or has no piece of that method) a 409: the approval freezes the pieces that are shown. Absent (a client from before the control): the saved methods. Returns {race: method |
+    None (Current)}."""
+    if raw is None:
+        raw = {race: state['method'] for race, state in states.items()}
+    if not isinstance(raw, dict) or not all(method in ('weld',) + builds.STITCH_METHODS for method in raw.values()):
+        raise ValueError('args.stitch must be {race: weld | strip | socket | garment} for every race with the choice')
+    diffs = _diff('stitch', raw, {race: state['method'] for race, state in states.items()}, str)
+    if diffs:
+        raise guard.Changed('the Stitch method changed since the set was displayed (' + '; '.join(diffs[:6]) + '); review it again', changes=diffs)
+    waiting = [race for race, method in raw.items() if method != 'weld' and not states[race]['shown']]
+    if waiting:
+        raise guard.Changed('Stitch is not Current for ' + ', '.join(waiting) + ' but its pieces are not built yet: wait for the stitch pack (or '
+                            'pick Current)', changes=[f'stitch {race}: the stitch pack is {states[race]["status"] or "not built"}' for race in waiting])
+    return {race: (None if method == 'weld' else method) for race, method in raw.items()}
+
+
+def _decimate_choice(raw: dict) -> dict | None:
+    """The stored form of a Decimate request {ratio, distance_mm, skin_only}: ratio rounded to 0.01 (1 or more = off: None), the distance
+    to whole mm (None = the whole piece). ValueError for anything else."""
+    ratio, dist, skin = raw.get('ratio'), raw.get('distance_mm'), raw.get('skin_only')
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+        raise ValueError('ratio must be a number')
+    if round(float(ratio), 2) >= 1:
+        return None
+    if dist is not None and (isinstance(dist, bool) or not isinstance(dist, (int, float))):
+        raise ValueError('distance_mm must be a number or null (the whole piece)')
+    choice = {'ratio': round(float(ratio), 2), 'distance_mm': None if dist is None else int(round(dist)), 'skin_only': skin}
+    problem = decisions.decimate_choice_problem(choice)
+    if problem:
+        raise ValueError(problem)
+    return choice
+
+
+def _decimate_arg(raw: object, states: dict) -> dict[str, dict | None]:
+    """args.decimate = {race: null | {ratio, distance_mm, skin_only}} of a set with limb pieces: the Decimate settings the client displayed
+    for every race that has the controls (catalog.decimate_of_set; user 2026-12-11). Another set of races, or settings that are not the
+    saved (= baked) ones, is a 409 `changed` ("not baked": sliders that were moved after the bake are only a preview); a malformed value a
+    400; a race with a choice whose bake is not the one shown yet a 409. Absent: the saved choices."""
+    if raw is None:
+        raw = {race: state['choice'] for race, state in states.items()}
+    if not isinstance(raw, dict):
+        raise ValueError('args.decimate must be {race: null | {ratio, distance_mm, skin_only}} for every race with the choice')
+    given = {}
+    for race, choice in raw.items():
+        if choice is not None and not isinstance(choice, dict):
+            raise ValueError(f'args.decimate.{race} must be null or {{ratio, distance_mm, skin_only}}')
+        try:
+            given[race] = _decimate_choice(choice) if choice else None
+        except ValueError as exc:
+            raise ValueError(f'args.decimate.{race}: {exc}') from None
+
+    def words(choice):
+        return 'off' if not choice else f"ratio {choice['ratio']}, {'the whole piece' if choice['distance_mm'] is None else str(choice['distance_mm']) + ' mm'}" \
+            f"{', skin only' if choice['skin_only'] else ''}"
+    diffs = _diff('decimate', given, {race: state['choice'] for race, state in states.items()}, words)
+    if diffs:
+        raise guard.Changed('the Decimate settings shown are not baked (' + '; '.join(diffs[:6]) + '): bake them (or set the ratio back) and review '
+                            'it again', changes=diffs)
+    waiting = [race for race, choice in given.items() if choice and not states[race]['shown']]
+    if waiting:
+        raise guard.Changed('Decimate is on for ' + ', '.join(waiting) + ' but its bake is not made yet: wait for it (or set the ratio to 1)',
+                            changes=[f'decimate {race}: the bake is {states[race]["status"] or "not made"}' for race in waiting])
+    return given
+
+
 def _hand_fit_arg(raw: object, states: dict) -> dict[str, bool]:
     return _fit_arg('hand_fit', raw, states)
 
@@ -1281,6 +1392,20 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
         hand_states = catalog.hands_of_set(info)
         hands = _hands_arg(args.get('hands'), hand_states)
         align = _hand_align_arg(args.get('hand_align'), catalog.hand_align_of_set(info))
+        mirror = _aligned_mirror_arg(args.get('mirror'), catalog.aligned_mirror_of_set(info))
+        # the limb pieces' Stitch method and Decimate bake per race (user 2026-12-11): what is shown must be what is saved, built and baked
+        stitch_states, decimate_states = catalog.stitch_of_set(info), catalog.decimate_of_set(info)
+        stitch = _stitch_arg(args.get('stitch'), stitch_states)
+        decimate = _decimate_arg(args.get('decimate'), decimate_states)
+        if args.get('limbs') is not None:
+            # args.limbs = {race: the id of the build the limb pieces shown come from | null}: compared like args.builds
+            if not isinstance(args['limbs'], dict):
+                raise ValueError('args.limbs must be {race: build id | null}')
+            now_limbs = {race: (info['builds'][state['unit']].get('limbs') or {}).get('build_id') for race, state in stitch_states.items()}
+            limb_diffs = _diff('limb pieces', args['limbs'], now_limbs, str)
+            if limb_diffs:
+                raise guard.Changed('the limb pieces changed since they were displayed (' + '; '.join(limb_diffs[:6]) + '); review them again',
+                                    changes=limb_diffs)
         to_save = _amount_to_save(root, info, given)
         changed = [k for k, rec in info['builds'].items() if rec['status'] == builds.SOURCE_CHANGED]
         if changed:
@@ -1297,9 +1422,14 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
         stale = []
         modules = {}
         shown_variant: dict[str, str | None] = {}
+        shown_mirror: dict[str, dict | None] = {}              # Mirror in Aligned (user 2026-12-10): {side, snap, source_build_id} of a shown mirror build
         for unit in live:
             key = _unit_key(unit)
             rec = info['builds'][key]
+            shown_mirror[key] = rec.get('aligned_mirror')
+            want_mirror = mirror.get(unit['race']) if unit['module'] == 'outfit' else None
+            if (want_mirror or None) != ({k: shown_mirror[key][k] for k in ('side', 'snap')} if shown_mirror[key] else None):
+                stale.append(f'{key} (the layers shown are not the ones the Mirror choice asks for)')
             module = builds.module_dir(root, unit['model_set'], unit['job'], unit['race'], unit['module'])
             modules[key] = (unit, module, rec['lod'])
             shown_variant[key] = rec.get('variant')                # the build SHOWN: the hand-aligned variant where that choice is on (user 2026-12-10)
@@ -1317,6 +1447,15 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                     stale.append(f'{key} (the approved LOD file changed)')
             except OSError as exc:
                 stale.append(f'{key} ({exc})')
+        for race, method in stitch.items():                    # the stitch pack whose pieces are shown must be current too (user 2026-12-11)
+            key = stitch_states[race]['unit']
+            if method and key in modules:
+                try:
+                    why = builds.build_problem(modules[key][1], modules[key][2], variant=builds.PACK)
+                except (OSError, ValueError) as exc:
+                    why = str(exc)
+                if why or stitch_states[race]['status'] == 'stale':
+                    stale.append(f'{key} (its stitch pack: {why or "marked stale by the stale scan"})')
         for race in races:
             if builds.lb().fingerprint_bare(race) != bare_ptrs[race].get('fingerprint'):
                 stale.append(f'bare {race} (code or game body changed since the build)')
@@ -1335,14 +1474,28 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                     stack.enter_context(builds.lb()._publish_lock(Path(out_root), PUBLISH_WAIT))
                 except TimeoutError:
                     raise guard.Busy('a layer build of this set is being published right now; try again in a moment') from None
-            changes, units, ready_units, bare_dirs = [], {}, {race: {} for race in races}, {}
+            changes, units, ready_units, bare_dirs, bare_slot_names = [], {}, {race: {} for race in races}, {}, {}
             fresh_fp: dict[str, str | None] = {}
             for key, (unit, module, lod) in modules.items():
                 ptr, problem = builds.module_snapshot(module, lod, fresh=True, variant=shown_variant[key])
+                smirror = shown_mirror[key]
+                if smirror:
+                    # the unit shows its MIRROR build: the layer build must still be the one it was mirrored from, and the mirror build (its
+                    # own pointer, re-read and fully validated now, under the same publish lock) the one displayed
+                    if not ptr or ptr['build_id'] != smirror['source_build_id']:
+                        changes.append(f'build {key}: mirrored from {smirror["source_build_id"]}, the layer build is {ptr["build_id"] if ptr else "none (" + str(problem) + ")"} now')
+                        continue
+                    fresh_fp[key] = ptr.get('fingerprint')
+                    source_mirror = ptr.get('mirror')
+                    ptr, problem = builds.mirror_snapshot(module, lod, shown_variant[key], smirror['side'], fresh=True)
+                    if ptr and not builds.mirror_usable(ptr, smirror['source_build_id'], smirror):
+                        ptr, problem = None, 'made from another build or with another snap'
+                else:
+                    fresh_fp[key] = ptr.get('fingerprint') if ptr else None
+                    source_mirror = ptr.get('mirror') if ptr else None
                 if not ptr or ptr['build_id'] != shown_builds.get(key):
                     changes.append(f'build {key}: {shown_builds.get(key)} displayed, {ptr["build_id"] if ptr else "none (" + str(problem) + ")"} now')
                     continue
-                fresh_fp[key] = ptr.get('fingerprint')
                 out_root, folder = module / 'layers', module / 'layers' / ptr['build_id']
                 slots = {}
                 for slot in sorted(ptr['slots']):
@@ -1351,11 +1504,72 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                 units[key] = {'job': approved[key]['job'], 'lod': lod, 'build_id': ptr['build_id']}
                 # the unit's Mirror choice (user 2026-11-29): what the 3D approval froze must be what this build was made with
                 frozen = builds.lb().mirror_spec(approved[key].get('mirror'))
-                if ptr.get('mirror') != frozen:
-                    changes.append(f'build {key}: built with mirror {ptr.get("mirror") or "none"}, the approval says {frozen or "none"}')
+                if source_mirror != frozen:
+                    changes.append(f'build {key}: built with mirror {source_mirror or "none"}, the approval says {frozen or "none"}')
                     continue
                 ready_units[unit['race']][unit['module']] = units[key] | {'slots': slots} | ({'mirror': dict(approved[key]['mirror'])} if frozen else {}) \
-                    | ({'arm_align': shown_variant[key]} if shown_variant[key] else {})      # the hand-aligned variant build (its id, slot files and hashes)
+                    | ({'arm_align': shown_variant[key]} if shown_variant[key] else {}) \
+                    | ({'aligned_mirror': {k: smirror[k] for k in ('side', 'snap', 'source_build_id')}} if smirror else {})
+                # (`arm_align`: the hand-aligned variant build; `aligned_mirror`: the Mirror in Aligned build, its id, slot files and hashes)
+            # Stitch / Decimate of the limb pieces (user 2026-12-11; DESIGN_PHASE3.md X): the race's limb slots come from its unit's stitch
+            # pack (the pieces of the chosen method) and / or from the bake of those pieces. Both are re-read now, under the same publish lock
+            # (the pack's pointer, fully validated; the bake by its id, bytes rehashed), must be the ones displayed, and their files and
+            # hashes replace the limb slots of the unit above (`limbs` names the builds); the limb under a garment-only piece is added to
+            # the unit's slots as `<slot>_under`.
+            ready_stitch, ready_decimate, stitch_fp = {}, {}, {}
+            for race in races:
+                method, baked = stitch.get(race), decimate.get(race)
+                key = (stitch_states.get(race) or decimate_states.get(race) or {}).get('unit')
+                if not (method or baked) or key not in units:
+                    continue
+                unit, module, lod = modules[key]
+                entry = ready_units[race][unit['module']]
+                out_root = module / 'layers'
+                source_id, taken, limb_note = units[key]['build_id'], {}, {}
+                if method:
+                    state = stitch_states[race]
+                    ptr, problem = builds.module_snapshot(module, lod, fresh=True, variant=builds.PACK)
+                    if not ptr or ptr['build_id'] != state['build_id']:
+                        changes.append(f'stitch {race}: {state["build_id"]} displayed, {ptr["build_id"] if ptr else "none (" + str(problem) + ")"} now')
+                        continue
+                    names = [slot for slot in state.get('slots') or [] if builds.pack_key(slot, method) in ptr['slots']]
+                    if not names or names != list(state.get('slots') or []):
+                        changes.append(f'stitch {race}: the stitch pack has other {method} pieces than the ones displayed')
+                        continue
+                    bad = builds.verify_bytes(out_root, ptr)
+                    if bad:
+                        changes.append(f'stitch {race}: {"; ".join(bad[:3])}')
+                        continue
+                    stitch_fp[key] = ptr.get('fingerprint')
+                    unders = {slot: name for slot, name in (state.get('under') or {}).items() if builds.pack_key(slot, method, under=True) in ptr['slots']}
+                    for slot in names:
+                        taken[slot] = (ptr['build_id'], ptr['slots'][builds.pack_key(slot, method)])
+                    for slot, name in unders.items():
+                        taken[name] = (ptr['build_id'], ptr['slots'][builds.pack_key(slot, method, under=True)])
+                    source_id = ptr['build_id']
+                    ready_stitch[race] = {'method': method, 'build_id': ptr['build_id'], 'unit': unit['module'], 'slots': names,
+                                          'bare_under': [slot for slot in state.get('bare_under') or [] if slot in names], 'under': unders}
+                    limb_note['stitch'] = {'method': method, 'build_id': ptr['build_id']}
+                if baked:
+                    state = decimate_states[race]
+                    ptr = builds.decimate_by_id(module, state['build_id'], fresh=True)
+                    if not builds.decimate_usable(ptr, source_id, baked, method):
+                        changes.append(f'decimate {race}: the bake {state["build_id"]} is not a valid bake of {source_id} with the settings shown')
+                        continue
+                    bad = builds.verify_bytes(out_root, ptr)
+                    if bad:
+                        changes.append(f'decimate {race}: {"; ".join(bad[:3])}')
+                        continue
+                    names = builds.decimate_names(ptr, method)
+                    for slot, name in names:
+                        taken[slot] = (ptr['build_id'], ptr['slots'][name])
+                    ready_decimate[race] = dict(baked) | {'build_id': ptr['build_id'], 'source_build_id': source_id, 'unit': unit['module'],
+                                                          'slots': [slot for slot, _name in names]}
+                    limb_note['decimate'] = dict(baked) | {'build_id': ptr['build_id'], 'source_build_id': source_id}
+                for slot, (build_id, slot_entry) in sorted(taken.items()):
+                    glb = builds.contained(out_root / slot_entry['glb'], out_root / build_id)
+                    entry['slots'][slot] = {'glb': builds.rel_path(root, glb), 'sha256': slot_entry['sha256'], 'build_id': build_id}
+                entry['limbs'] = limb_note | {'slots': sorted(taken)}
             for race in races:
                 ptr, problem = builds.bare_snapshot(root, race, fresh=True)
                 if not ptr or ptr['build_id'] != shown_bare.get(race):
@@ -1366,6 +1580,7 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                     continue
                 out_root = builds.bare_root(root) / race
                 bare_dirs[race] = builds.rel_path(root, builds.contained(out_root / ptr['build_id'], out_root))
+                bare_slot_names[race] = set(ptr['slots'])
                 if race in shoes and shoes[race][0]['source'] == 'bare':
                     low = catalog.SHOE_JOINS[shoes[race][0]['join']][1]
                     if not all(f'{low}.{side}' in ptr['slots'] for side in 'lr'):       # a bare build from before the foot layers
@@ -1377,6 +1592,11 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                 above, low = catalog.SHOE_JOINS[choice['join']]
                 entry = choice | {'outfit_slot': above, 'slots': [f'{low}.l', f'{low}.r']}
                 if donor:
+                    # another outfit's knee-join shoes: the race's bare lower leg goes under them (user 2026-12-10; the aligned.js / Mix composition);
+                    # `bare_under` names those slots of the bare build `bare.<race>`; absent = nothing under (an older ready.json, a donor build whose
+                    # skin already bridges the shin (`skinfill`), or a bare build without lower legs)
+                    if choice['join'] == 'knee' and not donor['skin_filled'] and all(slot in bare_slot_names.get(race, ()) for slot in entry['slots']):
+                        entry['bare_under'] = list(entry['slots'])
                     ptr, problem = builds.module_snapshot(donor['module'], donor['lod'], fresh=True)
                     if not ptr or ptr['build_id'] != donor['build_id'] or not all(slot in ptr['slots'] for slot in entry['slots']):
                         changes.append(f'shoes {race}: the build of {donor["set"]} changed ({problem or "republished"})')
@@ -1424,6 +1644,12 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                         late.append(f'{key} (the inputs changed while approving)')
                 except OSError as exc:
                     late.append(f'{key} ({exc})')
+            for key, fp in stitch_fp.items():                  # ... and the inputs of the stitch packs named above
+                try:
+                    if builds.source_fingerprint(modules[key][1], modules[key][2], builds.PACK) != fp:
+                        late.append(f'{key} (the inputs of its stitch pack changed while approving)')
+                except OSError as exc:
+                    late.append(f'{key} ({exc})')
             for race in races:
                 try:
                     if builds.lb().fingerprint_bare(race) != bare_ptrs[race].get('fingerprint'):
@@ -1433,6 +1659,7 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
             if late:
                 raise guard.StaleBuild('the layers became stale while approving: ' + ', '.join(late[:8]) + '; review them again', changes=late)
             stamp, approval_id = guard.now(), uuid.uuid4().hex
+            frozen_mirror = {race: dict(choice) | {'build_id': units[f'{race}/outfit']['build_id']} for race, choice in mirror.items() if choice}
             ready = {'schema': 1, 'set': set_name, 'kind': info['kind'], 'approved_at': stamp, 'approval_id': approval_id,
                      'races': {race: {'amount': given[race], 'units': ready_units[race]} | ({'shoes': ready_shoes[race]} if race in ready_shoes else {})
                                | ({'hand_fit': ready_fit[race]} if race in ready_fit else {})
@@ -1440,6 +1667,12 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
                                | ({'hands': ready_hands[race]} if race in ready_hands else {})
                                # "Align arms by hand" (user 2026-12-10): true = the race's outfit unit above IS its hand-aligned variant build
                                | ({'hand_align': align[race]} if race in align else {})
+                               # Mirror in Aligned (user 2026-12-10): the race's outfit unit above IS this mirror build (absent = not mirrored here)
+                               | ({'mirror': frozen_mirror[race]} if race in frozen_mirror else {})
+                               # Stitch / Decimate (user 2026-12-11): the limb slots of the race's unit above come from this stitch pack
+                               # (its pieces of `method`) / this bake (absent = the unit's own welded, un-decimated pieces)
+                               | ({'stitch': ready_stitch[race]} if race in ready_stitch else {})
+                               | ({'decimate': ready_decimate[race]} if race in ready_decimate else {})
                                # the amount values are SLIDER values; a radial morph slider's morph weight is value / 100 * gain (user 2026-12-06: Boot tops 2)
                                | ({'amount_gain': {g: catalog.MORPH_GAIN[g] for g in catalog.MORPH_GROUPS if g in given[race]}} if any(g in given[race] for g in catalog.MORPH_GROUPS) else {})
                                for race in races}, 'bare': bare_dirs}
@@ -1447,7 +1680,10 @@ def approve_aligned(root: Path, set_name: str, rev: object, args: dict) -> dict:
             chosen = {race: choice for race, (choice, _donor) in shoes.items()}
             aligned = {'time': stamp, 'approval_id': approval_id, 'units': units, 'amount': given, 'bare': {r: now_bare[r] for r in races},
                        'ready_sha256': decisions.ready_digest(raw)} | ({'shoes': chosen} if chosen else {}) | ({'hand_fit': dict(fit)} if fit else {}) | ({'foot_fit': dict(foot)} if foot else {}) \
-                | ({'hands': {race: dict(c) for race, c in hands.items()}} if hands else {}) | ({'hand_align': dict(align)} if align else {})
+                | ({'hands': {race: dict(c) for race, c in hands.items()}} if hands else {}) | ({'hand_align': dict(align)} if align else {}) \
+                | ({'mirror': frozen_mirror} if frozen_mirror else {}) \
+                | ({'stitch': {race: {'method': s['method'], 'build_id': s['build_id']} for race, s in ready_stitch.items()}} if ready_stitch else {}) \
+                | ({'decimate': {race: {k: d[k] for k in builds.DECIMATE_KEYS + ('build_id',)} for race, d in ready_decimate.items()}} if ready_decimate else {})
             # the fit values: what was approved IS the effective value (checked above), so only races with a saved choice are written again (an
             # unsaved race stays on its default); the frozen values are in aligned_approval
             data = decisions.approve_aligned(root, set_name, rev, aligned, to_save, decisions.models_dir(root, set_name) / decisions.READY, raw, chosen,
@@ -1764,6 +2000,185 @@ def set_hand_align(root: Path, data: object) -> dict:
     fresh = catalog.derive_one(root, set_name)
     return {'ok': True, 'rev': result['rev'], 'hand_align': result['hand_align'], 'build': build, 'stage': fresh['stage'] if fresh else None,
             'state': catalog.hand_align_of_set(fresh).get(race) if fresh else None}
+
+
+def set_aligned_mirror(root: Path, data: object) -> dict:
+    """POST /api/v2/aligned_mirror {id: "set:S" (or set: "S"), race, side: "none" | "left" | "right", snap (% of the height, 0..3; default
+    1.0), rev}: save the Mirror in Aligned choice of one race of an OUTFIT set (user 2026-12-10; default none; pipeline_v2.json
+    `aligned_mirror` = {race: {side, snap}}). Needs the 3D approval and an outfit unit that is NOT mirrored in 3D (that one is mirrored by its
+    layer build: Back to 3D changes it).
+    A side also makes sure the unit's MIRROR BUILD is on its way, at once: tools/layers/layer_mirror.py mirrors the layers of the build that
+    is shown (seconds; its own pointer `layers/current_<lod>[__hand]__m<side>.json` beside the layer build, which is never touched), in the
+    app's own small lane (mirror_lane: one at a time, NOT the layer-build queue, so it never waits behind a layer build). A published one of
+    the same source build, side and snap is reused, so None / Left / Right switch at once. `none` saves the choice and makes nothing: the
+    mirror builds are kept. Like the Shoes it is not locked by the Aligned approval: the stage stays and a Completed set shows "mirror changed
+    since approval" until it is approved again.
+    Returns {ok, rev, aligned_mirror (the saved map), build (the mirror build: current | queued | building | failed | waiting | None for
+    none), stage, state (catalog.aligned_mirror_state)}."""
+    if not isinstance(data, dict):
+        raise ValueError('a JSON object is required')
+    raw_id = data.get('id') if isinstance(data.get('id'), str) else (f'set:{data["set"]}' if isinstance(data.get('set'), str) else None)
+    if not raw_id or not raw_id.startswith('set:'):
+        raise ValueError('id (set:<name>) or set is required')
+    set_name = serve.safe_name(raw_id.removeprefix('set:'))
+    set_trash.refuse_trashed(root, set_name, 'changing it')
+    rev, race = data.get('rev'), data.get('race')
+    if rev is None:
+        raise ValueError('rev is required')
+    if not isinstance(race, str):
+        raise ValueError('race is required')
+    choice = builds.lmir().normalise(data.get('side'), data.get('snap'))        # (ValueError: a 400)
+    if not catalog.derive_one(root, set_name):
+        raise catalog.NotFound(f'Unknown set {set_name}')
+    build = None
+    with decisions.set_lock(root, set_name):
+        info = catalog.derive_one(root, set_name)
+        if not info:
+            raise catalog.NotFound(f'Unknown set {set_name}')
+        _check_writable(info, rev)
+        if info['kind'] != 'outfit':
+            raise ValueError(f'a {info["kind"]} set has no Mirror in Aligned (it is for outfit units)')
+        if race not in info['races']:
+            raise ValueError(f'{race} is not a live race of {set_name}')
+        if not info['locked']:
+            raise ValueError(f'{set_name} is not approved in 3D yet')
+        state = catalog.aligned_mirror_of_set(info).get(race)
+        if not state:
+            raise ValueError(f'{race} has no approved outfit unit in {set_name}')
+        if not state['possible']:
+            raise ValueError(f'the outfit of {race} is mirrored in 3D already (Back to 3D changes that Mirror choice)')
+        result = decisions.set_aligned_mirror(root, set_name, rev, race, choice)
+        if choice:
+            key = f'{race}/outfit'
+            unit = next(u for u in _live_units(info) if _unit_key(u) == key)
+            source = catalog.source_record(info, key) or {}
+            if source.get('build_id') and source.get('status') in builds.BUILT:
+                module = builds.module_dir(root, unit['model_set'], unit['job'], race, 'outfit')
+                have = builds.mirror_build(module, source['lod'], source.get('variant'), choice, source['build_id'])
+                if have and not builds.mirror_outdated(have, builds.pointer_at(module, source['lod'], variant=source.get('variant')), choice):
+                    build = 'current'
+                else:
+                    build = mirror_lane.request(root, module, source['lod'], source.get('variant'), choice, source['build_id'], retry=True)
+            else:
+                build = 'waiting'                              # the layer build is not published yet: the reconcile step asks for the mirror build then
+    catalog.invalidate()
+    fresh = catalog.derive_one(root, set_name)
+    return {'ok': True, 'rev': result['rev'], 'aligned_mirror': result['aligned_mirror'], 'build': build, 'stage': fresh['stage'] if fresh else None,
+            'state': catalog.aligned_mirror_of_set(fresh).get(race) if fresh else None}
+
+
+def _limb_request(root: Path, data: object, what: str) -> tuple[str, object, str]:
+    """(set name, rev, race) of a POST /api/v2/stitch | /api/v2/decimate body. ValueError (a 400) otherwise."""
+    if not isinstance(data, dict):
+        raise ValueError('a JSON object is required')
+    raw_id = data.get('id') if isinstance(data.get('id'), str) else (f'set:{data["set"]}' if isinstance(data.get('set'), str) else None)
+    if not raw_id or not raw_id.startswith('set:'):
+        raise ValueError('id (set:<name>) or set is required')
+    set_name = serve.safe_name(raw_id.removeprefix('set:'))
+    set_trash.refuse_trashed(root, set_name, 'changing it')
+    rev, race = data.get('rev'), data.get('race')
+    if rev is None:
+        raise ValueError('rev is required')
+    if not isinstance(race, str):
+        raise ValueError('race is required')
+    if not catalog.derive_one(root, set_name):
+        raise catalog.NotFound(f'Unknown set {set_name}')
+    return set_name, rev, race
+
+
+def _limb_info(root: Path, set_name: str, rev: object, race: str, what: str, states_of) -> tuple[dict, dict]:
+    """(the set's derivation, the race's state) for a Stitch / Decimate save, under the set lock. ValueError when the race has no limb pieces."""
+    info = catalog.derive_one(root, set_name)
+    if not info:
+        raise catalog.NotFound(f'Unknown set {set_name}')
+    _check_writable(info, rev)
+    if race not in info['races']:
+        raise ValueError(f'{race} is not a live race of {set_name}')
+    if not info['locked']:
+        raise ValueError(f'{set_name} is not approved in 3D yet')
+    state = states_of(info).get(race)
+    if not state:
+        raise ValueError(f'{race} has no approved unit with limb pieces in {set_name} ({what} is for an armour set\'s gloves / boots and an '
+                         'outfit\'s shoes)')
+    return info, state
+
+
+def _ensure_bake(root: Path, fresh: dict | None, key: str) -> str | None:
+    """Make sure the bake a unit's saved Decimate choice asks for is on its way (decimate_lane): 'current' | 'queued' | 'building' | 'failed' |
+    'waiting' (the build its limb pieces come from is not published yet: the reconcile step asks for the bake then) | None (no choice)."""
+    rec = (((fresh or {}).get('limb_parts') or {}).get(key) or {}).get('decimate')
+    if not rec:
+        return None
+    if rec['status'] == 'published':
+        return 'current'
+    if rec['status'] in ('waiting', 'no_limbs'):
+        return 'waiting'
+    return decimate_lane.request(root, Path(rec['module']), rec['race'], rec['source_build_id'], rec['bare_build_id'], rec['choice'], rec['method'],
+                                 retry=True)
+
+
+def set_stitch(root: Path, data: object) -> dict:
+    """POST /api/v2/stitch {id: "set:S" (or set: "S"), race, method: "weld" | "strip" | "socket" | "garment", rev}: save the Stitch method
+    of the LIMB PIECES of one race (user 2026-12-11; default weld = Current; pipeline_v2.json `stitch`): an armour set's gloves / boots (its
+    `right_gauntlet_boot` unit), an outfit's shoes (its `outfit` unit). Needs the 3D approval.
+    Nothing is built for the choice: the pieces of every method are in the unit's STITCH PACK (tools/layers/build.py --stitch-pack, pointer
+    `layers/current_<lod>__stitch.json` beside the unit's normal build), which the app builds by itself for every approved unit with limb
+    pieces (a low-priority `layers` task after the unit's own build is published), so the menu switches at once; the unit's own pieces stay
+    shown while the pack is not published. Only a pack that is missing or failed is (re)queued here, as an explicit request. `weld` shows
+    the unit's own pieces again. The same value writes nothing (the rev stays). A saved Decimate choice is baked again from the new pieces
+    by itself. Not locked by the Aligned approval: the stage stays and a Completed set shows "stitch changed since approval".
+    Returns {ok, rev, stitch (the saved map), build (the pack: current | queued | retried | running | waiting | None for weld or a unit
+    without limb pieces), bake (the Decimate bake, `_ensure_bake`), stage, state (catalog.stitch_state), decimate (catalog.decimate_state)}."""
+    set_name, rev, race = _limb_request(root, data, 'Stitch')
+    method = data.get('method')
+    if method not in ('weld',) + builds.STITCH_METHODS:
+        raise ValueError('method must be weld, ' + ', '.join(builds.STITCH_METHODS))
+    build = bake = None
+    with decisions.set_lock(root, set_name):
+        info, state = _limb_info(root, set_name, rev, race, 'Stitch', catalog.stitch_of_set)
+        result = decisions.set_stitch(root, set_name, rev, race, None if method == 'weld' else method)
+        key = state['unit']
+        pack = ((info.get('limb_parts') or {}).get(key) or {}).get('pack')
+        if method != 'weld' and pack:
+            unit = next(u for u in _live_units(info) if _unit_key(u) == key)
+            approved = info['decisions']['lod_approval']['units'][key]
+            if pack['status'] in builds.BUILT:
+                build = 'current'
+            elif not unit.get('source_changed') and not unit.get('needs_review') and unit['status'] == 'reduced':
+                build = _ensure_layers(root, set_name, unit, approved, True, decisions.approval_gen(info['decisions']['lod_approval']), explicit=True,
+                                       variant=builds.PACK)
+        catalog.invalidate()
+        fresh = catalog.derive_one(root, set_name)
+        bake = _ensure_bake(root, fresh, key)
+    catalog.invalidate()
+    fresh = catalog.derive_one(root, set_name)
+    return {'ok': True, 'rev': result['rev'], 'stitch': result['stitch'], 'build': build, 'bake': bake, 'stage': fresh['stage'] if fresh else None,
+            'state': catalog.stitch_of_set(fresh).get(race) if fresh else None, 'decimate': catalog.decimate_of_set(fresh).get(race) if fresh else None}
+
+
+def set_decimate(root: Path, data: object) -> dict:
+    """POST /api/v2/decimate {id: "set:S" (or set: "S"), race, ratio (0.2 .. 1; 1 = off), distance_mm (0 .. 1000 | null = the whole piece),
+    skin_only, rev}: the Aligned modal's **Bake** (user 2026-12-11): save the Decimate settings of the LIMB PIECES of one race
+    (pipeline_v2.json `decimate` = {race: {ratio, distance_mm, skin_only}}; ratio 1 removes the entry) AND bake them: the limb GLBs of the
+    build the race's pieces come from (its unit's stitch pack when a Stitch method is chosen, else the build shown) are decimated by the code the modal previews with
+    (tools/preview/web/decimate.js, run in node by decimate_lane.py: one at a time, NOT the layer-build queue) into a build folder of its
+    own beside it (`<source tag>__d-<fp12>`). A bake of the same source, settings and code is reused, so going back to settings that were
+    baked is instant; the un-decimated pieces stay shown until the bake is published. Needs the 3D approval. Not locked by the Aligned
+    approval: the stage stays and a Completed set shows "decimate changed since approval".
+    Returns {ok, rev, decimate (the saved map), bake (current | queued | building | failed | waiting | None for off), stage, state
+    (catalog.decimate_state)}."""
+    set_name, rev, race = _limb_request(root, data, 'Decimate')
+    choice = _decimate_choice(data)                             # (ValueError: a 400)
+    with decisions.set_lock(root, set_name):
+        _info, state = _limb_info(root, set_name, rev, race, 'Decimate', catalog.decimate_of_set)
+        result = decisions.set_decimate(root, set_name, rev, race, choice)
+        catalog.invalidate()
+        fresh = catalog.derive_one(root, set_name)
+        bake = _ensure_bake(root, fresh, state['unit']) if choice else None
+    catalog.invalidate()
+    fresh = catalog.derive_one(root, set_name)
+    return {'ok': True, 'rev': result['rev'], 'decimate': result['decimate'], 'bake': bake, 'stage': fresh['stage'] if fresh else None,
+            'state': catalog.decimate_of_set(fresh).get(race) if fresh else None}
 
 
 def set_hand_fit(root: Path, data: object) -> dict:

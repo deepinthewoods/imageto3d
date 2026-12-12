@@ -16,6 +16,8 @@ const source = command === 'submit' ? path.resolve(sourceArg) : null;
 const output = command === 'balance' ? null : path.resolve(command === 'collect' ? sourceArg : outputArg);
 const topology = topologyArg ?? DEFAULT_TOPOLOGY;
 if (command === 'submit' && !['Triangle','Quad'].includes(topology)) throw new Error('Topology must be Triangle or Quad');
+// Studio's H3.0 model label (the dash is an en dash; a plain hyphen is accepted too).
+const H30_LABEL = /H3\.0\s*[–-]\s*Fast\s*&\s*Balanced/;
 const views = ['front.png','front_three_quarter.png','back_three_quarter.png','back.png'];
 // Studio upload slots by label, in the same order as `views`.
 const slotLabels = {'front.png':'Front','front_three_quarter.png':'Left','back_three_quarter.png':'Right','back.png':'Back'};
@@ -142,7 +144,7 @@ async function openStudio(url){
 async function dismissDialogs(page,shotDir){
  await page.waitForTimeout(2500);
  for(let i=0;i<4;i++){
-  const overlay=page.locator('div.fixed.inset-0[data-state="open"]');
+  const overlay=page.locator('div.fixed.inset-0[data-state="open"], [data-overlay-backdrop][data-state="open"]');   // promo dialogs (Xmas sale 2026-12) use the latter
   if(!(await overlay.count().catch(()=>0)))return;
   if(shotDir&&i===0)await page.screenshot({path:path.join(shotDir,'dialog_dismissed.png')}).catch(()=>{});
   await page.keyboard.press('Escape').catch(()=>{});
@@ -164,9 +166,17 @@ async function submit(){
  try{
   await dismissDialogs(page,output);
   await page.locator('div[class*="i-tripo:multi-view"]').click();
-  if(await page.getByText('H3.1 – Best Quality').count()){
-   await page.getByText('H3.1 – Best Quality').click();await page.getByText('H3.0 – Fast & Balanced').click();
-  }else if(!await page.getByText('H3.0 – Fast & Balanced').count())throw new Error('Cannot verify H3.0 model');
+  // Since 2026-12 the "AI Model" control is a closed select (role=combobox) that opens on every visit showing the newest model
+  // (H3.5 Preview; H3.1 was relabelled 'Refined & Reliable'); its choice is not remembered, so H3.0 is picked from the list each
+  // time and the trigger must then read H3.0. Fails closed (nothing paid is clicked before this) if H3.0 cannot be verified.
+  const modelBox=page.getByRole('combobox').filter({hasText:/H\d\.\d/}).first();
+  const isH30=async()=>H30_LABEL.test(await modelBox.innerText({timeout:5000}).catch(()=>''));
+  if(!await isH30()){
+   await modelBox.click({timeout:10000});
+   await page.getByRole('option').filter({hasText:H30_LABEL}).first().click({timeout:10000}).catch(()=>{});
+   await page.waitForTimeout(800);
+  }
+  if(!await isH30())throw new Error('Cannot verify H3.0 model');
   await page.getByText('Geometry & Texture').first().click();
   const panel=page.getByRole('dialog',{name:'Geometry & Texture'});
   const pbr=panel.getByText('PBR',{exact:true}).locator('xpath=..').getByRole('switch');
@@ -206,6 +216,7 @@ async function submit(){
   const left=await labelsNow();const expectLeft=views.filter(v=>!present.includes(v)).map(v=>slotLabels[v]).sort().join();
   if(left.slice().sort().join()!==expectLeft)throw new Error(`Upload slots left empty ${JSON.stringify(left)}, expected ${expectLeft||'none'}`);
   await page.waitForTimeout(2000);
+  if(!await isH30())throw new Error('H3.0 model is no longer selected before Generate');
   const cost=topology==='Quad'?30:25;
   const generate=page.getByRole('button',{name:new RegExp(`Generate\\s*${cost}`)}).first();
   await generate.waitFor({timeout:15000});

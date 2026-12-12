@@ -75,6 +75,8 @@ def build_command(job, module, out_root, python=None):
         command += ['--mirror', job['mirror']]
     if job.get('arm_align'):                                            # the hand-aligned variant build (user 2026-12-10)
         command += ['--arm-align', job['arm_align']]
+    if job.get('stitch_pack'):                                          # the unit's stitch pack (user 2026-12-11/12: built on Colab too)
+        command += ['--stitch-pack']
     return command
 
 

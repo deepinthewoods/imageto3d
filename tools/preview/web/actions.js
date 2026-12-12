@@ -1,8 +1,10 @@
 // Run a verb on a card: optimistic removal from its tab, POST /api/v2/action, then an 8 s toast with Undo built from
 // the response's `undo` ({verb, id, args?}). A refused or failed action puts the card back.
+// The card leaves its tab at once (user 2026-12-11): nothing waits for the state to be read again after the server's HTTP 200 (that
+// can take 20-30 s); the removal is "settled" (state.js) and stays until a state answer asked for AFTER the 200 replaces it.
 import { api } from './api.js';
 import { confirmDialog } from './confirm.js';
-import { optimistic, refresh } from './state.js';
+import { optimistic, refresh, TAB_KEYS } from './state.js';
 import { toast } from './toast.js';
 import { pretty } from './util.js';
 import { APPROVE_VIEWS_ONLY, APPROVE_VIEWS_ONLY_LABEL, serverVerb } from './views_only.js';
@@ -23,7 +25,7 @@ const PAST = {
 };
 const inflight = new Set();
 
-export const verbLabel = verb => ({ provisional: 'Provisional', rollback: 'Roll back', complete: 'Complete', [APPROVE_VIEWS_ONLY]: APPROVE_VIEWS_ONLY_LABEL }[verb]
+export const verbLabel = verb => ({ provisional: 'Provisional', rollback: 'Roll back', complete: 'Complete', multi_paint: 'Multi-paint', [APPROVE_VIEWS_ONLY]: APPROVE_VIEWS_ONLY_LABEL }[verb]
   || pretty(verb).replace(/^./, c => c.toUpperCase()));
 export const verbClass = verb => (verb === 'approve' || verb === 'provisional' || verb === 'restore' ? 'primary'
   : verb === 'reject' || verb === 'trash' ? 'danger' : '');
@@ -61,14 +63,32 @@ export async function raceVerb(item, race, verb, { onDone } = {}) {
 }
 
 /**
+ * A set verb was accepted (HTTP 200) and its answer names the stage the set is in NOW (`result.stage`, actions.py `_finish_set`): when
+ * that is another tab than `tab`, the set's card leaves `tab` at once, without waiting for the next state read (user 2026-12-11).
+ * When the set stays in `tab` (a 3D approval while its layers are built) `patch` (optional, only facts the action itself made true,
+ * e.g. {locked: true}) is laid over the card instead. The edit is settled (state.js): a state answer asked for before the action
+ * cannot bring the old card back. Returns the edit, or null when nothing was changed.
+ */
+export function cardSettled(tab, id, result, patch = null) {
+  if (!tab || !String(id).startsWith('set:')) return null;
+  const stage = result?.stage;
+  const edit = typeof stage === 'string' && TAB_KEYS.includes(stage) && stage !== tab ? optimistic.remove(tab, id)
+    : patch && (stage == null || stage === tab) ? optimistic.patch(tab, id, patch) : null;
+  edit?.settle();
+  return edit;
+}
+
+/**
  * runAction(card, 'approve', {tab: 'concepts'})
  *   'approve_views_only' (user 2026-12-05) = Approve with args.views_only: the same endpoint and checks, but the set is not put on the convert list
- *   removes (default true): the card leaves `tab` at once (set verbs that only edit a decision pass false)
+ *   removes (default true): the card leaves `tab` at once, before the server answers (set verbs that only edit a decision pass false;
+ *     the card of a set then still leaves `tab` as soon as the server's answer says the set is in another stage: cardSettled)
  *   rev, args: forwarded to the server
  *   onError(error): runs first when the server refuses (the caller can handle a 409 itself, e.g. keep its dialog open)
  *   quiet: a 409 is not reported by the global conflict handler (onError words it)
  *   subject: the toast's name for the card, or a function (response) -> name
- * Resolves the response, or null when it failed or another action on this card is still running.
+ * Resolves the response as soon as the server accepted (the state is read again in the background), or null when it failed or another
+ * action on this card is still running.
  */
 export async function runAction(card, verb, { tab, rev, args, removes = true, subject, onError, quiet = false } = {}) {
   if (inflight.has(card.id)) return null;
@@ -86,8 +106,9 @@ export async function runAction(card, verb, { tab, rev, args, removes = true, su
   } finally {
     inflight.delete(card.id);
   }
-  try { await refresh(); } catch { /* the poll will catch up */ }
-  edit?.commit();
+  // accepted: the removal stays until a state answer asked for from now on is applied (never an older one, never a failed refresh)
+  if (edit) edit.settle(); else cardSettled(tab, card.id, result);
+  refresh().catch(() => { /* the poll will catch up */ });
   const warning = result?.warning ? ` · Warning: ${result.warning}` : '';
   const named = typeof subject === 'function' ? subject(result || {}) : subject;     // a function: the text may use the response (phase 5)
   toast(`${sent.viewsOnly ? 'Approved (views only):' : PAST[verb] || verbLabel(verb)} ${named || card.title || pretty(card.name)}${warning}`, {

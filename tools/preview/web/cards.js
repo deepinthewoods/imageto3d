@@ -5,6 +5,8 @@ import { isModalOpen } from './modal.js';
 import { verbClass, verbLabel } from './actions.js';
 import { withViewsOnly } from './views_only.js';
 
+export const MULTI_PAINT = 'multi_paint';
+
 const TONE_OF_STATUS = {
   reduced: 'ok', converting: 'info', ready: 'info', views: 'info', held: 'warn', failed: 'error', missing: '', dropped: '',
 };
@@ -88,6 +90,8 @@ function thumbnail(card) {
 
 function hoverButtons(card, tab, onAction) {
   const actions = withViewsOnly(card);        // Approve (views only) beside Approve of a character set that lands in approved/
+  // Multi-paint (user request 2026-12-11; multipaint.js): a client-side verb of the 3D tab's unapproved character sets (never in card.actions)
+  if (tab === '3d' && card.type === 'character' && String(card.id || '').startsWith('set:') && !card.locked) actions.unshift(MULTI_PAINT);
   if (!actions.length) return null;
   return h('div', { class: 'card-actions' }, actions.map(verb => h('button', {
     type: 'button',

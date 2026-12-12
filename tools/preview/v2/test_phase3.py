@@ -74,7 +74,7 @@ if args[0] == 'bare':
     slots = lb.required_slots('bare', race)
     kind, ident = 'bare', 'bare:' + race
     optional, shoes, fit, foot, inside, split, hands, limb_morphs = [], None, None, None, None, None, None, None
-    variant = None
+    variant = stitch = None
 else:
     module = pathlib.Path(args[1]).resolve()
     lod = args[args.index('--lod') + 1]
@@ -84,6 +84,12 @@ else:
     variant = args[args.index('--arm-align') + 1] if '--arm-align' in args else None
     target, out = f'{race}/{kind}' + (f'#{variant}' if variant else ''), pathlib.Path(args[args.index('--out') + 1])
     fp, tag = (lb.fingerprint_module(module, lod, arm_align=variant), f'{lod}__{variant}') if variant else (lb.fingerprint_module(module, lod), lod)
+    # the stitch pack (user 2026-12-11, `--stitch-pack`): its own fingerprint (the normal one + 'stitch-pack'), tag (`<lod>__stitch`) and
+    # pointer; the control file names it `<race>/<kind>#stitch`; its slots are filled in below
+    stitch = '--stitch-pack' in args
+    if stitch:
+        target += '#stitch'
+        fp, tag = hashlib.sha256(f'{fp}:stitch-pack'.encode()).hexdigest(), f'{tag}__stitch'
     ident = lb._rel(module)
     try:
         slots, may = lb.required_slots(kind, race), lb.optional_slots(kind, race)
@@ -116,6 +122,10 @@ else:
     if fit or foot:
         optional = ((['lower_arm_handfit.l', 'lower_arm_handfit.r'] if fit and fit.get('status') == 'ok' else [])
                     + (['lower_leg_footfit.l', 'lower_leg_footfit.r'] if foot and foot.get('status') == 'ok' else []))
+if stitch:
+    # the pack holds only the limb pieces the normal build has, once per method (`pack_methods` of the control file: default all three)
+    limbs = [s for s in slots + optional if s.startswith(('lower_arm', 'lower_leg', 'foot.'))]
+    slots, optional = [], [f'{s}__{m}' for m in cfg.get('pack_methods', ['strip', 'socket', 'garment']) for s in limbs]
 runs_file = ctl.parent / ('runs-' + hashlib.sha1((target + str(args[1])).encode()).hexdigest()[:10])
 runs = int(runs_file.read_text()) + 1 if runs_file.exists() else 1
 runs_file.write_text(str(runs))
@@ -166,16 +176,19 @@ entries = {}
 for slot in slots + optional:
     data = layer_glb(build_id + '/' + slot, kind != 'bare')
     (out / build_id / (slot + '.glb')).write_bytes(data)
-    (out / build_id / (slot + '.json')).write_text('{}')
+    method = slot.split('__')[1] if stitch else None
+    note = {'stitch': {'method': method} | ({'no_op': 'no skin at the seam (fake)'} if slot in (cfg.get('stitch_no_op') or []) else {})} if stitch else {}
+    (out / build_id / (slot + '.json')).write_text(json.dumps(({'notes': note} if note else {}) | ({'bare_under': True} if method == 'garment' else {})))
     entries[slot] = {'glb': f'{build_id}/{slot}.glb', 'json': f'{build_id}/{slot}.json', 'faces': 1, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
 record = {'build_id': build_id, 'fingerprint': fp, 'lod': lod, 'status': 'ok', 'kind': kind, 'race': race, 'warnings': [],
           'metrics': {'wall_crossings_left': 0} | ({'shoes': shoes} if shoes else {}) | ({'hand_fit': fit} if fit else {}) | ({'foot_fit': foot} if foot else {})
                      | ({'inside': inside} if inside else {}) | ({'hands': hands} if hands else {})
                      | ({'shoulders': split['region'], 'inside_shoulders': split.get('inside') or {}} if split else {})
                      | (limb_morphs or {})
-                     | ({'arm_fit': {'status': 'ok', 'mode': 'hand', 'sides': {'r': {'status': 'ok', 'mode': 'hand', 'hand_offset_mm': {'before': 9.3, 'after': 0.0}}}}} if variant else {}),
+                     | ({'arm_fit': {'status': 'ok', 'mode': 'hand', 'sides': {'r': {'status': 'ok', 'mode': 'hand', 'hand_offset_mm': {'before': 9.3, 'after': 0.0}}}}} if variant else {})
+                     | ({'stitch': {s: {'method': s.split('__')[1]} for s in entries}} if stitch else {}),
           'module': ident, 'required': slots, 'optional': optional, 'slots': entries} | ({'contract': contract} if contract else {}) \
-    | ({'arm_align': variant} if variant else {})
+    | ({'arm_align': variant} if variant else {}) | ({'stitch_pack': True} if stitch else {})
 (out / build_id / 'build.json').write_text(json.dumps(record))
 ptr_file.write_text(json.dumps(record))
 print(json.dumps({'status': 'ok', 'build_id': build_id}), flush=True)
@@ -198,6 +211,10 @@ class Phase3Case(V2Case):
         base = Path(self.temp.name)
         self.fake = base / 'fake_build.py'
         self.fake.write_text(FAKE)
+        # the stitch packs (user 2026-12-11: one more automatic layer task per unit with limb pieces) are tested in test_limbs.py (STITCH_PACKS
+        # = True there); everywhere else the queue holds only what the test is about
+        packs, builds.STITCH_PACKS = builds.STITCH_PACKS, getattr(self, 'STITCH_PACKS', False)
+        self.addCleanup(setattr, builds, 'STITCH_PACKS', packs)
         self.ctl = base / 'ctl.json'
         self.bare_dir = self.root / 'tools' / 'preview' / 'cache' / 'layers'           # the fixture root's own bare cache (re-check R13)
         self.old_bare = builds.lb().BARE_ROOT
@@ -1155,6 +1172,32 @@ class ApprovalTests(Phase3Case):
         self.full_set('u', 'j1', ('outfit',))
         self.assertEqual(self.shoes_post('u')[0], 400)
 
+    def test_knee_join_donor_shoes_get_the_bare_lower_leg_underneath_in_ready_json(self):
+        """User 2026-12-10: another outfit's knee-join shoes leave a band of empty shin above the shoe; the composition draws the race's bare
+        lower_leg.l/.r under them and ready.json says so (`shoes.bare_under`); own shoes, Barefoot and the ankle join have none; a donor whose
+        build says the skin already bridges the shin (`metrics.skinfill`) needs none."""
+        orch, _ = self.approve_and_build()
+        orch2, _ = self.approve_and_build('o2')
+        self.assertEqual(self.shoes_post(source='set:o2', join='knee')[0], 200)
+        status, body = self.approve_aligned()
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/s/ready.json').read_text())
+        shoes = ready['races']['human_male']['shoes']
+        self.assertEqual((shoes['join'], shoes['source']), ('knee', 'set:o2'))
+        self.assertEqual(shoes['bare_under'], ['lower_leg.l', 'lower_leg.r'])
+        self.assertTrue(all((self.root / ready['bare']['human_male'] / f'{slot}.glb').is_file() for slot in shoes['bare_under']))
+        self.assertIn('donor', shoes)
+        # own shoes / barefoot: nothing under
+        self.assertEqual(self.shoes_post(source='own', join='knee')[0], 200)
+        self.assertEqual(self.approve_aligned()[0], 200)
+        shoes = json.loads((self.root / 'models/s/ready.json').read_text())['races']['human_male']['shoes']
+        self.assertNotIn('bare_under', shoes)
+        # catalog.skin_filled: true / {slot: truthy} of build.json metrics.skinfill; builds from before it have none
+        self.assertFalse(catalog.skin_filled({'metrics': {}}, 'lower_leg.l'))
+        self.assertTrue(catalog.skin_filled({'metrics': {'skinfill': True}}, 'lower_leg.l'))
+        self.assertEqual((catalog.skin_filled({'metrics': {'skinfill': {'lower_leg.l': 1}}}, 'lower_leg.l'),
+                          catalog.skin_filled({'metrics': {'skinfill': {'lower_leg.l': 1}}}, 'lower_leg.r')), (True, False))
+
     def test_shoes_are_sent_with_approve_and_written_to_ready_json(self):
         orch, _ = self.approve_and_build()
         orch2, _ = self.approve_and_build('o2')
@@ -1175,6 +1218,7 @@ class ApprovalTests(Phase3Case):
         self.assertEqual(human['amount'], {'outfit': 0, 'shoes': 40})
         self.assertEqual({k: human['shoes'][k] for k in ('join', 'source', 'outfit_slot', 'slots')},
                          {'join': 'ankle', 'source': 'set:o2', 'outfit_slot': 'outfit_above_ankle', 'slots': ['foot.l', 'foot.r']})
+        self.assertNotIn('bare_under', human['shoes'])                                           # the ankle join cannot leave a shin band
         donor = human['shoes']['donor']
         self.assertEqual((donor['set'], donor['job'], donor['lod'], donor['build_id']), ('o2', 'j1', '0p2', self.item('o2')['builds']['human_male/outfit']['build_id']))
         for slot, rec in donor['slots'].items():

@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 for _p in (HERE.parent, HERE):
@@ -98,6 +99,21 @@ class BackTo3dCase(Phase3Case):
         status, body = self.act('set:s', 'unapprove', rev=self.item()['rev'], args={'to': '3d'})
         self.assertEqual((status, body.get('stage')), (200, '3d'), body)
 
+
+class ReapproveTests(BackTo3dCase):
+    def test_back_to_3d_skips_the_derivation_before_the_lock_but_keeps_its_checks(self):
+        """User 2026-12-10: Back to 3D (explicit target) derives the set once (the answer's stage), not before the lock as well; every check
+        (rev 409, nothing to clear 400, unknown set 404, trashed 409) is the same."""
+        self.aligned_set()
+        rev = self.item()['rev']
+        self.assertEqual(self.act('set:s', 'unapprove', rev=rev - 1, args={'to': '3d'})[0], 409)       # a stale rev under the lock
+        with mock.patch.object(catalog, 'derive_one', wraps=catalog.derive_one) as derive:
+            status, body = self.act('set:s', 'unapprove', rev=rev, args={'to': '3d'})
+        self.assertEqual((status, body.get('stage'), body['rev']), (200, '3d', rev + 1), body)
+        self.assertEqual(derive.call_count, 1)                                                          # (it was two)
+        self.assertEqual(self.act('set:s', 'unapprove', rev=rev + 1, args={'to': '3d'})[0], 400)       # nothing left to clear
+        self.assertEqual(self.act('set:nope', 'unapprove', rev=0, args={'to': '3d'})[0], 404)
+        self.assertEqual(self.act('set:s', 'unapprove', rev=None, args={'to': '3d'})[0], 400)
 
 class ReapproveTests(BackTo3dCase):
     def test_no_change_queues_nothing_and_keeps_builds_and_choices(self):

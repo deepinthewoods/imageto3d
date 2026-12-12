@@ -1,7 +1,8 @@
 """The layer builder as a tool (pipeline v2, phase 2): per-module API, fingerprint, validated atomic publish, CLI.
 
     python tools/layers/build.py module <module_dir> --lod 0p2 [--out DIR] [--cpu] [--force] [--expect-source-sha256 HEX] [--mirror left:1.0]
-                                                                [--arm-align hand]
+                                                                [--arm-align hand] [--stitch weld|strip|socket|garment]
+                                                                [--stitch-pack]
     python tools/layers/build.py bare <race> [--out DIR] [--cpu] [--force]
     python tools/layers/build.py parity <ref_dir> <ref_set> <new_dir> [--lod 0p2] [--json FILE]
 
@@ -57,6 +58,27 @@ the unit's normal build: the option is part of the fingerprint ('arm_align=hand'
 '<lod>__hand-<fp[:12]>', the pointer `current_<lod>__hand.json` and the failure file `last_failure__hand.json` (`variant_tag`, `pointer_name`,
 `failure_name`); `current_<lod>.json` and `last_failure.json` are never touched by it. build.json records `arm_align: 'hand'` (absent on every
 other build) and `metrics.arm_fit.mode: 'hand'`. Not with a Mirror choice and not for another kind (a failed result, nothing written).
+
+STITCH (user 2026-12-11; README "Stitch methods"): `--stitch weld | strip | socket | garment` (build_module `stitch`) picks how the LIMB pieces
+(the gloves / boots of a right_gauntlet_boot module, an outfit's shoes) end at their joint; `weld` (the default, also None) is the build as it has
+always been. Another method is part of the fingerprint ('stitch=strip'; nothing is added for weld, so a default build keeps its fingerprint) and is
+recorded as build.json `stitch` and `metrics.stitch` ({slot: {method, constants, counts}}); absent on a welded build. A 'garment' build also
+writes the limb under each piece (<slot>_under.glb / .json): recorded as build.json `under` = {slot: {glb, json, faces, size, sha256}}
+(not slots of the contract; absent on every other build). Phase 1: for scratch builds
+(`--out`); the pointer and build id are the unit's normal ones, so do not publish one into a unit's own layers folder. Not for body_armor.
+
+STITCH PACK (user 2026-12-11: "just do all of them and have them selectable quickly in the web app"; README "Stitch pack"): `--stitch-pack`
+(build_module `stitch_pack`) builds, BESIDE the unit's normal build and never in place of it, ONE extra build that holds only the unit's LIMB
+pieces, once per non-weld method (PACK_METHODS), from one shared run of the layer code (`pack_layers`). Its tag is '<lod>__stitch': build id
+'<lod>__stitch-<fp[:12]>', pointer `current_<lod>__stitch.json`, failure file `last_failure__stitch.json`; the unit's own pointer and failure
+file are never touched. Its fingerprint is `stitch_pack_fingerprint(the unit's normal fingerprint)`, so a pack is stale exactly when the
+unit's normal build is. Its slots have the layer code's own pack names '<slot>__<method>' (`pack_key`; files <slot>__<method>.glb /
+.json), and the limb under a garment-only piece '<slot>__garment_under' (no morph target). build.json says `stitch_pack: true`, `methods`, `slots` (glb, json, faces,
+size, sha256 as in every build), `metrics.stitch` ({pack slot: {method, ...}}), `metrics.skipped` ({pack slot: why}) and `metrics.pack`
+(seconds per method, what the shared run reused); it has NO `contract` / `required` / `optional` (`validate_pack` is its contract: only
+pack slots of the kind's limb pieces, at least one). A method that fails for a piece is skipped (the others are still published); a pack
+with no piece at all is a failed build. With the unit's Mirror choice (`--mirror`, part of the normal fingerprint) as for the normal
+build; never with `--arm-align` (the arm fit does not change a shoe) or `--stitch`. Not for body_armor.
 
 RADIAL MORPHS (user 2026-12-05; limb_morphs.py): the gloves of a right_gauntlet_boot build (lower_arm.*, lower_arm_handfit.*) have one more morph
 target 'glove_size' (slimmer across the arm's bones, never shorter) and its boots (lower_leg.*, lower_leg_footfit.*) 'boot_top' (the shaft above the
@@ -158,7 +180,17 @@ ATTEMPT_MAX_S = 24 * 3600.0                                         # ... and on
 LOCK_TIMEOUT_S = 300.0
 SOURCE_CHANGED = 'source changed: the LOD GLB is not the one the 3D approval pinned (send the set back to 3D)'
 ARM_ALIGN = ('hand',)                                               # the optional variants of an outfit unit's arm fit (layers.ARM_ALIGN; see ARM ALIGN in the module doc)
+STITCH_METHODS = ('weld', 'strip', 'socket', 'garment')             # layers.STITCH_METHODS: how the limb pieces end at their joint (see STITCH in the module doc)
+STITCH_KINDS = ('right_gauntlet_boot', 'outfit')                    # the kinds with limb pieces (layers.STITCH_LIMBS)
 VARIANT_SEP = '__'                                                  # '<lod>__<variant>': the tag of a variant build (its pointer, build id, attempt folder, failure file)
+STITCH_PACK = 'stitch'                                              # the variant name of a unit's stitch pack (tag '<lod>__stitch'; STITCH PACK in the module doc)
+PACK_METHODS = STITCH_METHODS[1:]                                   # the methods a pack holds: every one but weld (the unit's normal build)
+PACK_SEP = '__'                                                     # '<slot>__<method>': a pack's slot name (layers.PACK_SEP)
+PACK_UNDER = '_under'                                               # '<slot>__garment_under': the limb under a garment-only piece (layers.UNDER_SUFFIX)
+PACK_LIMBS = {'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r', 'lower_leg.l', 'lower_leg.r', 'lower_arm_handfit.r', 'lower_arm_handfit.l',
+                                      'lower_leg_footfit.r', 'lower_leg_footfit.l'),
+              'outfit': ('lower_leg.l', 'lower_leg.r', 'foot.l', 'foot.r')}        # the limb pieces of each kind (layers.stitch_of)
+PACK_SLOT_RE = re.compile(r'(?P<slot>[a-z_]+\.[lr])__(?P<method>' + '|'.join(PACK_METHODS) + ')(?P<under>_under)?')
 
 
 # ----------------------------------------------------------------------------------------------- fingerprint
@@ -217,6 +249,25 @@ def arm_align_spec(arm_align):
     raise ValueError(f'arm_align must be one of {ARM_ALIGN} (or none), got {arm_align!r}')
 
 
+def stitch_spec(stitch):
+    """None (the default method 'weld', also for None / '' / 'none') or the stitch method's name; ValueError for anything else."""
+    if stitch is None or stitch is False or stitch in ('', 'none', 'weld'):
+        return None
+    if isinstance(stitch, str) and stitch in STITCH_METHODS:
+        return stitch
+    raise ValueError(f'stitch must be one of {STITCH_METHODS}, got {stitch!r}')
+
+
+def pack_key(slot, method, under=False):
+    """The name of a stitch pack's slot: '<slot>__<method>', the limb under a garment-only piece '<slot>__<method>_under'."""
+    return f'{slot}{PACK_SEP}{method}{PACK_UNDER if under else ""}'
+
+
+def stitch_pack_fingerprint(fingerprint):
+    """The fingerprint of a unit's stitch pack: sha256 of its normal build's fingerprint + ':stitch-pack' (the app: builds.pack_fingerprint)."""
+    return hashlib.sha256(f'{fingerprint}:stitch-pack'.encode()).hexdigest()
+
+
 def variant_tag(lod, arm_align=None):
     """The tag of a module build: the LOD, or '<lod>__<variant>' for a variant build (`arm_align`). It names the pointer, the build id's first
     part, the attempt folder and the failure file, so a variant never shares any of them with the unit's normal build."""
@@ -242,11 +293,12 @@ def mirror_choice(module_dir):
     return outfit_mirror.read_choice(module_dir) if Path(module_dir).name == 'outfit' else None
 
 
-def fingerprint_module(module_dir, lod, mirror=None, code=None, arm_align=None):
+def fingerprint_module(module_dir, lod, mirror=None, code=None, arm_align=None, stitch=None):
     """sha256 over the code (CODE_DEPS), the module identity and kind, the race's game body caches, the module's fit/align.json, the LOD GLB
     (+ colours npz), reduced/manifest.json and the LOD; with a Mirror choice (`mirror` = its spec, user 2026-11-29) also that spec. Without one
     nothing is added: the fingerprint of an unmirrored unit is what it was. `code`: see `_code` (restamp.py only). `arm_align` ('hand', user
-    2026-12-10): the hand-aligned variant build's fingerprint ('arm_align=hand' is added; without it nothing is)."""
+    2026-12-10): the hand-aligned variant build's fingerprint ('arm_align=hand' is added; without it nothing is). `stitch` (user 2026-12-11): a
+    limb stitch method other than 'weld' is added ('stitch=strip'); for weld / None nothing is."""
     module_dir = Path(module_dir).resolve()
     race = module_race(module_dir)
     red = module_dir / 'reduced'
@@ -264,6 +316,9 @@ def fingerprint_module(module_dir, lod, mirror=None, code=None, arm_align=None):
     arm_align = arm_align_spec(arm_align)
     if arm_align:
         parts.append(('arm_align', arm_align))
+    stitch = stitch_spec(stitch)
+    if stitch:
+        parts.append(('stitch', stitch))
     return _combine(parts)
 
 
@@ -673,6 +728,8 @@ def validate_build(build_dir, fp=None, expect_id=None, expect=None, name=None, d
     rec = _read_json(build_dir / 'build.json')
     if not isinstance(rec, dict):
         return ['build.json missing or unreadable']
+    if rec.get('stitch_pack') is True or (expect or {}).get('stitch_pack'):      # a stitch pack: its own contract (never a unit's build)
+        return validate_pack(build_dir, rec, fp, expect_id, expect, name, digests)
     problems = []
     if rec.get('status') != 'ok':
         problems.append(f"build.json status {rec.get('status')!r}")
@@ -712,6 +769,68 @@ def validate_build(build_dir, fp=None, expect_id=None, expect=None, name=None, d
                 problems.append(f'slot {k}: glb {bad_digest}')
                 continue
         bad, info = check_glb(g, need_morph=kind != 'bare')
+        if bad:
+            problems.append(f'slot {k}: glb {"; ".join(bad)}')
+        elif info['faces'] != entry.get('faces'):
+            problems.append(f"slot {k}: glb has {info['faces']} faces, build.json says {entry.get('faces')}")
+    return problems
+
+
+def validate_pack(build_dir, rec, fp=None, expect_id=None, expect=None, name=None, digests=True):
+    """`validate_build` for a stitch pack (STITCH PACK in the module doc): build.json ok and `stitch_pack: true` (matching `fp` / `expect_id`
+    / every key of `expect`; a pack is never valid where a unit's build is expected: `expect` without `stitch_pack`), a kind with limb pieces,
+    at least one slot, every slot a pack slot of that kind's limb pieces ('<slot>__<method>', '<slot>__garment_under' only beside its piece)
+    naming its own files in this folder, each GLB with the recorded size / sha256, parsed whole, with the morph target 'fill' (not asked of
+    an under-limb) and the recorded faces, and its JSON."""
+    build_dir = Path(build_dir)
+    name = name or build_dir.name
+    problems = []
+    if rec.get('status') != 'ok':
+        problems.append(f"build.json status {rec.get('status')!r}")
+    if rec.get('stitch_pack') is not True:
+        problems.append('build.json is not a stitch pack')
+    elif expect is not None and not expect.get('stitch_pack'):
+        problems.append('build.json is a stitch pack, not a unit build')
+    if expect_id is not None and rec.get('build_id') != expect_id:
+        problems.append(f"build.json build_id {rec.get('build_id')!r} != {expect_id!r}")
+    if fp is not None and rec.get('fingerprint') != fp:
+        problems.append('build.json fingerprint differs')
+    for key, value in (expect or {}).items():
+        if rec.get(key) != value:
+            problems.append(f'build.json {key} {rec.get(key)!r} != {value!r}')
+    kind = rec.get('kind')
+    slots = rec.get('slots')
+    if kind not in PACK_LIMBS:
+        problems.append(f'a stitch pack of kind {kind!r}')
+        return problems
+    if not isinstance(slots, dict) or not slots:
+        problems.append('a stitch pack without a slot')
+        return problems
+    for k in sorted(map(str, slots)):
+        hit = PACK_SLOT_RE.fullmatch(k)
+        if not hit or hit['slot'] not in PACK_LIMBS[kind]:
+            problems.append(f'slot {k}: not a pack slot of {kind}')
+            continue
+        if hit['under'] and pack_key(hit['slot'], hit['method']) not in slots:
+            problems.append(f'slot {k}: an under-limb without its piece')
+            continue
+        entry = slots[k] if isinstance(slots[k], dict) else {}
+        if entry.get('glb') != f'{name}/{k}.glb':
+            problems.append(f"slot {k}: glb path {entry.get('glb')!r} is not this build's own {name}/{k}.glb")
+            continue
+        g, j = build_dir / f'{k}.glb', build_dir / f'{k}.json'
+        if g.is_symlink() or j.is_symlink():
+            problems.append(f'slot {k}: glb/json is a link')
+            continue
+        if not g.is_file() or not j.is_file() or not isinstance(_read_json(j), dict):
+            problems.append(f'slot {k}: glb/json missing or unreadable')
+            continue
+        if digests:
+            bad_digest = slot_digest_problem(g, entry)
+            if bad_digest:
+                problems.append(f'slot {k}: glb {bad_digest}')
+                continue
+        bad, info = check_glb(g, need_morph=not hit['under'])
         if bad:
             problems.append(f'slot {k}: glb {"; ".join(bad)}')
         elif info['faces'] != entry.get('faces'):
@@ -803,9 +922,10 @@ def _race_problem(race):
 class _Job:
     """What one build is: tag ('0p2' | 'bare'), lod, race, kind, fingerprint and the way to recompute it, and how to run the layer code."""
 
-    def __init__(self, tag, lod, race, kind, module_path, fp, fp_fn, gpu, force, run, source_ok=None, arm_align=None):
+    def __init__(self, tag, lod, race, kind, module_path, fp, fp_fn, gpu, force, run, source_ok=None, arm_align=None, pack=False):
         self.tag, self.lod, self.race, self.kind, self.module_path = tag, lod, race, kind, module_path
         self.arm_align = arm_align                                   # None, or the variant ('hand'): `tag` is then '<lod>__hand'
+        self.pack = pack                                             # True: the unit's stitch pack (`tag` '<lod>__stitch'; its own record and contract)
         self.fp, self.fp_fn, self.gpu, self.force, self.run = fp, fp_fn, gpu, force, run
         self.source_ok = source_ok                                   # None, or () -> bool: the pinned source GLB is still the one asked for
         self.base_id = f'{tag}-{fp[:12]}'
@@ -813,7 +933,8 @@ class _Job:
 
     def expect(self):
         """What build.json of a build of this job must say (validate_build `expect`)."""
-        return {'kind': self.kind, 'race': self.race, 'module': self.module_path, 'lod': self.lod} | ({'arm_align': self.arm_align} if self.arm_align else {})
+        return {'kind': self.kind, 'race': self.race, 'module': self.module_path, 'lod': self.lod} | ({'arm_align': self.arm_align} if self.arm_align else {}) \
+            | ({'stitch_pack': True} if self.pack else {})
 
 
 def _pointer(out_root, tag):
@@ -859,6 +980,8 @@ def _fail_early(out_root, module_path, lod, message, tag, write=True):
 def _record(res, build_id, job, seconds, gpu_used, folder):
     """The build record (build.json = the pointer). Every slot carries the `size` and `sha256` of its GLB in `folder` (the attempt, before its
     rename): the publication is bound to those exact bytes (phase 3 re-check R3)."""
+    if job.pack:
+        return _pack_record(res, build_id, job, seconds, gpu_used, folder)
     slots = {}
     for k, st in sorted(res['slots'].items()):
         glb = Path(folder) / f'{k}.glb'
@@ -911,6 +1034,8 @@ def _record(res, build_id, job, seconds, gpu_used, folder):
         metrics['shoes'] = res['shoes']
     if res.get('hands'):                                             # an outfit's hand joins (user 2026-12-03): active, the default join (layers.pick_hands), evidence, pieces
         metrics['hands'] = res['hands']
+    if isinstance(res.get('skinfill'), dict):                        # an outfit built with the skin bridge (user 2026-12-10; layers.skin_bridge): {slot: bool},
+        metrics['skinfill'] = res['skinfill']                        # always there (even empty); the app's catalog.skin_filled reads it
     if res.get('arm_fit'):                                           # an outfit's arm fit (geodiv.fit_outfit_arms): per side angles, stretches, hand offsets
         metrics['arm_fit'] = res['arm_fit']
     if res.get('yaw_fix'):                                           # a body armour / outfit module's yaw fix (layers.yaw_fix, user 2026-12-06): applied, turn, symmetry before / after
@@ -921,14 +1046,154 @@ def _record(res, build_id, job, seconds, gpu_used, folder):
         extra['mirror'] = mirror_spec(res['mirror'])
     if job.arm_align:                                                # the hand-aligned variant (user 2026-12-10): absent on every other build
         extra['arm_align'] = job.arm_align
+    if res.get('stitch'):                                            # the limb pieces' stitch method (user 2026-12-11): absent on a welded build
+        extra['stitch'] = res['stitch']
+        metrics['stitch'] = {k: st['stitch'] for k, st in sorted(res['slots'].items()) if isinstance(st.get('stitch'), dict)}
+        under = {}                                                   # a 'garment' build's under-limbs (<slot>_under.*): bound to their bytes like a slot
+        for k, st in sorted(res['slots'].items()):
+            stem = _under_stem(st)
+            if stem and (Path(folder) / f'{stem}.glb').is_file():
+                glb = Path(folder) / f'{stem}.glb'
+                note = _read_json(Path(folder) / f'{stem}.json')
+                under[k] = {'glb': f'{build_id}/{stem}.glb', 'json': f'{build_id}/{stem}.json', 'faces': int((note or {}).get('faces') or 0),
+                            'size': glb.stat().st_size, 'sha256': _sha256(glb)}
+        if under:
+            extra['under'] = under
     return extra | {'build_id': build_id, 'fingerprint': job.fp, 'lod': job.lod, 'status': 'ok', 'time': _now(), 'seconds': seconds, 'slots': slots,
             'contract': CONTRACT, 'required': list(res['expected']), 'optional': optional, 'warnings': warnings, 'metrics': metrics, 'gpu': gpu_used,
             'module': job.module_path, 'race': res['race'], 'set': res['set'], 'kind': res['module'], 'peak_rss_mb': _peak_mb()}
 
 
+def _pack_record(res, build_id, job, seconds, gpu_used, folder):
+    """`_record` for a stitch pack (STITCH PACK in the module doc): no contract / required / optional lists; `stitch_pack: true`."""
+    slots = {}
+    for k, st in sorted(res['slots'].items()):
+        glb = Path(folder) / f'{k}.glb'
+        slots[k] = {'glb': f'{build_id}/{k}.glb', 'json': f'{build_id}/{k}.json', 'faces': st['faces'], 'size': glb.stat().st_size,
+                    'sha256': _sha256(glb)}
+    warnings = [f'{k}: {w}' for k, st in sorted(res['slots'].items()) for w in st.get('warnings', [])] + [str(w) for w in res.get('warnings') or []]
+    wc = {k: st['wall_crossings_left'] for k, st in sorted(res['slots'].items()) if st.get('wall_crossings_left') is not None}
+    flat = [x for v in wc.values() for x in v]
+    metrics = {'wall_crossings_left': max(flat) if flat else None, 'wall_crossings_left_by_slot': wc,
+               'boundary_edges': {k: st['boundary_edges'] for k, st in sorted(res['slots'].items()) if 'boundary_edges' in st},
+               'skipped': dict(res['skipped']),
+               'stitch': {k: {'method': st['method']} | (st['stitch'] if isinstance(st.get('stitch'), dict) else {})
+                          for k, st in sorted(res['slots'].items()) if not st.get('under_of')},
+               'pack': dict(res.get('pack') or {})}
+    extra = {}
+    if res.get('mirror_spec'):                                       # the unit's Mirror choice (part of the fingerprint; the shoes do not depend on it),
+        extra['mirror'] = res['mirror_spec']                         # recorded as on the unit's normal build
+    return extra | {'build_id': build_id, 'fingerprint': job.fp, 'lod': job.lod, 'status': 'ok', 'time': _now(), 'seconds': seconds, 'slots': slots,
+            'stitch_pack': True, 'methods': list(res['methods']), 'warnings': warnings, 'metrics': metrics, 'gpu': gpu_used,
+            'module': job.module_path, 'race': res['race'], 'set': res['set'], 'kind': res['module'], 'peak_rss_mb': _peak_mb()}
+
+
+def _check_pack(res, job):
+    """Raise unless the pack run gave at least one limb piece, only pack slots of this kind, and every under-limb beside its piece."""
+    problems = []
+    if res.get('module') != job.kind:
+        problems.append(f"result is for {res.get('module')!r}, not {job.kind!r}")
+    for k in sorted(res['slots']):
+        hit = PACK_SLOT_RE.fullmatch(k)
+        if not hit or hit['slot'] not in PACK_LIMBS.get(job.kind, ()):
+            problems.append(f'slot {k} is not a pack slot of {job.kind}')
+        elif hit['under'] and pack_key(hit['slot'], hit['method']) not in res['slots']:
+            problems.append(f'under-limb {k} without its piece')
+    if not res['slots']:
+        why = '; '.join(f'{k}: {v}' for k, v in sorted(res['skipped'].items())[:6])
+        problems.append('no limb piece was built with any stitch method' + (f' ({why})' if why else ' (the module has no limb piece)'))
+    if problems:
+        raise RuntimeError('build check failed: ' + '; '.join(problems))
+
+
+def _pack_rename(folder, old, new, changes):
+    """Give the files of the layer `old` in an attempt folder the pack slot name `new` (GLB, JSON with `changes`, the check scenes): only the
+    per-method fallback of `pack_layers` needs it (the shared run writes the pack names itself)."""
+    folder = Path(folder)
+    os.replace(folder / f'{old}.glb', folder / f'{new}.glb')
+    note = _read_json(folder / f'{old}.json')
+    (folder / f'{old}.json').unlink()
+    note = (note if isinstance(note, dict) else {}) | {'slot': new, 'glb': f'{new}.glb'} | changes
+    (folder / f'{new}.json').write_text(json.dumps(note, default=float, indent=1), encoding='utf-8')
+    for tag in ('a0', 'a100'):
+        scene = folder / 'scenes' / f'{old}__{tag}.npz'
+        if scene.is_file():
+            os.replace(scene, folder / 'scenes' / f'{new}__{tag}.npz')
+
+
+def _under_stem(st):
+    """The file stem of the under-limb of a built slot (`st` = its metrics; `under` is the stem in a pack, the notes {slot: stem} otherwise), or None."""
+    under = st.get('under') if isinstance(st, dict) else None
+    under = under.get('slot') if isinstance(under, dict) else under
+    return under if isinstance(under, str) and under else None
+
+
+def pack_layers(module_dir, lod, attempt, mirror=None):
+    """The layer code's part of a stitch pack: the limb pieces of `module_dir` at `lod` with every method of PACK_METHODS, written to
+    `attempt` under their pack slot names. ONE function so that the way they are computed can change without the publication changing:
+    with a layer code that has the shared run (`layers.module_layers(stitch=(methods...))`, layers.PACK_SEP) that one call (the files
+    are written under the pack names: nothing is renamed); with an older one a run per method in a folder of its own (the same pieces,
+    about three times the time), renamed. `mirror` (the unit's Mirror choice) is passed on; the shoes do not depend on it.
+    Returns {race, set, module, lod, methods, slots {pack slot: metrics + method (+ under_of for an under-limb)}, skipped {pack slot: why},
+    warnings, pack {shared, seconds, memo, limbs}}."""
+    import layers
+    kw = {'mirror': mirror} if mirror else {}
+    attempt = Path(attempt)
+    out = {'methods': list(PACK_METHODS), 'slots': {}, 'skipped': {}, 'warnings': [], 'pack': {'shared': hasattr(layers, 'PACK_SEP'), 'seconds': {}}}
+
+    def take(method, slot, st, under):
+        key = pack_key(slot, method)
+        out['slots'][key] = {k: v for k, v in st.items() if k not in ('file', 'under')} | {'method': method}
+        if under:
+            note = _read_json(attempt / f'{under}.json') or {}
+            out['slots'][under] = {'faces': int(note.get('faces') or 0), 'method': method, 'under_of': key}
+
+    if out['pack']['shared']:
+        res = layers.module_layers(module_dir, lod, attempt, **kw, stitch=PACK_METHODS)
+        pk = res['stitch_pack']
+        for method in PACK_METHODS:
+            for slot, st in sorted(pk['slots'].get(method, {}).items()):
+                if st.get('file') != pack_key(slot, method) or _under_stem(st) not in (None, pack_key(slot, method, under=True)):
+                    raise RuntimeError(f"the layer code named {slot} / {method} {st.get('file')!r} (under {st.get('under')!r}), not {pack_key(slot, method)!r}")
+                take(method, slot, st, _under_stem(st))
+            for slot, why in sorted(pk['skipped'].get(method, {}).items()):
+                out['skipped'][pack_key(slot, method)] = str(why)
+        out['pack'] |= {'seconds': dict(pk.get('seconds') or {}), 'memo': pk.get('memo'), 'limbs': list(pk.get('limbs') or [])}
+    else:
+        res = None
+        for method in PACK_METHODS:
+            sub = attempt / f'.m-{method}'
+            t0 = time.monotonic()
+            res = layers.module_layers(module_dir, lod, sub, **kw, stitch=method)
+            (attempt / 'scenes').mkdir(parents=True, exist_ok=True)
+            for slot in sorted(k for k in res['slots'] if k in PACK_LIMBS.get(res['module'], ())):
+                st = res['slots'][slot]
+                moves = [(slot, pack_key(slot, method), {'pack_slot': slot})]
+                under = _under_stem(st)
+                if under and (sub / f'{under}.glb').is_file():
+                    moves[0][2]['under'] = pack_key(slot, method, under=True)
+                    moves.append((under, pack_key(slot, method, under=True), {'pack_slot': slot}))
+                for old, new, changes in moves:
+                    for f in (f'{old}.glb', f'{old}.json', f'scenes/{old}__a0.npz', f'scenes/{old}__a100.npz'):
+                        if (sub / f).is_file():
+                            os.replace(sub / f, attempt / f)
+                    _pack_rename(attempt, old, new, changes)
+                take(method, slot, st, moves[1][1] if len(moves) > 1 else None)
+            for slot, why in sorted(res['skipped'].items()):
+                if slot in PACK_LIMBS.get(res['module'], ()):
+                    out['skipped'][pack_key(slot, method)] = str(why)
+            shutil.rmtree(sub, ignore_errors=True)
+            out['pack']['seconds'][method] = round(time.monotonic() - t0, 1)
+    out['warnings'] = [str(w) for w in res.get('warnings') or []]
+    out |= {k: res[k] for k in ('race', 'set', 'module', 'lod')}
+    return out
+
+
 def _check_result(res, job):
     """Raise unless the layer code built every REQUIRED slot of this module kind (a slot without garment is a failure, not a skip). OPTIONAL
     slots (an outfit's shoes) may be skipped, but only as a whole left / right pair."""
+    if job.pack:
+        return _check_pack(res, job)
     problems = []
     if res.get('module') != job.kind:
         problems.append(f"result is for {res.get('module')!r}, not {job.kind!r}")
@@ -1115,7 +1380,8 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_source_sha256=None, mirror=None, arm_align=None):
+def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_source_sha256=None, mirror=None, arm_align=None, stitch=None,
+                 stitch_pack=False):
     """Build every layer slot of one generated module (models/<set>/<job>/<race>/<module>) at reduction level `lod` ('0p4' | '0p2' | '0p1').
     out_root defaults to <module_dir>/layers. `force` builds even when a valid build with this fingerprint is published (the old one is never touched;
     the new build gets a '-r<n>' id). Returns the build record (the pointer's content) with status 'ok' (built now), 'current' (the same fingerprint was
@@ -1125,12 +1391,22 @@ def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_s
     `mirror`: the unit's Mirror choice ('left:1.0' / a choice dict; None or 'none' = unmirrored, exactly as before), outfit modules only.
     `arm_align`: 'hand' = the hand-aligned variant of an unmirrored outfit unit (user 2026-12-10; ARM ALIGN in the module doc): a build of its
     own with the pointer current_<lod>__hand.json; None / 'none' = the unit's normal build, exactly as before.
-    ValueError for a bad lod, a bad digest, a bad mirror spec, a bad arm_align or a module dir that does not exist."""
+    `stitch`: the limb pieces' stitch method (user 2026-12-11; STITCH in the module doc): 'strip' | 'socket' | 'garment'; None / 'weld' = the
+    build exactly as before. Not for body_armor (a failed result, nothing written).
+    `stitch_pack` (user 2026-12-11; STITCH PACK in the module doc): True = build the unit's stitch pack instead (the limb pieces with every
+    non-weld method, pointer current_<lod>__stitch.json); False = exactly as before. Not with `arm_align` or `stitch` (ValueError), not
+    for body_armor (a failed result, nothing written).
+    ValueError for a bad lod, a bad digest, a bad mirror spec, a bad arm_align, a bad stitch or a module dir that does not exist."""
     if lod not in LODS:
         raise ValueError(f'lod must be one of {LODS}, got {lod!r}')
     mirror = mirror_spec(mirror)
     arm_align = arm_align_spec(arm_align)
+    stitch = stitch_spec(stitch)
     tag = variant_tag(lod, arm_align)
+    if stitch_pack:
+        if arm_align or stitch:
+            raise ValueError('a stitch pack is built without arm_align and without stitch (it holds every method)')
+        tag = f'{lod}{VARIANT_SEP}{STITCH_PACK}'
     if expect_source_sha256 is not None and not (isinstance(expect_source_sha256, str) and SHA256_RE.fullmatch(expect_source_sha256)):
         raise ValueError('expect_source_sha256 must be 64 lowercase hex digits')
     module_dir = Path(module_dir).resolve()
@@ -1147,6 +1423,8 @@ def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_s
         return _fail_early(out_root, mp_, lod, f'arm_align is for outfit modules only, not {kind!r}', tag, write=False)
     if arm_align and mirror:
         return _fail_early(out_root, mp_, lod, 'arm_align is for unmirrored units only (a mirrored unit has its Mirror hand join)', tag, write=False)
+    if (stitch or stitch_pack) and kind not in STITCH_KINDS:
+        return _fail_early(out_root, mp_, lod, f'stitch is for modules with limb pieces only ({", ".join(STITCH_KINDS)}), not {kind!r}', tag, write=False)
     missing = [str(module_dir / x) for x in (f'reduced/lod_error_{lod}.glb', 'reduced/manifest.json', 'fit/align.json') if not (module_dir / x).is_file()]
     if missing:
         return _fail_early(out_root, mp_, lod, 'missing input: ' + ', '.join(missing), tag)
@@ -1167,6 +1445,12 @@ def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_s
     fp_fn = (lambda: fingerprint_module(module_dir, lod, mirror)) if mirror else (lambda: fingerprint_module(module_dir, lod))   # (no choice: the call it was)
     if arm_align:
         fp_fn = lambda: fingerprint_module(module_dir, lod, arm_align=arm_align)   # noqa: E731
+    if stitch:                                                        # (weld: the calls above, as they were)
+        fp_kw = ({'mirror': mirror} if mirror else {}) | ({'arm_align': arm_align} if arm_align else {})
+        fp_fn = lambda: fingerprint_module(module_dir, lod, **fp_kw, stitch=stitch)   # noqa: E731
+    if stitch_pack:                                                   # the pack: the unit's normal fingerprint + 'stitch-pack'
+        unit_fp = fp_fn
+        fp_fn = lambda: stitch_pack_fingerprint(unit_fp())   # noqa: E731
     try:
         fp = fp_fn()
     except OSError as error:
@@ -1176,8 +1460,12 @@ def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_s
         import layers
         import outfit_mirror
         choice = outfit_mirror.parse(mirror)
+        if stitch_pack:
+            return pack_layers(module_dir, lod, attempt, choice) | ({'mirror_spec': mirror} if mirror else {})
         return layers.module_layers(module_dir, lod, attempt, **({'mirror': choice} if choice else {}),   # (no choice: the call is what it was)
-                                    **({'arm_align': arm_align} if arm_align else {}))
+                                    **({'arm_align': arm_align} if arm_align else {}), **({'stitch': stitch} if stitch else {}))
+    if stitch_pack:
+        return _publish(out_root, _Job(tag, lod, race, kind, mp_, fp, fp_fn, gpu, force, run, source_ok, pack=True))
     return _publish(out_root, _Job(tag, lod, race, kind, mp_, fp, fp_fn, gpu, force, run, source_ok, arm_align))
 
 
@@ -1414,6 +1702,9 @@ def _main(argv):
     a.add_argument('--expect-source-sha256', dest='expect_source_sha256')
     a.add_argument('--mirror', help='none | left[:snap[:wrist|elbow|mirrored]] | right[:snap]: the Mirror choice of an outfit unit (snap in %% of the height)')
     a.add_argument('--arm-align', dest='arm_align', help='none | hand: the hand-aligned variant build of an unmirrored outfit unit (its own pointer current_<lod>__hand.json)')
+    a.add_argument('--stitch', help='weld (default) | strip | socket | garment: the stitch method of the limb pieces (gloves, boots, shoes); for scratch builds (--out)')
+    a.add_argument('--stitch-pack', dest='stitch_pack', action='store_true',
+                   help="build the unit's stitch pack instead: its limb pieces with every non-weld method (its own pointer current_<lod>__stitch.json)")
     b = sub.add_parser('bare')
     b.add_argument('race')
     b.add_argument('--out')
@@ -1440,14 +1731,14 @@ def _main(argv):
         return _emit(res, 0 if res['status'] == 'ok' else 1)
     if args.cmd == 'module':
         out = Path(args.out) if args.out else Path(args.module_dir) / 'layers'
-        tag = args.lod + (f'{VARIANT_SEP}{args.arm_align}' if args.arm_align in ARM_ALIGN else '')
+        tag = args.lod + (f'{VARIANT_SEP}{STITCH_PACK}' if args.stitch_pack else f'{VARIANT_SEP}{args.arm_align}' if args.arm_align in ARM_ALIGN else '')
     else:
         out = Path(args.out) if args.out else BARE_ROOT / args.race
         tag = 'bare'
     try:
         if args.cmd == 'module':
             res = build_module(args.module_dir, args.lod, args.out, gpu=not args.cpu, force=args.force, expect_source_sha256=args.expect_source_sha256,
-                               mirror=args.mirror, arm_align=args.arm_align)
+                               mirror=args.mirror, arm_align=args.arm_align, stitch=args.stitch, **({'stitch_pack': True} if args.stitch_pack else {}))
         else:
             res = build_bare(args.race, args.out, gpu=not args.cpu, force=args.force)
     except ValueError as error:                                       # bad arguments (no such module dir)

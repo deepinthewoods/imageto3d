@@ -85,9 +85,11 @@ import actions  # noqa: E402
 import builds  # noqa: E402
 import catalog  # noqa: E402
 import colour_lod_lane  # noqa: E402  (the colour_lod lane: colour-guided LODs of one unit at a time)
+import decimate_lane  # noqa: E402  (Decimate: the bakes of the limb pieces, their own lane; user 2026-12-11)
 import decisions  # noqa: E402
 import guard  # noqa: E402
 import label_review_lane  # noqa: E402  (the label_review lane: one whole-set label review at a time)
+import mirror_lane  # noqa: E402  (Mirror in Aligned: the fast mirror builds, their own lane)
 import monster_lane  # noqa: E402  (phase 5: the monster_convert lane)
 import set_trash  # noqa: E402  (claimed sets in the trash stay stopped: DESIGN.md section 7)
 import settings as app_settings  # noqa: E402
@@ -112,6 +114,12 @@ PRESENCE_FILE = Path('C:/Users/niall/.claude/presence.json')
 PRESENCE_FRESH_S = 30.0
 AWAY_IDLE_S = 300.0
 INTERVAL = 3.0
+# The full reconcile (a whole catalog derivation: ~11 s of CPU with ~600 stitch packs, 2026-12-12) is NOT run on every 3 s tick of the running
+# thread any more (user 2026-12-12: the Aligned modal crawled while it ran ~70 % of the time): only once the catalog changed (a save, a finished /
+# started build: catalog._GEN) and at least RECONCILE_GAP_S after the previous one, and at least every RECONCILE_MAX_S for changes made outside
+# the app. Starting / finishing builds still happens on every tick. `tick()` called directly (tests) always reconciles.
+RECONCILE_GAP_S = 15.0
+RECONCILE_MAX_S = 60.0
 STALE_INTERVAL = 600.0
 BACKOFF = 60.0
 CREATE_TIME_TOLERANCE = 2.0
@@ -471,6 +479,8 @@ class Orchestrator:
         self.monster_ready = monster_ready
         self._claims_scanned: object = 'never'          # the database identity whose emptiness was last answered by a claim scan (R5)
         self._procs: list[subprocess.Popen] = []       # the wrappers this instance started (polled, so none is left un-reaped)
+        self._reconciled_at: float | None = None       # (_loop) monotonic time of the last reconcile, and the catalog generation it started at
+        self._reconciled_gen: int | None = None
 
     # ------------------------------------------------------------------------------------------------------- lifecycle
     def start(self) -> bool:
@@ -500,10 +510,20 @@ class Orchestrator:
         self.active = False
         self.lock.release()
 
+    def _reconcile_due(self) -> bool:
+        """(_loop) The full reconcile is due: never run yet, RECONCILE_MAX_S since the last, or the catalog changed since the last one began and
+        RECONCILE_GAP_S have passed. Marks it as begun when due."""
+        now, gen = time.monotonic(), catalog._GEN[0]
+        last = self._reconciled_at
+        due = last is None or now - last >= RECONCILE_MAX_S or (gen != self._reconciled_gen and now - last >= RECONCILE_GAP_S)
+        if due:
+            self._reconciled_at, self._reconciled_gen = now, gen
+        return due
+
     def _loop(self) -> None:
         while not self.stop_event.is_set():
             try:
-                self.tick()
+                self.tick(reconcile=self._reconcile_due())
             except Exception as exc:  # noqa: BLE001
                 self.errors.append(f'{type(exc).__name__}: {exc}')
                 self.errors = self.errors[-20:]
@@ -535,17 +555,21 @@ class Orchestrator:
         return summary
 
     # -------------------------------------------------------------------------------------------------------------- tick
-    def tick(self, now: float | None = None) -> dict:
-        """One reconcile pass: finish, reconcile, start. Returns {"finished", "started", "limit", "running"}."""
+    def tick(self, now: float | None = None, reconcile: bool = True) -> dict:
+        """One reconcile pass: finish, reconcile, start. Returns {"finished", "started", "limit", "running"}. `reconcile` False (the running
+        thread between full reconciles, RECONCILE_GAP_S): finish and start only; the monster lane's tick runs either way."""
         now = time.time() if now is None else now
         finished = 0
         for task in self.queue.tasks(state=taskqueue.ACTIVE, limit=100000):
             finished += self._check_active(task, now) in ('finished', 'lost', 'killed', 'orphaned', 'kill_failed')
-        if self.reconcile_queue:
+        if finished:
+            catalog.invalidate()                           # the reconcile below must see the builds just published (the derivation is cached)
+        if self.reconcile_queue and reconcile:
             try:
                 self.reconcile()
             except Exception as exc:  # noqa: BLE001  (one bad set must not stop the builds)
                 self.errors = (self.errors + [f'reconcile: {type(exc).__name__}: {exc}'])[-20:]
+        if self.reconcile_queue:
             try:
                 lane = monster_lane.tick(self.root)                # recovery, the unattended auto-freeze, a task per frozen generation
                 if lane['queued'] or lane.get('restored') or lane.get('recovered'):
@@ -999,6 +1023,20 @@ class Orchestrator:
                 if moved:
                     out['quarantined'].append(moved)
             return
+        if info['locked'] and info.get('mirror_parts'):
+            # Mirror in Aligned (user 2026-12-10): a wanted mirror build that is not there (its layer build was rebuilt, or it was never made)
+            # is requested in the app's own mirror lane (seconds each, one at a time; never a task of the layer queue)
+            try:
+                mirror_lane.ensure_set(self.root, info)
+            except Exception as exc:  # noqa: BLE001  (a mirror build never stops the reconcile of the set)
+                out['errors'].append(f'mirror {name}: {type(exc).__name__}: {exc}')
+        if info['locked'] and info.get('limb_parts'):
+            # Decimate (user 2026-12-11): a wanted bake of a race's limb pieces that is not there (the build they come from was rebuilt, the
+            # stitch pack was published, the decimate code changed) is requested in the app's own decimate lane (seconds each)
+            try:
+                decimate_lane.ensure_set(self.root, info)
+            except Exception as exc:  # noqa: BLE001  (a bake never stops the reconcile of the set)
+                out['errors'].append(f'decimate {name}: {type(exc).__name__}: {exc}')
         if info['locked'] and info['stage'] in ('3d', 'aligned', 'completed') and self._needs_work(info):
             with decisions.set_lock(self.root, name):
                 catalog.invalidate()
@@ -1018,8 +1056,14 @@ class Orchestrator:
         # a hand-aligned variant build that is wanted ("Align arms by hand" on for its race) and not there (a lost queue row, a damaged build)
         if any(parts[builds.HAND]['status'] in ('none', builds.DAMAGED) for parts in (info.get('build_parts') or {}).values()):
             return True
-        return any(not builds.bare_pointer(self.root, race) and (info.get('bare_builds') or {}).get(race, {}).get('status') != builds.CANCELLED
-                   for race in info['races'])
+        # ... and the stitch pack of a unit with limb pieces (user 2026-12-11: built automatically) that is not there
+        if any(part.get('pack') and part['pack']['status'] in ('none', builds.DAMAGED) for part in (info.get('limb_parts') or {}).values()):
+            return True
+        # (the bare pointer snapshot of this derivation, `info['bare_snaps']`: the same validated read as builds.bare_pointer, made once per
+        # race for all sets instead of once per set and race on every tick; what is queued is decided on a fresh derive_one under the set lock)
+        snaps = info.get('bare_snaps') or {}
+        return any(not (snaps[race][0] if race in snaps else builds.bare_pointer(self.root, race))
+                   and (info.get('bare_builds') or {}).get(race, {}).get('status') != builds.CANCELLED for race in info['races'])
 
     def _cancel_withdrawn(self, derived: dict) -> int:
         """Cancel queued tasks whose approval is gone or changed (and queued bare tasks no approved set needs)."""
@@ -1180,8 +1224,11 @@ class Orchestrator:
         argv = [sys.executable, str(POST_SELECT_PY), 'module', str(args['module_dir']), '--lod', str(args['lod']), '--out', str(Path(args['module_dir']) / 'layers')]
         if isinstance(args.get('glb_sha256'), str):
             argv += ['--expect-source-sha256', args['glb_sha256']]
-        if builds.task_variant(task):                          # the unit's hand-aligned variant build (user 2026-12-10): build.py --arm-align
-            argv += ['--arm-align', str(builds.task_variant(task))]
+        variant = builds.task_variant(task)
+        if variant == builds.PACK:                             # the unit's stitch pack (user 2026-12-11): build.py --stitch-pack
+            argv += ['--stitch-pack']
+        elif variant:                                          # the unit's hand-aligned variant build (user 2026-12-10): build.py --arm-align
+            argv += ['--arm-align', str(variant)]
         return argv
 
     def colab_argv(self, task: dict) -> list[str]:
@@ -1192,8 +1239,10 @@ class Orchestrator:
                 '--out', str(Path(args['module_dir']) / 'layers'), '--root', str(self.root)]
         if isinstance(args.get('glb_sha256'), str):
             argv += ['--expect-source-sha256', args['glb_sha256']]
-        if builds.task_variant(task):                          # the hand-aligned variant build goes to Colab like any layer build
+        if builds.variant_arm_align(builds.task_variant(task)):   # the hand-aligned variant build goes to Colab like any layer build
             argv += ['--arm-align', str(builds.task_variant(task))]
+        elif builds.task_variant(task) == builds.PACK:            # the stitch pack (user 2026-12-12: Colab too)
+            argv += ['--stitch-pack']
         return argv
 
     def _bare_current(self, race: str) -> bool:
@@ -1227,6 +1276,7 @@ class Orchestrator:
             if args.get('away_only') and present:
                 continue                                       # away-only batch rebuilds wait until the user is idle >= AWAY_IDLE_S
             where = 'local'
+            # (a stitch pack, user 2026-12-11, goes to Colab like any layer build since 2026-12-12: the client passes --stitch-pack)
             if task['lane'] == 'layers' and colab['location'] in ('colab', 'auto'):
                 if colab['location'] == 'colab' or (running >= limit and colab['ready']):
                     where = 'colab'

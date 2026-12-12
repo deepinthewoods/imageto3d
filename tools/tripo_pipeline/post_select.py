@@ -4,7 +4,7 @@
     python tools/tripo_pipeline/post_select.py <module_dir> --lod 0p4 [--force] [--expect-source-sha256 HEX]
     python tools/tripo_pipeline/post_select.py module <module_dir> --lod 0p4 --out <layers dir> [--expect-source-sha256 HEX] [--cpu] [--force]
                                                                                               [--mirror none|left[:snap[:hand_join]]|right[:snap]]
-                                                                                              [--arm-align hand]
+                                                                                              [--arm-align hand] [--stitch-pack]
 
 A conversion now ends after reduce_model.py (three labelled LODs, the cut wearable, evidence; convert_job.py, config.json `post_reduce.defer`):
 split / align / fit / winding are no longer run on every LOD. When the user approves a set in the 3D tab, the layer task of each unit runs the
@@ -779,6 +779,8 @@ def main(argv=None):
         ap.add_argument('--cpu', action='store_true', help='build.py --cpu')
         ap.add_argument('--mirror', help='build.py --mirror (default: the saved choice, <module_dir>/mirror_choice.json)')
         ap.add_argument('--arm-align', dest='arm_align', help="build.py --arm-align (hand: the unit's hand-aligned variant build, user 2026-12-10)")
+        ap.add_argument('--stitch-pack', dest='stitch_pack', action='store_true',
+                        help="build.py --stitch-pack (the unit's stitch pack: its limb pieces with every stitch method, user 2026-12-11)")
     try:
         a = ap.parse_args(argv[1:] if build else argv)
     except SystemExit as exc:
@@ -804,6 +806,8 @@ def main(argv=None):
         command += ['--mirror', mirror]
     if getattr(a, 'arm_align', None):                                 # the hand-aligned variant build (user 2026-12-10): its own pointer
         command += ['--arm-align', a.arm_align]
+    if getattr(a, 'stitch_pack', False):                              # the unit's stitch pack (user 2026-12-11): its own pointer
+        command += ['--stitch-pack']
     say(f'post-select {a.lod}: layer build from {rel(source)}' + (f' (mirror {mirror})' if mirror else ''))
     return subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL).returncode
 

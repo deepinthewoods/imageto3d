@@ -85,11 +85,17 @@ def db_path(root: Path) -> Path:
     return Path(root) / APP / DB_NAME
 
 
-def _row(row: sqlite3.Row | None) -> dict | None:
+def _row(row: sqlite3.Row | None, brief: bool = False) -> dict | None:
+    """`brief`: the row WITHOUT its `result` (not decoded, key absent): the catalog's reads never use it, and decoding the build results of
+    every task was a large part of a derivation."""
     if row is None:
         return None
     task = dict(row)
+    if brief:
+        task.pop('result', None)
     for field in JSON_FIELDS:
+        if brief and field == 'result':
+            continue
         raw = task.get(field)
         try:
             task[field] = json.loads(raw) if raw else None
@@ -149,7 +155,7 @@ class TaskQueue:
         if not self.health['ok'] and not self.health.get('corrupt'):
             self.health = {'ok': True, 'error': None, 'corrupt': False, 'since': None}
 
-    def _run(self, sql: str, params=(), *, write: bool = True, one: bool = False, many: bool = False):
+    def _run(self, sql: str, params=(), *, write: bool = True, one: bool = False, many: bool = False, brief: bool = False):
         """One statement under the module lock. Reads of a database that does not exist yet give None / []; reads of a damaged one too (the
         error goes to `health`); a failed write raises QueueError."""
         with LOCK:
@@ -158,9 +164,13 @@ class TaskQueue:
                 if conn is None:
                     return [] if many else None
                 try:
+                    if brief:      # `result` is not even read from the file (the build results of every layers task are tens of MB)
+                        columns = [r[1] for r in conn.execute('PRAGMA table_info(tasks)').fetchall() if r[1] != 'result']
+                        if columns:
+                            sql = sql.replace('SELECT *', 'SELECT ' + ', '.join(f'"{c}"' for c in columns), 1)
                     cursor = conn.execute(sql, params)
                     if many:
-                        out = [_row(r) for r in cursor.fetchall()]
+                        out = [_row(r, brief) for r in cursor.fetchall()]
                     elif one:
                         out = _row(cursor.fetchone())
                     else:
@@ -611,11 +621,14 @@ class TaskQueue:
                          ('queued', *lanes, now if now is not None else time.time(), n), write=False, many=True)
 
     def tasks(self, state: str | tuple | list | None = None, lane: str | None = None, set_name: str | None = None, unit: str | None = None,
-              since: float | None = None, limit: int = 500) -> list[dict]:
-        """Filtered tasks, newest first. `since`: only tasks updated after that time (the 24 h window of finished ones)."""
+              since: float | None = None, limit: int | None = 500, brief: bool = False) -> list[dict]:
+        """Filtered tasks, newest first. `since`: only tasks updated after that time (the 24 h window of finished ones). `limit` None: every
+        row. `brief`: rows without `result` (`_row`)."""
         where, params = self._where(state, lane, set_name, unit, since)
-        sql = 'SELECT * FROM tasks' + (' WHERE ' + ' AND '.join(where) if where else '') + ' ORDER BY id DESC LIMIT ?'
-        return self._run(sql, (*params, limit), write=False, many=True)
+        sql = 'SELECT * FROM tasks' + (' WHERE ' + ' AND '.join(where) if where else '') + ' ORDER BY id DESC'
+        if limit is not None:
+            sql, params = sql + ' LIMIT ?', [*params, limit]
+        return self._run(sql, tuple(params), write=False, many=True, brief=brief)
 
     def count(self, state: str | tuple | list | None = None, since: float | None = None, lanes: tuple | list | None = None,
               set_name: str | None = None) -> int:

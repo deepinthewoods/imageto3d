@@ -541,3 +541,43 @@ details.q-sec>summary h3{margin:0;font-size:.95rem;text-transform:uppercase;lett
 .lod-lab-table .ab-btn,.lod-lab-table .ab-on{padding:.15rem .45rem;font-size:.76rem;border-radius:5px}
 .lod-lab-table .ab-on{background:#476793;border-color:#80aaf0;color:#fff;font-weight:700}
 /* === end LOD Lab === */
+
+/* Multi-paint (user request 2026-12-11; multipaint.js): the dialog fills the whole window, no border / radius / margin; 3 x 2 painters */
+.modal.multipaint{place-items:stretch}
+.modal.multipaint .dialog{width:100vw;height:100vh;height:100dvh;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none}
+.modal.multipaint .modal-head,.modal.multipaint #actions,.modal.multipaint #info{display:none}
+.modal.multipaint #modal-body{overflow:hidden;align-items:stretch;justify-content:stretch;background:#3d3d3d}
+.mp-wrap{flex:1 1 auto;min-width:0;min-height:0;display:grid;grid-template-columns:auto minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+.mp-bar{grid-column:1 / -1;display:flex;align-items:center;gap:.5rem;padding:.15rem .4rem;background:#1a1f27;font-size:.8rem;min-height:1.7rem;white-space:nowrap;overflow:hidden}
+.mp-bar button{padding:.1rem .5rem;font-size:.78rem;border-radius:5px}
+.mp-bar button.on{background:#2f6fd0;border-color:#8fb8ff;color:#fff}
+.mp-title{overflow:hidden;text-overflow:ellipsis;max-width:30vw}
+.mp-pages,.mp-units{display:flex;gap:.2rem}
+.mp-units[hidden]{display:none}
+.mp-note{color:#bfd0e9;overflow:hidden;text-overflow:ellipsis}
+.mp-space{flex:1 1 auto}
+.mp-help{color:#9ca6b8;cursor:help}
+.mp-bar .mp-close{font-size:1.1rem;line-height:1;padding:0 .45rem}
+/* the small Approve button, top right (user 2026-12-11: no confirmation) */
+.mp-bar .mp-approve{font-weight:600}
+.mp-bar .mp-approve[hidden]{display:none}
+.mp-bar .mp-approve:disabled{opacity:.6;cursor:default}
+.mp-swatches{display:flex;flex-direction:column;align-items:center;gap:.45rem;padding:.5rem .3rem;background:#1a1f27}
+.mp-dot{width:1.15rem;height:1.15rem;min-width:0;padding:0;border-radius:50%;border:1px solid #0006;cursor:pointer}
+.mp-dot.on{box-shadow:0 0 0 2px #1a1f27,0 0 0 4px #fff}
+.mp-dot-remove{border-color:#8a93a3}
+.mp-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr));gap:1px;background:#15191d;min-width:0;min-height:0}
+.mp-cell{position:relative;overflow:hidden;background:#3d3d3d;min-width:0;min-height:0}
+.mp-cell .paint-root{z-index:0}
+.mp-label{position:absolute;left:.3rem;top:.25rem;z-index:3;pointer-events:auto;font-size:.72rem;color:#dfe6f0;background:#15191d99;border-radius:4px;padding:.05rem .35rem}
+.mp-label[hidden]{display:none}
+.mp-cell.active .mp-label{background:#2f6fd0cc;color:#fff}
+.mp-label.warn{color:#ffd48a}
+.mp-state{margin-left:.35rem;color:#9ca6b8}
+.mp-state.dirty{color:#e0b86a;font-weight:600}
+.mp-empty{position:absolute;inset:0;z-index:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.2rem;color:#8e98a8;background:#2c3038;font-size:.85rem}
+.mp-empty[hidden]{display:none}
+.mp-empty span{font-size:.75rem;color:#6f7888}
+.mp-cell .viewer-message{left:.3rem;top:1.6rem;font-size:.75rem;padding:.2rem .4rem}
+.mp-view{display:inline-flex;align-items:center;gap:.35rem;padding:.05rem .5rem;border-radius:6px;background:#243450;color:#e6eefc;white-space:nowrap}
+.mp-view b{display:inline-block;min-width:1.2rem;text-align:center;padding:0 .3rem;border-radius:4px;background:#4d7cff;color:#fff}

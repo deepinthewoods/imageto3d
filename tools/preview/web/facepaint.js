@@ -76,16 +76,30 @@ const STASH = 'paint.unsaved.';                    // localStorage key prefix of
 /**
  * `info(target)` (optional) = a promise of the target's GET /api/v2/label_edits answer: the 3D modal passes its per-dialog cache (prefetched
  * for every race, user 2026-12-02) so a switch does not wait for the server; without it the painter asks the server itself.
+ *
+ * Several painters side by side (the Multi-paint view, user request 2026-12-11; multipaint.js) use the opt-in options, all off by default:
+ * `headless` (the side panel is built but not put on the page: the owner draws its own swatches / status from `roles()`, `stats()`,
+ * `notes()` and `onDraw`), `keysActive` (false: this painter ignores the keyboard until `setKeysActive(true)`; the owner gives the keys
+ * to the painter under the mouse), `fixedPivot` (nav.js: orbit / zoom only about the pivot the owner sets), `onView` (every camera
+ * change), `onActiveRole(name)` (the user made a role active by clicking a face), `onDraw` (the panel's state was redrawn) and
+ * `onSelect` (a selection change left faces selected; Multi-paint then clears the other panes: one selection on the screen, user 2026-12-11).
+ * Fast page / unit switches of Multi-paint (user 2026-12-11), also opt-in: `backgroundSave` (load() does not wait for the save of the
+ * model it replaces: that save is started at once, with the edits as they are, and goes on behind the new model; its promise is
+ * `outgoing`, a failure stashes the edits and tells the user as always; the owner must not let `info` answer for a unit whose save is
+ * still running), `cut(target, info, ops)` (a promise of the decoded effective mesh of saved knife cuts, knife.js decodeCutMesh: the
+ * owner's cache instead of a POST /api/v2/cut_mesh per load; the mesh is shared and never modified) and `onSaveFailed(target)`.
  */
-export function createPainter(container, { onSaved = () => {}, onExit = () => {}, info: infoOf = null } = {}) {
+export function createPainter(container, { onSaved = () => {}, onExit = () => {}, info: infoOf = null, headless = false, keysActive: keysOn = true,
+  fixedPivot = false, onView = () => {}, onActiveRole = () => {}, onDraw = () => {}, onSelect = () => {},
+  backgroundSave = false, cut: cutOf = null, onSaveFailed = () => {} } = {}) {
   // ---- DOM --------------------------------------------------------------------------------------------------
-  const root = h('div', { class: 'paint-root', hidden: true });
+  const root = h('div', { class: 'paint-root' + (headless ? ' paint-headless' : ''), hidden: true });
   const canvasBox = h('div', { class: 'paint-canvas' });
   const boxRect = h('div', { class: 'paint-box', hidden: true });
   const message = h('div', { class: 'viewer-message', hidden: true });
   const panel = h('div', { class: 'paint-panel' });
   canvasBox.append(boxRect);
-  root.append(canvasBox, panel, message);
+  if (headless) root.append(canvasBox, message); else root.append(canvasBox, panel, message);
   container.append(root);
 
   const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -99,11 +113,11 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   scene.add(new THREE.HemisphereLight(0xffffff, 0x5a6070, 1.7));
   // navigation (orbit / pan / dolly / wheel / numpad, zoom to the surface under the mouse) is nav.js, shared with viewer.js; the left
   // button stays the painter's (selection)
-  const navigation = createNavigation(canvas, { fov: 40, size: () => size(), request: () => request(), leftNavigates: false,
+  const navigation = createNavigation(canvas, { fov: 40, size: () => size(), request: () => request(), leftNavigates: false, fixedPivot,
     hitTest: ray => (model ? ray.intersectObject(model.mesh, false)[0]?.point ?? null : null),
     // every orbit / pan / zoom step: only the Ortho button depends on the view (a full drawPanel() rebuilt the swatches and
     // serialised every edit for isDirty() on each mouse move, which made navigation laggy on painted LODs)
-    onChange: () => orthoBtn?.classList.toggle('on', !!nav.ortho) });
+    onChange: () => { orthoBtn?.classList.toggle('on', !!nav.ortho); onView(); } });
   const persp = navigation.persp;
   const ortho = navigation.orthoCam;
   const head = new THREE.DirectionalLight(0xffffff, 1.5);   // a light that follows the view (studio-like)
@@ -173,6 +187,8 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   let baseUpdatedAt = null;
   let loads = 0;
   let saving = null;
+  let savingModel = null;    // the model `saving` is for (with `backgroundSave` it may no longer be the shown one)
+  let outgoing = Promise.resolve(true);   // the save load() last started for the model it replaced (resolves false when it failed)
   let visible = false;
   let running = true;
   let needsRender = true;
@@ -320,6 +336,11 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   const editable = () => !!model && !model.ro && !showOriginal;
 
   function drawPanel() {
+    drawPanelNow();
+    onDraw();
+  }
+
+  function drawPanelNow() {
     if (!model) {
       swatches.replaceChildren();
       activeLine.replaceChildren();
@@ -433,8 +454,14 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       return;
     }
     const mine = ++loads;
-    await flush();
-    if (mine !== loads) return;
+    // `backgroundSave` (Multi-paint): the save of the shown model's unsaved edits is only STARTED here. save() reads what is unsaved
+    // before its first await unless another save is still running, so only then (rare: Ctrl+S just before the switch) it is waited for.
+    const busy = !!saving;
+    outgoing = flush();
+    if (!backgroundSave || busy) {
+      await outgoing;
+      if (mine !== loads) return;
+    }
     if (model) savedView = relativeView();
     disposeModel();
     undoStack = [];
@@ -462,7 +489,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     const savedOps = info.edits && !info.edits.error && !info.stale ? (info.edits.cuts?.ops || []) : [];
     if (savedOps.length) {
       try {
-        cut = decodeCutMesh(await api.cutMesh(cutBody(target, info, savedOps)), savedOps);
+        cut = cutOf ? await cutOf(target, info, savedOps) : decodeCutMesh(await api.cutMesh(cutBody(target, info, savedOps)), savedOps);
       } catch (error) {
         cutError = error.message || 'error';
       }
@@ -1101,6 +1128,7 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     fn(model.sel);
     for (let i = 0; i < model.n; i++) if (off(i)) model.sel[i] = 0;
     repaint();
+    if (model.sel.some(Boolean)) onSelect();
   }
   const selectAll = on => setSelection(sel => sel.fill(on ? 1 : 0));
   const invert = () => setSelection(sel => { for (let i = 0; i < sel.length; i++) sel[i] = sel[i] ? 0 : 1; });
@@ -1170,8 +1198,10 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     }
     if (f < 0) { selectAll(false); return; }
     const role = (showOriginal ? model.orig : model.cur)[f];
+    const picked = model.assignable.has(model.roles[role]) && active !== role;
     if (model.assignable.has(model.roles[role])) active = role;
     setSelection(sel => { sel.fill(0); sel[f] = 1; });
+    if (picked) onActiveRole(model.roles[role]);
   }
 
   function boxSelect(x0, y0, x1, y1, mode) {
@@ -1683,7 +1713,11 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
     // `cuts` is always sent (the knife ops the face numbers belong to; [] = none): the server refuses a save without it on a cut file
     const body = { id: t.itemId, race: t.race, module: t.module, lod: t.lod, job: t.job, source_sha256: m.info.source_sha256,
       face_count: m.n, base_updated_at: baseUpdatedAt, faces, marks, lips, yellow_edges, cuts };
+    // `backgroundSave`: the model may be replaced (or the page closed) while this request runs, so the edits are kept in this browser
+    // from the start; a save that worked removes them again (below), any other end leaves them for the next load of this LOD
+    if (backgroundSave) storage.set(STASH + m.key, { sha: m.info.source_sha256, faces, marks, lips, yellow_edges, cuts, at: Date.now() });
     saving = api.saveLabelEdits(body);
+    savingModel = m;
     drawPanel();
     try {
       const result = await saving;
@@ -1705,10 +1739,12 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
           : error.code === 'locked' ? 'the set is approved'
             : error.code === 'cuts' ? 'the saved edits have knife cuts this page did not load (reload the page)' : error.message;
       toast(`Labels NOT saved: ${why}. Your edits are kept in this browser and come back when this LOD is opened again.`, { ms: 12000 });
+      try { onSaveFailed(t, error); } catch (failure) { console.warn('onSaveFailed failed', failure); }
       return false;
     } finally {
       saving = null;
-      if (model === m) drawPanel();
+      savingModel = null;
+      if (model === m || (backgroundSave && model)) drawPanel();   // (a background save: the model shown now was waiting for it)
     }
   }
 
@@ -1801,13 +1837,13 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
   // ---- keys -------------------------------------------------------------------------------------------------
   /** Ctrl pressed / released while the Knife is on: the snap target switches between vertex and edge without a mouse move. */
   function onCtrl(event) {
-    if (visible && knifeOn && (event.key === 'Control' || event.key === 'Meta')) setKnifeCtrl(event.type === 'keydown');
+    if (visible && keysOn && knifeOn && (event.key === 'Control' || event.key === 'Meta')) setKnifeCtrl(event.type === 'keydown');
   }
   window.addEventListener('keydown', onCtrl, true);
   window.addEventListener('keyup', onCtrl, true);
 
   function onKey(event) {
-    if (!visible) return;
+    if (!visible || !keysOn) return;
     const t = event.target;
     if (t instanceof Element && (t.closest('select, textarea') || (t.matches('input') && t.type !== 'checkbox'))) return;
     if (document.querySelector('.confirm-overlay, .q-confirm')) return;
@@ -1869,6 +1905,46 @@ export function createPainter(container, { onSaved = () => {}, onExit = () => {}
       drag = null;
       boxRect.hidden = true;
       if (knifeOn) setKnife(false);
+    },
+    /** Give / take the keyboard (several painters on one page: only the one under the mouse reacts to keys). */
+    setKeysActive(on) { keysOn = !!on; },
+    get keysActive() { return keysOn; },
+    get loaded() { return !!model; },
+    /** The target of the model that is loaded now (load()'s argument), or null. */
+    get target() { return model?.target ?? null; },
+    /** The roles that can be painted, in the painter's order: {names, colors: {name: hex}, remove (the remove role's name | null), active}; null without a model. */
+    roles() {
+      if (!model) return null;
+      const names = model.roles.filter(name => model.assignable.has(name));
+      return { names, colors: Object.fromEntries(names.map(name => [name, model.colors[model.roles.indexOf(name)]])),
+        remove: model.removeRole >= 0 ? model.roles[model.removeRole] : null, active: roleName(active) };
+    },
+    /** Make `name` the active role (false when this model cannot be painted with it: the active role then stays). No onActiveRole call. */
+    setActiveRole(name) {
+      const i = model ? model.roles.indexOf(name) : -1;
+      if (i < 0 || !model.assignable.has(name)) return false;
+      if (active !== i) { active = i; drawPanel(); }
+      return true;
+    },
+    assign: () => assign(),
+    /** Deselect every face (no onSelect call). */
+    clearSelection: () => { if (model?.sel.some(Boolean)) selectAll(false); },
+    /** The notes of the shown model (view only, stale edits ...), what the panel's warning box says. */
+    notes: () => (model ? [...model.notes] : []),
+    /** The GET label_edits answer the shown model was built from (its `regions`: the Multi-paint region keys). */
+    get info() { return model?.info ?? null; },
+    /** The shown model's edits are being saved (not: a `backgroundSave` of the model it replaced is still running). */
+    get saving() { return !!saving && savingModel === model; },
+    /** The save load() last started for the model it replaced: a promise of true (saved, or nothing to save) / false (failed: stashed, the user was told). */
+    get outgoing() { return outgoing; },
+    get readOnly() { return !!model?.ro; },
+    /** {center: [x, y, z], radius, box: [[lo], [hi]]} of what is drawn (the painter's own "frame all": the box and the ball round it), or null. */
+    bounds() {
+      if (!model) return null;
+      const box = new THREE.Box3().setFromBufferAttribute(model.geom.attributes.position);
+      if (box.isEmpty()) return null;
+      const sphere = box.getBoundingSphere(new THREE.Sphere());
+      return { center: sphere.center.toArray(), radius: sphere.radius, box: [box.min.toArray(), box.max.toArray()] };
     },
     /** For the browser test: counts of the shown model. */
     stats() {

@@ -270,6 +270,99 @@ class BootTopTest(unittest.TestCase):
         for a in (0.0, 1.0):
             self.assertGreaterEqual((self.body.measure((V + a * D + G)[full])['d'] * 1000).min(), M.BOOT_CLEAR_MM - 0.1, (a, notes))
 
+    def test_one_edge_below_the_seam_takes_most_of_the_move(self):
+        """User 2026-12-10 ("all points above the knee joint and also ... one level of connectedness below"): a coarse tube whose rows are
+        90 mm apart. The row one edge under the whole zone takes at least BOOT_HOP of the move although the ramp alone gives it little; the
+        row under that only the ramp's share; without the hop the first row has the ramp's share too."""
+        V, F = cylinder([0, 0, 0.14], [0, 0, 0.68], 0.062, n=24, rings=7, caps=False)      # rows at -360 ... -90, 0, 90, 180 mm
+        h = np.round((V[:, 2] - 0.5) * 1000, 3)
+        whole = 8.0 + M.BOOT_CLEAR_MM
+        G, notes, _ = M.boot_top_flare(V, F, None, self.body, HIP, KNEE, KNEE)
+        mv = np.linalg.norm(G, axis=1) * 1000
+        self.assertGreaterEqual(float(mv[h == -90.0].min()), M.BOOT_HOP * whole - 0.5, notes)
+        self.assertEqual(notes['hop_vertices'], 24)
+        self.assertEqual(float(mv[h <= -180.0].max()), 0.0)             # two edges down and BOOT_BELOW_MM under the seam: nothing
+        G0, n0, _ = M.boot_top_flare(V, F, None, self.body, HIP, KNEE, KNEE, hop=0)
+        t = 1 - 90.0 / M.BOOT_BELOW_MM
+        self.assertAlmostEqual(float(np.linalg.norm(G0, axis=1)[h == -90.0].mean()) * 1000, whole * t * t * (3 - 2 * t), delta=1.0)
+        self.assertEqual(n0['hop_vertices'], 0)
+        V2 = V.copy()
+        V2[h <= -90.0, 2] -= 0.15                                       # the row one edge down is further than BOOT_HOP_MAX_MM under the seam
+        self.assertEqual(M.boot_top_flare(V2, F, None, self.body, HIP, KNEE, KNEE)[1]['hop_vertices'], 0)
+
+    def test_heights_are_measured_from_the_lowest_vertex_of_the_tilted_ring(self):
+        """The knee ring is tilted against the thigh bone (40 mm either way on an orc): with `ring_P` the whole move starts at the ring's own
+        plane all the way round, so a vertex on the low side of the ring is in the whole zone, and one as far under the bone's level on the
+        high side is not."""
+        V, F = cylinder([0, 0, 0.3], [0, 0, 0.62], 0.062, n=24, rings=33, caps=False)
+        ang = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+        ring = np.stack([0.07 * np.cos(ang), 0.07 * np.sin(ang), 0.5 + 0.03 * np.cos(ang)], 1)     # +x side 30 mm up, -x side 30 mm down
+        G, notes, above = M.boot_top_flare(V, F, None, self.body, HIP, KNEE, KNEE, ring_P=ring, hop=0)
+        mv = np.linalg.norm(G, axis=1) * 1000
+        whole = 8.0 + M.BOOT_CLEAR_MM
+        plane = (V[:, 2] - 0.5) - (0.03 / 0.07) * V[:, 0]               # the height above the ring's plane, along z
+        self.assertLess(abs(notes['seam_low_mm']), 0.5)
+        np.testing.assert_array_equal(above[np.abs(plane) > 1e-4], plane[np.abs(plane) > 1e-4] > 0)
+        self.assertAlmostEqual(float(mv[plane > 0.002].min()), whole, delta=1.0)             # above the ring's plane: all of it, low side included
+        low_side = (V[:, 0] < -0.055) & (np.abs(V[:, 2] - 0.48) < 1e-6)   # 20 mm under the bone's level, but above the ring there
+        high_side = (V[:, 0] > 0.055) & (np.abs(V[:, 2] - 0.48) < 1e-6)   # the same level on the high side: 45 mm under the ring
+        self.assertAlmostEqual(float(mv[low_side].min()), whole, delta=1.0)
+        self.assertLess(float(mv[high_side].max()), 0.8 * whole)
+        self.assertLess(np.abs(G @ UP).max(), 1e-9)                    # still straight away from the thigh bone
+
+    def test_the_faces_that_straddle_the_ramp_are_guarded_too(self):
+        """Under the seam a face goes at least its share of the way out of the body (BOOT_FACE_RAMP up), and no face is turned over at the
+        app's whole range (weight 2)."""
+        V, F = cylinder([0, 0, 0.3], [0, 0, 0.62], 0.062, n=6, rings=9, caps=False)        # 6 sides: the face centres are well inside the corners
+        G, notes, _ = M.boot_top_flare(V, F, None, self.body, HIP, KNEE, KNEE)
+        self.assertGreater(notes['face_guard']['faces'], int((V[F][:, :, 2].min(1) > 0.5).sum()))   # more than the faces wholly above the ring
+        self.assertEqual(notes['face_guard']['left'], 0, notes)
+        fz = V[F][:, :, 2].mean(1)
+        T = F[(fz > 0.5 - 0.5 * M.BOOT_BELOW_MM / 1000) & (fz < 0.5)]   # the upper half of the ramp
+        S0 = np.einsum('sj,fjd->fsd', M._FACE_B, V[T]).reshape(-1, 3)
+        S1 = np.einsum('sj,fjd->fsd', M._FACE_B, (V + G)[T]).reshape(-1, 3)
+        d0, d1 = self.body.measure(S0)['d'] * 1000, self.body.measure(S1)['d'] * 1000
+        self.assertTrue((d1 >= d0 + 0.5 * (M.BOOT_FACE_MM - d0) - 0.05).all())             # at least half of the way out there
+        for w in M.BOOT_FOLD_WEIGHTS:
+            self.assertEqual(int(M._turned(V, F, V + w * G).sum()), 0)
+        self.assertEqual((notes['folds'], 2.0 in M.BOOT_FOLD_WEIGHTS), (0, True))
+
+    def test_a_face_the_move_would_turn_over_has_its_lagging_corner_lifted(self):
+        """One vertex of the top row is out of reach (it would stay while its neighbours go 12 mm: its faces fold at weight 2): it is lifted
+        with them instead of the neighbours being held back."""
+        V, F = cylinder([0, 0, 0.3], [0, 0, 0.62], 0.062, n=48, rings=33, caps=False)
+        top = np.flatnonzero(np.isclose(V[:, 2], 0.56))[0]
+        V[top, :2] *= 0.03 / 0.062                                      # 40 mm inside: past BOOT_MAX_MM and BOOT_DEEP_MM
+        old = M.BOOT_FOLD_FIX
+        try:
+            M.BOOT_FOLD_FIX = False
+            G0, n0, _ = M.boot_top_flare(V, F, None, self.body, HIP, KNEE, KNEE)
+        finally:
+            M.BOOT_FOLD_FIX = old
+        G, notes, _ = M.boot_top_flare(V, F, None, self.body, HIP, KNEE, KNEE)
+        self.assertEqual((notes['deep'], notes['folds']), (1, 0), notes)
+        self.assertGreater(float(np.linalg.norm(G[top])), 0.004)        # the deep vertex goes with its neighbours (BOOT_DEEP_FOLLOW)
+        ring_nb = np.isclose(V[:, 2], 0.56) & (np.arange(len(V)) != top)
+        self.assertGreaterEqual(float(np.linalg.norm(G[ring_nb], axis=1).min()) * 1000, 8.0 + M.BOOT_CLEAR_MM - 1.0)   # nobody was held back
+        self.assertGreaterEqual(float(np.linalg.norm(G, axis=1).min() - np.linalg.norm(G0, axis=1).min()), -1e-9)
+
+    def test_a_cap_fan_centre_goes_with_its_rim(self):
+        V, F = self.boot()
+        n, rows = 24, 20
+        c = len(V)
+        V2 = np.vstack([V, [[0.004, 0, 0.62]]])                        # the end cap over the top row, its centre a little off the axis
+        fan = np.array([[c, (rows - 1) * n + j, (rows - 1) * n + (j + 1) % n] for j in range(n)])
+        F2 = np.vstack([F, fan])
+        skip = np.arange(len(V2)) == c
+        G, notes, _ = M.boot_top_flare(V2, F2, None, self.body, HIP, KNEE, KNEE, skip=skip)
+        rim = np.arange((rows - 1) * n, rows * n)
+        self.assertGreater(float(np.linalg.norm(G[rim], axis=1).min()), 0.008)
+        np.testing.assert_allclose(G[c], G[rim].mean(0), atol=1e-9)    # the mean move of its rim (nothing here: the rim opens evenly)
+        G3, _, _ = M.boot_top_flare(V2, F2, None, self.body, HIP, KNEE, KNEE, skip=skip, pinned=np.isin(np.arange(len(V2)), rim[:12]))
+        np.testing.assert_allclose(G3[c], G3[rim].mean(0), atol=1e-9)  # half the rim pinned: the centre follows the half that opens
+        self.assertGreater(float(np.linalg.norm(G3[c])), 0.002)
+        self.assertEqual(float(np.abs(G3[rim[:12]]).max()), 0.0)        # ... and the pinned seam vertices stay
+
     def test_a_boot_that_ends_below_the_knee_has_no_morph(self):
         V, F = cylinder([0, 0, 0.05], [0, 0, 0.45], 0.085, n=16, rings=8, caps=False)
         G, notes, _ = M.boot_top_flare(V, F, None, self.body, HIP, KNEE, KNEE)

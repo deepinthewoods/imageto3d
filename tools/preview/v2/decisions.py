@@ -61,7 +61,7 @@ def set_lock(root: Path, set_name: str) -> guard.OsLock:
 
 def defaults(set_name: str) -> dict:
     return {'schema': SCHEMA, 'set': set_name, 'rev': 0, 'dropped': {}, 'lod_approval': None, 'amount': {}, 'shoes': {}, 'hand_fit': {}, 'foot_fit': {},
-            'hands': {}, 'hand_align': {}, 'aligned_approval': None, 'history': []}
+            'hands': {}, 'hand_align': {}, 'aligned_mirror': {}, 'stitch': {}, 'decimate': {}, 'aligned_approval': None, 'history': []}
 
 
 def _is_int(value: object) -> bool:
@@ -133,6 +133,83 @@ def _hands_problem(where: str, hands: object, joins: tuple = HAND_CHOICE_JOINS) 
     return None
 
 
+MIRROR_SIDES = ('left', 'right')
+MIRROR_SNAP_MAX = 3.0                  # tools/layers/layer_mirror.py SNAP_MAX (% of the body height)
+
+
+def _mirror_problem(where: str, mirror: object, build_id: bool = False) -> str | None:
+    """`aligned_mirror` = {race: {side: 'left' | 'right', snap: 0..3}} (Mirror in Aligned of an outfit race, user 2026-12-10; an absent race =
+    not mirrored). `build_id`: the frozen form of `aligned_approval.mirror`, which also names the mirror build."""
+    if not isinstance(mirror, dict):
+        return f'{where} is not an object'
+    for race, choice in mirror.items():
+        if not isinstance(race, str):
+            return f'{where}.{race} is not a race'
+        if not isinstance(choice, dict) or choice.get('side') not in MIRROR_SIDES:
+            return f'{where}.{race} has no side (left / right)'
+        snap = choice.get('snap')
+        if isinstance(snap, bool) or not isinstance(snap, (int, float)) or not 0 <= snap <= MIRROR_SNAP_MAX:
+            return f'{where}.{race}.snap is not a number from 0 to {MIRROR_SNAP_MAX}'
+        if set(choice) - ({'side', 'snap', 'build_id'} if build_id else {'side', 'snap'}):
+            return f'{where}.{race} has unknown keys'
+        if build_id and not isinstance(choice.get('build_id'), str):
+            return f'{where}.{race} names no build'
+    return None
+
+
+STITCH_METHODS = ('strip', 'socket', 'garment')     # tools/layers/build.py STITCH_METHODS without the default 'weld' (stored as an absent race)
+DECIMATE_MIN_RATIO = 0.2                           # tools/preview/web/decimate.js MIN_RATIO
+DECIMATE_MAX_MM = 1000.0                           # the largest "Distance from joint" a choice may carry (None = the whole piece)
+
+
+def _stitch_problem(where: str, stitch: object, build_id: bool = False) -> str | None:
+    """`stitch` = {race: 'strip' | 'socket' | 'garment'} (the Stitch menu of a race's limb pieces in Aligned, user 2026-12-11; an absent race =
+    Current, the welded pieces of the unit's own build). `build_id`: the frozen form of `aligned_approval.stitch` = {race: {method,
+    build_id}}, which also names the stitch variant build the limb pieces come from."""
+    if not isinstance(stitch, dict):
+        return f'{where} is not an object'
+    for race, choice in stitch.items():
+        if not isinstance(race, str):
+            return f'{where}.{race} is not a race'
+        method = choice.get('method') if build_id and isinstance(choice, dict) else choice
+        if method not in STITCH_METHODS:
+            return f'{where}.{race} is not one of {", ".join(STITCH_METHODS)}'
+        if build_id and (set(choice) != {'method', 'build_id'} or not isinstance(choice['build_id'], str)):
+            return f'{where}.{race} names no build'
+    return None
+
+
+def decimate_choice_problem(choice: object, build_id: bool = False) -> str | None:
+    """Why `choice` is not a Decimate choice {ratio: 0.2 .. < 1, distance_mm: 0 .. 1000 | None (the whole piece), skin_only: bool} (None = it
+    is one; ratio 1 = off is stored as an absent race). `build_id`: the frozen form, which also names the baked build."""
+    if not isinstance(choice, dict) or set(choice) != ({'ratio', 'distance_mm', 'skin_only'} | ({'build_id'} if build_id else set())):
+        return 'is not {ratio, distance_mm, skin_only}'
+    ratio, dist = choice['ratio'], choice['distance_mm']
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not DECIMATE_MIN_RATIO <= ratio < 1:
+        return f'ratio {ratio!r} is not a number from {DECIMATE_MIN_RATIO} to below 1'
+    if dist is not None and (isinstance(dist, bool) or not isinstance(dist, (int, float)) or not 0 <= dist <= DECIMATE_MAX_MM):
+        return f'distance_mm {dist!r} is not a number from 0 to {DECIMATE_MAX_MM:g} (or null: the whole piece)'
+    if not isinstance(choice['skin_only'], bool):
+        return 'skin_only is not true or false'
+    if build_id and not isinstance(choice['build_id'], str):
+        return 'names no build'
+    return None
+
+
+def _decimate_problem(where: str, decimate: object, build_id: bool = False) -> str | None:
+    """`decimate` = {race: {ratio, distance_mm, skin_only}} (the Decimate bake of a race's limb pieces in Aligned, user 2026-12-11; an absent
+    race = off)."""
+    if not isinstance(decimate, dict):
+        return f'{where} is not an object'
+    for race, choice in decimate.items():
+        if not isinstance(race, str):
+            return f'{where}.{race} is not a race'
+        problem = decimate_choice_problem(choice, build_id)
+        if problem:
+            return f'{where}.{race} {problem}'
+    return None
+
+
 def _fit_problem(where: str, fit: object) -> str | None:
     """`hand_fit` / `foot_fit` = {race: bool} (the per-race Fit glove hands / Fit boot feet checkbox of an armour set in Aligned, user 2026-12-01;
     an absent race = the default: on whenever the race's build has the fitted pair, user 2026-12-02)."""
@@ -195,6 +272,7 @@ def validate(raw: object) -> str | None:
     if not _is_int(rev) or rev < 0:
         return f'invalid rev {rev!r}'
     for key, kind in (('dropped', dict), ('amount', dict), ('shoes', dict), ('hand_fit', dict), ('foot_fit', dict), ('hands', dict), ('hand_align', dict),
+                      ('aligned_mirror', dict), ('stitch', dict), ('decimate', dict),
                       ('history', list)):
         if key in raw and not isinstance(raw[key], kind):
             return f'{key} is not a {kind.__name__}'
@@ -221,6 +299,15 @@ def validate(raw: object) -> str | None:
         problem = _hands_problem('hands', raw['hands'])
         if problem:
             return problem
+    if 'aligned_mirror' in raw:
+        problem = _mirror_problem('aligned_mirror', raw['aligned_mirror'])
+        if problem:
+            return problem
+    for key, check in (('stitch', _stitch_problem), ('decimate', _decimate_problem)):       # the limb pieces' Stitch / Decimate (user 2026-12-11)
+        if key in raw:
+            problem = check(key, raw[key])
+            if problem:
+                return problem
     lod = raw.get('lod_approval')
     if lod is not None:
         problem = _units_problem('lod_approval', lod.get('units'), {'job': True, 'lod': True, 'glb_sha256': False})
@@ -253,6 +340,15 @@ def validate(raw: object) -> str | None:
             problem = _hands_problem('aligned_approval.hands', aligned['hands'], HAND_JOINS)
             if problem:
                 return problem
+        if aligned.get('mirror') is not None:
+            problem = _mirror_problem('aligned_approval.mirror', aligned['mirror'], build_id=True)
+            if problem:
+                return problem
+        for key, check in (('stitch', _stitch_problem), ('decimate', _decimate_problem)):
+            if aligned.get(key) is not None:
+                problem = check(f'aligned_approval.{key}', aligned[key], build_id=True)
+                if problem:
+                    return problem
         bare = aligned.get('bare')
         if bare is not None and (not isinstance(bare, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in bare.items())):
             return 'aligned_approval.bare is not a {race: build id} map'
@@ -725,6 +821,69 @@ def set_hand_align(root: Path, set_name: str, rev: object, race: str, on: bool) 
             chosen[race] = True
         data['hand_align'] = chosen
         data = bumped(data, 'hand_align', {'race': race, 'on': on})
+        guard.write_atomic(path_of(root, set_name), dump(data))
+        return data
+
+
+def set_aligned_mirror(root: Path, set_name: str, rev: object, race: str, choice: dict | None) -> dict:
+    """Save the Mirror in Aligned choice of an outfit race (user 2026-12-10; default none): pipeline_v2.json `aligned_mirror` = {race: {side,
+    snap}}, a race that is not mirrored is simply absent. `choice` = None or {side, snap} (already normalised). The same value writes nothing
+    (the rev stays). Returns the decisions."""
+    if choice is not None and _mirror_problem('aligned_mirror', {race: choice}):
+        raise ValueError(_mirror_problem('aligned_mirror', {race: choice}))
+    with set_lock(root, set_name):
+        guard.check_recovering(root, set_name)
+        data = load(root, set_name)
+        check_rev(data, rev)
+        if data['aligned_mirror'].get(race) == choice:
+            return data
+        chosen = {r: dict(c) for r, c in data['aligned_mirror'].items() if r != race}
+        if choice is not None:
+            chosen[race] = {'side': choice['side'], 'snap': choice['snap']}
+        data['aligned_mirror'] = chosen
+        data = bumped(data, 'aligned_mirror', {'race': race, 'side': choice['side'] if choice else None, 'snap': choice['snap'] if choice else None})
+        guard.write_atomic(path_of(root, set_name), dump(data))
+        return data
+
+
+def set_stitch(root: Path, set_name: str, rev: object, race: str, method: str | None) -> dict:
+    """Save the Stitch method of a race's limb pieces (user 2026-12-11; default Current = weld): pipeline_v2.json `stitch` = {race: 'strip' |
+    'socket' | 'garment'}, a race on Current is simply absent (`method` None). The same value writes nothing (the rev stays). Returns the
+    decisions."""
+    if method is not None and method not in STITCH_METHODS:
+        raise ValueError(f'stitch method must be one of weld, {", ".join(STITCH_METHODS)}')
+    with set_lock(root, set_name):
+        guard.check_recovering(root, set_name)
+        data = load(root, set_name)
+        check_rev(data, rev)
+        if data['stitch'].get(race) == method:
+            return data
+        chosen = {r: m for r, m in data['stitch'].items() if r != race}
+        if method is not None:
+            chosen[race] = method
+        data['stitch'] = chosen
+        data = bumped(data, 'stitch', {'race': race, 'method': method or 'weld'})
+        guard.write_atomic(path_of(root, set_name), dump(data))
+        return data
+
+
+def set_decimate(root: Path, set_name: str, rev: object, race: str, choice: dict | None) -> dict:
+    """Save the Decimate choice of a race's limb pieces (user 2026-12-11; default off): pipeline_v2.json `decimate` = {race: {ratio,
+    distance_mm, skin_only}}, a race without a bake is simply absent (`choice` None). The same value writes nothing (the rev stays). Returns
+    the decisions."""
+    if choice is not None and decimate_choice_problem(choice):
+        raise ValueError(f'decimate {decimate_choice_problem(choice)}')
+    with set_lock(root, set_name):
+        guard.check_recovering(root, set_name)
+        data = load(root, set_name)
+        check_rev(data, rev)
+        if data['decimate'].get(race) == choice:
+            return data
+        chosen = {r: dict(c) for r, c in data['decimate'].items() if r != race}
+        if choice is not None:
+            chosen[race] = {k: choice[k] for k in ('ratio', 'distance_mm', 'skin_only')}
+        data['decimate'] = chosen
+        data = bumped(data, 'decimate', {'race': race} | (dict(chosen[race]) if choice is not None else {'ratio': 1}))
         guard.write_atomic(path_of(root, set_name), dump(data))
         return data
 

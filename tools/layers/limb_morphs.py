@@ -29,18 +29,28 @@ GLOVE SIZE ('glove_size', the app's "Glove size" slider; slots lower_arm.l/.r an
 BOOT TOPS ('boot_top', the app's "Boot tops" slider; slots lower_leg.l/.r and lower_leg_footfit.r/.l of a right_gauntlet_boot build; an
   outfit's knee-join shoes lower_leg.r/.l too: BOOT_TOP_OUTFITS, on since the user's "turn it on for outfits too", 2026-12-05).
   User: "when the boots go up past the knees there'll be poke throughs of the base mesh above the knee ... give them a bit of a flare above the
-  knee". The vertices from BOOT_BELOW_MM under the knee ring upwards move (heights along the thigh bone, the rig's thigh.<s>, from the
-  ring's centre), straight away from the thigh bone's line. Each needs the smallest move that puts it BOOT_CLEAR_MM outside the game body
-  (traced from its Amount 0 and its Amount 100 place, the larger wins; at most BOOT_MAX_MM, a vertex that cannot get out by then does not
-  move, and neither does one more than BOOT_DEEP_MM inside the body: lining the leg hides, which would come out through the far side); the
-  need is smoothed over the layer (never below a vertex's own need), faces whose samples are still inside lift their corners, and the whole
-  move is multiplied by
-    - a ramp along the leg: all of it at the ring and everywhere above, smoothstep down to nothing at BOOT_BELOW_MM under the ring (user
-      2026-12-05, second request: "it should be controlling everything above the knee slice point and then even some below that a little
-      bit, maybe proportionally less"; until then the ramp was 0 AT the ring and whole 25 mm above it, so the front of a boot top, which
-      sits at the ring where the knee comes through, hardly moved);
+  knee". The vertices from BOOT_BELOW_MM under the knee seam upwards move, straight away from the thigh bone's line (the rig's thigh.<s>).
+  Heights are measured across the knee ring's OWN plane from its lowest vertex (user 2026-12-10; until then along the thigh bone from the
+  ring's centre: the ring is tilted against the bone, by 40 mm either way on an orc, so on its low side the whole zone began well above the
+  seam). Each vertex needs the smallest move that puts it BOOT_CLEAR_MM outside the game body (traced from its Amount 0 and its Amount 100
+  place, the larger wins; at most BOOT_MAX_MM, a vertex that cannot get out by then has no need of its own, and neither has one more than
+  BOOT_DEEP_MM inside the body: lining the leg hides; both go with their neighbours, BOOT_DEEP_FOLLOW); the need is smoothed over the
+  moving vertices (never below a vertex's own need) and the whole move is multiplied by
+    - a ramp along the leg: all of it at the seam and everywhere above, smoothstep down to nothing at BOOT_BELOW_MM (120) under it (user
+      2026-12-05: "everything above the knee slice point and then even some below that a little bit, maybe proportionally less"; user
+      2026-12-10: "it needs to flare out lower ... the bottom of the skin ... is still sticking out because it's at the bottom of where it
+      flares out": 60 mm from the ring's centre until then);
+    - one level of connectedness below (user 2026-12-10): a vertex ONE EDGE under the whole zone takes at least BOOT_HOP (0.75) of the move
+      however long that edge is (rows are 50-110 mm apart on a coarse boot, so the faces up to the seam hinged at the knee), unless it is
+      more than BOOT_HOP_MAX_MM under the seam;
     - a seam taper: 0 at the pinned seam vertices (the layer's own skin on the ring, the seam band, ring caps) and whole BOOT_TAPER_MM away
       ALONG THE LAYER, so a welded seam stays shut; garment that only overlaps the seam is not connected to it and moves in full.
+  Faces: every face with at least BOOT_FACE_RAMP of the move (the ones that straddle the ramp too, since 2026-12-10: they are the bottom of
+  the flare) has its samples go at least their share of the way to BOOT_FACE_MM outside the body, by lifting its corners (samples deeper
+  than BOOT_DEEP_MM as built are lining and not guarded). Folds: no face may be turned over at weight 1 or 2 (BOOT_FOLD_WEIGHTS; 2 = the
+  app's slider at 100): the lagging corners of such a face are lifted to the face's mean move (BOOT_FOLD_LIFT rounds), and only what is
+  left takes its corners' smallest move. The centres of cap fans take the mean move of their rim (until 2026-12-10 they stayed, so a lid
+  was dragged across the opening as its rim flared).
   A layer with no movable vertex ABOVE the ring has no target (a boot that ends under the knee gets no slider). The base thigh is what is
   cleared; another set's body armour over the thigh is not looked at (its own Amount moves it).
   The slot's notes carry `inside` = the inside curve (`weight_curve`, the format of layers.inside_curve) of the garment faces wholly above the
@@ -100,7 +110,14 @@ GLOVE_FACE_SCALE = 0.7       # ... the corners' shares are scaled by this per ro
 BOOT_CLEAR_MM = 4.0          # weight 1 puts every vertex above the ring this far outside the game body
 BOOT_MAX_MM = 35.0           # ... moving it at most this far (a vertex that needs more does not move)
 BOOT_DEEP_MM = 20.0          # a vertex deeper inside the body than this is hidden lining, not a boot top: it does not move
-BOOT_BELOW_MM = 60.0         # the move reaches this far BELOW the knee ring (along the thigh bone): 0 there, whole at the ring and everywhere above
+BOOT_BELOW_MM = 120.0        # the move reaches this far BELOW the knee seam (the ring's lowest vertex): 0 there, whole at the seam and everywhere above
+BOOT_HOP = 0.75              # a vertex one edge under the whole zone takes at least this share of the move (user 2026-12-10: "one level of connectedness below")
+BOOT_HOP_MAX_MM = 200.0      # ... unless it is further under the seam than this (one long triangle must not drag the ankle)
+BOOT_DEEP_FOLLOW = True      # a vertex deeper than BOOT_DEEP_MM has no need of its own but goes with its neighbours (False: it stays)
+BOOT_FOLD_FIX = True
+BOOT_FOLD_LIFT = 6           # rounds of lifting the lagging corners of a face the move turns over, before any move is taken back
+BOOT_FOLD_WEIGHTS = (1., 2.)  # the morph weights no face may be turned over at (2 = the app's slider at 100: MORPH_GAIN boot_tops)
+BOOT_FACE_RAMP = 0.05        # faces / samples with less of the move than this are not guarded
 BOOT_TAPER_MM = 30.0         # the move fades to 0 at the pinned seam vertices over this distance along the layer (a welded seam stays shut)
 BOOT_AXIS_MIN_MM = 5.0
 BOOT_SMOOTH = 6
@@ -428,10 +445,12 @@ def radial_slim(V, F, D, body, chain, pinned=None, skip=None, clear_mm=GLOVE_CLE
 # ----------------------------------------------------------------------------------------------- boot tops
 
 def boot_top_flare(V, F, D, body, hip, knee, ring_c, pinned=None, skip=None, clear_mm=BOOT_CLEAR_MM, below_mm=BOOT_BELOW_MM, max_mm=BOOT_MAX_MM,
-                   taper_mm=BOOT_TAPER_MM):
+                   taper_mm=BOOT_TAPER_MM, ring_P=None, hop=BOOT_HOP):
     """(G (n, 3), notes, above (bool per vertex)): the displacement of the flare morph of a boot layer (see the module doc). `hip`, `knee` = the
     thigh bone's joints, `ring_c` = the centre of the knee ring; D = the layer's Amount displacement or None. `pinned` (bool per vertex): seam
-    vertices that never move and that the move fades to over `taper_mm` along the layer; `skip`: vertices left where they are (cap fan centres)."""
+    vertices that never move and that the move fades to over `taper_mm` along the layer; `skip`: the centres of cap fans, which take the mean
+    move of their rim. `ring_P` = the knee ring's vertices: heights are then measured across the ring's own plane from its lowest vertex (the
+    seam itself; without it: along the thigh bone from `ring_c`). `hop`: the least share of a vertex one edge below the whole zone (0: none)."""
     t0 = time.monotonic()
     V = np.asarray(V, np.float64)
     n = len(V)
@@ -439,23 +458,48 @@ def boot_top_flare(V, F, D, body, hip, knee, ring_c, pinned=None, skip=None, cle
     skip = np.zeros(n, bool) if skip is None else np.asarray(skip, bool)
     hip, knee, ring_c = (np.asarray(x, np.float64) for x in (hip, knee, ring_c))
     u = (hip - knee) / max(float(np.linalg.norm(hip - knee)), 1e-12)
-    h = (V - ring_c) @ u                                               # height above the ring, along the thigh bone
     Rv = (V - knee) - np.outer((V - knee) @ u, u)                      # away from the bone's line
     rad = np.linalg.norm(Rv, axis=1)
     dirn = Rv / np.maximum(rad, 1e-12)[:, None]
+    # the height above the seam: across the knee ring's own plane (the ring is tilted against the thigh bone, by 40 mm either way on an orc),
+    # from the ring's LOWEST vertex, so "whole at the seam and above" holds all the way round the leg
+    nrm, low = u, 0.
+    if ring_P is not None and len(ring_P) >= 3:
+        Q = np.asarray(ring_P, np.float64) - ring_c
+        nrm = np.linalg.eigh(np.cov(Q.T))[1][:, 0]
+        if nrm @ u < 0:
+            nrm = -nrm
+        if nrm @ u < 0.5:                                              # not a ring across the leg: the bone's own axis
+            nrm = u
+        low = min(float((Q @ nrm).min()), 0.)
+    h = (V - ring_c) @ nrm                                             # height above the ring's plane
     above = h > 0
+    hr = h - low                                                       # ... and above the lowest seam vertex
     below = below_mm / 1000
-    cand = (h > -below) & ~pinned & ~skip & (rad > BOOT_AXIS_MIN_MM / 1000)        # from `below_mm` under the ring upwards
+    ramp = _smoothstep(1. + hr / below) if below > 0 else (hr > 0).astype(float)  # 0 at `below_mm` under the seam, whole at the seam and above
+    inv, nw = _weld(V)
+    movable = ~pinned & ~skip & (rad > BOOT_AXIS_MIN_MM / 1000)
+    # one level of connectedness below (user 2026-12-10): a vertex one edge under the whole zone takes at least `hop` of the move, however long
+    # that edge is (on a coarse boot the first row under the knee is 50-110 mm down: the faces up to the seam hinged at the knee)
+    hopped = np.zeros(n, bool)
+    if hop > 0:
+        A_all, _ = _adjacency(inv[F], nw, drop=_welded(skip.astype(float), inv, nw, 'max') > 0)
+        whole_w = _welded((movable & (hr >= 0)).astype(float), inv, nw, 'max') > 0
+        ring1 = ((A_all @ whole_w.astype(float)) > 0) & ~whole_w
+        hopped = ring1[inv] & movable & (hr < 0) & (hr > -BOOT_HOP_MAX_MM / 1000) & (ramp < hop)
+        ramp = np.where(hopped, hop, ramp)
+    cand = (ramp > 0) & movable                                        # from `below_mm` under the seam upwards (+ the hop)
     bases = _bases(V, D)
     deep = np.zeros(n, bool)
     if cand.any():
         for P in bases:
             deep[cand] |= body.measure(P[cand])['d'] < -BOOT_DEEP_MM / 1000
-    cand &= ~deep
+    if not BOOT_DEEP_FOLLOW:
+        cand &= ~deep
     idx = np.flatnonzero(cand)
     notes = {'vertices': int(n), 'above_ring': int(above.sum()), 'below_ring': int((cand & ~above).sum()), 'candidates': int(len(idx)),
-             'deep': int(deep.sum())}
-    if not (cand & above).any():                                       # a boot that ends under the knee has no top to flare (no slider)
+             'deep': int(deep.sum()), 'hop_vertices': int((hopped & cand).sum()), 'seam_low_mm': round(low * 1000, 1)}
+    if not (cand & ~deep & above).any():                                      # a boot that ends under the knee has no top to flare (no slider)
         notes.update({'status': 'skipped', 'reason': 'no boot vertex above the knee ring'})
         return np.zeros((n, 3)), notes, above
     clear = clear_mm / 1000
@@ -465,55 +509,102 @@ def boot_top_flare(V, F, D, body, hip, knee, ring_c, pinned=None, skip=None, cle
         ta, ra = _trace_out(body, P[idx], dirn[idx], max_mm / 1000, clear)
         need, ok = np.maximum(need, ta), ok & ra
     need[~ok] = 0.
+    need[deep[idx]] = 0.                                               # (a deep vertex has no need of its own: it goes with its neighbours)
     notes['unreachable'] = int((~ok).sum())
+    own_need = np.zeros(n, bool)                                       # the vertices that were put clear by their own trace
+    own_need[idx[ok & ~deep[idx]]] = True
     m = np.zeros(n)
     m[idx] = need
-    inv, nw = _weld(V)
-    A, deg = _adjacency(inv[F], nw, drop=_welded(skip.astype(float), inv, nw, 'max') > 0)
+    A, deg = _adjacency(inv[F], nw, drop=_welded((skip | ~cand).astype(float), inv, nw, 'min') > 0)   # the candidates' own graph
     cand_w = _welded(cand.astype(float), inv, nw, 'max') > 0
     need_w = _welded(m, inv, nw, 'max')
     mw = need_w.copy()
     has = deg > 0
-    for _ in range(BOOT_SMOOTH):                                       # smooth, never below a vertex's own need; only the candidates move
+    for _ in range(BOOT_SMOOTH):                                       # smooth over the candidates, never below a vertex's own need
         mw = np.where(cand_w, np.maximum(need_w, np.where(has, 0.5 * mw + 0.5 * (A @ mw) / np.maximum(deg, 1), mw)), 0.)
     m = np.where(cand, mw[inv], 0.)
-    ramp = _smoothstep(1. + h / below) if below > 0 else above.astype(float)      # 0 at `below_mm` under the ring, whole at the ring and above
     if pinned.any() and taper_mm > 0:                                  # ... and 0 at the seam, along the layer (garment that only overlaps the
         dist = _graph_distance(V, F, np.flatnonzero(pinned))           # seam is not connected to it and moves in full)
         tw = _smoothstep(np.where(np.isfinite(dist), dist, 1e3) / (taper_mm / 1000))
         ramp = ramp * _welded(np.where(pinned, 0., tw), inv, nw, 'min')[inv]
         notes['taper_vertices'] = int((cand & (tw < 1)).sum())
-    # faces above the ramp: every sample out of the body too
-    fidx = np.flatnonzero(cand[F].all(1) & (ramp[F].min(1) > 0.99))
+    # faces: every sample out of the body too, as far as the face's own share of the move goes (the faces that straddle the ramp as well:
+    # they are the ones at the bottom of the flare)
+    fidx = np.flatnonzero(cand[F].all(1) & (ramp[F].max(1) > BOOT_FACE_RAMP))
     rounds = left = 0
     if len(fidx):
         T = F[fidx]
-        bw = np.repeat(_FACE_B[None], len(fidx), 0)
+        sw = np.einsum('sj,fj->fs', _FACE_B, ramp[T])                 # the share at each sample
+        # (a sample deeper than BOOT_DEEP_MM as built is hidden lining, like such a vertex: not guarded)
+        base_d = [body.measure(np.einsum('sj,fjd->fsd', _FACE_B, P[T]).reshape(-1, 3))['d'].reshape(len(fidx), -1) for P in bases]
         for rounds in range(BOOT_FACE_ROUNDS + 1):
-            lack = np.zeros(len(fidx))
-            for P in bases:
+            lack = np.zeros((len(fidx), len(_FACE_B)))
+            for k, P in enumerate(bases):
                 X = P + (ramp * m)[:, None] * dirn
-                S = np.einsum('fsj,fjd->fsd', bw, X[T]).reshape(-1, 3)
+                S = np.einsum('sj,fjd->fsd', _FACE_B, X[T]).reshape(-1, 3)
                 d = body.measure(S)['d'].reshape(len(fidx), -1)
-                lack = np.maximum(lack, (BOOT_FACE_MM / 1000 - d).max(1))
+                d0 = base_d[k]                                        # a sample goes at least its share of the way out (all of it: BOOT_FACE_MM outside)
+                goal = np.where(d0 < BOOT_FACE_MM / 1000, d0 + np.minimum(sw, 1.) * (BOOT_FACE_MM / 1000 - d0), -np.inf)
+                lack = np.maximum(lack, np.where(d0 >= -BOOT_DEEP_MM / 1000, goal - d, 0.))
+            lack = np.where(sw > BOOT_FACE_RAMP, lack, 0.).max(1)
             bad = lack > 0
             left = int(bad.sum())
             if not left or rounds == BOOT_FACE_ROUNDS:
                 break
             add = np.zeros(n)
             np.maximum.at(add, T[bad].ravel(), np.repeat(lack[bad] * 1.5 + 0.5e-3, 3))
-            add = _welded(add, inv, nw, 'max')[inv]
+            add = _welded(add / np.maximum(ramp, 0.5), inv, nw, 'max')[inv]       # a corner with part of the move lifts by more of it
             m = np.where(cand, np.minimum(m + add, max_mm / 1000), 0.)
-    notes['face_guard'] = {'rounds': int(rounds), 'left': left}
+    notes['face_guard'] = {'rounds': int(rounds), 'left': left, 'faces': int(len(fidx))}
     move = ramp * m
+    # folds: no face may be turned over at weight 1 or at the app's whole range (BOOT_FOLD_WEIGHTS). A face turns over where one corner moves
+    # far and its neighbour hardly: first the corners that lag are LIFTED to the face's mean move (BOOT_FOLD_LIFT rounds; the flare gets wider
+    # there, the clearance is kept), and only what is left then takes its corners' smallest move
+    folds_first = None
+    liftable = cand & (ramp > 0)
+    lifted = np.zeros(n, bool)
+    rounds_f = (BOOT_FOLD_LIFT + FOLD_ROUNDS + 1) if BOOT_FOLD_FIX else 0
+    for it in range(rounds_f):
+        bad = np.zeros(len(F), bool)
+        for P in bases:
+            for wgt in BOOT_FOLD_WEIGHTS:
+                bad |= _turned(P, F, P + wgt * move[:, None] * dirn) & ~_turned(V, F, P)
+        bad &= ~skip[F].any(1)                                         # (fan faces follow their rim, below)
+        if folds_first is None:
+            folds_first = int(bad.sum())
+        if not bad.any() or it == rounds_f - 1:
+            break
+        T = F[bad]
+        if it < BOOT_FOLD_LIFT:
+            up = np.zeros(n)
+            np.maximum.at(up, T.ravel(), np.repeat(move[T].mean(1), 3))
+            up = np.minimum(_welded(up, inv, nw, 'max')[inv], max_mm / 1000)
+            new = np.where(liftable, np.maximum(move, up), move)
+            lifted |= new > move + 1e-9
+            move = new
+        else:
+            lowm = np.full(n, np.inf)
+            np.minimum.at(lowm, T.ravel(), np.repeat(move[T].min(1), 3))
+            move = np.minimum(move, _welded(lowm, inv, nw, 'min')[inv])
+    notes['fold_lifted'] = int(lifted.sum())
     G = move[:, None] * dirn
+    # the centres of cap fans go with their rim (the mean move of the vertices their fan faces use): the lid stays in its opening
+    if skip.any():
+        Gw = np.stack([_welded(G[:, k], inv, nw) for k in range(3)], 1)
+        Af, degf = _adjacency(inv[F], nw)
+        sk = np.flatnonzero(skip & ~pinned)
+        k_w = inv[sk]
+        G[sk] = (Af[k_w] @ Gw) / np.maximum(degf[k_w], 1)[:, None]
+        notes['fan_centres_moved'] = int((np.linalg.norm(G[sk], axis=1) > 1e-4).sum())
     folds = np.zeros(len(F), bool)
     for P in bases:
-        folds |= _turned(P, F, P + G) & ~_turned(V, F, P)
-    full = cand & (ramp > 0.99)
+        for wgt in BOOT_FOLD_WEIGHTS:
+            folds |= _turned(P, F, P + wgt * G) & ~_turned(V, F, P)
+    notes['folds_first'] = folds_first
+    full = own_need & (ramp > 0.99)
     dmin = [float(body.measure((P + G)[full])['d'].min()) * 1000 if full.any() else None for P in bases]
     d0 = body.measure(V[idx])['d'] * 1000
-    notes.update({'status': 'ok', 'clear_mm': clear_mm, 'below_mm': below_mm, 'taper_mm': taper_mm, 'moved': int((move > 1e-4).sum()),
+    notes.update({'status': 'ok', 'clear_mm': clear_mm, 'below_mm': below_mm, 'taper_mm': taper_mm, 'hop': hop, 'moved': int((move > 1e-4).sum()),
                   'moved_below_ring': int(((move > 1e-4) & ~above).sum()),
                   'move_mm_max': round(float(move.max()) * 1000, 1),
                   'move_mm_mean': round(float(move[move > 1e-4].mean()) * 1000, 1) if (move > 1e-4).any() else 0.0,
@@ -583,7 +674,7 @@ def _seam_vertices(lay, rings):
     rq = {k for R in rings for k in key(R['P'])}
     pinned = np.array([k in rq for k in key(lay.V)], bool) if rq else np.zeros(n, bool)
     prov = np.asarray(lay.prov)
-    pinned[np.unique(lay.F[np.isin(prov, ['seamband', 'cap'])])] = True
+    pinned[np.unique(lay.F[np.isin(prov, ['seamband', 'cap', 'skinfill'])])] = True
     fan = np.isin(prov, ['cap', 'endcap'])
     in_fan, in_other = np.zeros(n, bool), np.zeros(n, bool)
     in_fan[lay.F[fan].ravel()] = True
@@ -632,7 +723,7 @@ def slot_morphs(module, slot_key, lay, U1, body, gd, race, rings):
                     notes[name] = {'status': 'skipped', 'reason': f'the rig has no thigh.{side} bone' if bone is None else 'the slot has no seam ring'}
                     continue
                 ring = min(rings, key=lambda R: float(np.linalg.norm(R['c'] - bone[1])))        # the knee ring
-                G, nt, above = boot_top_flare(lay.V, lay.F, D, body, bone[0], bone[1], ring['c'], pinned, skip)
+                G, nt, above = boot_top_flare(lay.V, lay.F, D, body, bone[0], bone[1], ring['c'], pinned, skip, ring_P=ring['P'])
                 if nt['status'] == 'ok' and nt['moved']:
                     # the Boot tops auto value: the garment above the ring (its own faces: no cap fans, no backing faces), at Amount 0
                     own = (np.asarray(lay.role) != gd.SKIN) & ~np.isin(np.asarray(lay.prov), ['cap', 'endcap', 'backing', 'seamband'])

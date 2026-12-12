@@ -880,6 +880,64 @@ and sends `hand_align`. The Queue tab marks the task "hand-aligned arms". Comple
 **Tests.** `tools/layers/test_build.py` `ArmAlignTest`, `test_arm_fit_by_the_visible_hand`; `tools/preview/v2/test_phase3.py`
 `HandAlignTests`; `test_layers_colab.py` / `tools/pixal3d_colab_pipeline/test_colab_layers.py` (the option reaches Colab).
 
+## V. Mirror in Aligned (user request 2026-12-10)
+
+User: "We should be able to enable mirroring in the Aligned screen modal, ideally without a load of rebuilding... But I don't want it to make
+the other rebuilding stage take twice as long." The 3D tab's Mirror (section about the 3D modal; `outfit_mirror.py`) is an input of the layer
+build. This one mirrors the LAYERS that are already built (`tools/layers/layer_mirror.py`, `tools/layers/README.md` "Mirror in Aligned"): a few
+seconds per race, on demand, and nothing is added to the normal layer build.
+
+**The choice.** Per race of an outfit set, for an outfit unit that is NOT mirrored in 3D: None (default) / Left / Right plus a centre snap (%
+of the height, 0 to 3, step 0.1, default 1.0). `pipeline_v2.json` `aligned_mirror` = {race: {side, snap}} (a race that is not mirrored is
+absent); `POST /api/v2/aligned_mirror {id, race, side: none | left | right, snap, rev}` (`actions.set_aligned_mirror`,
+`decisions.set_aligned_mirror`; history action `aligned_mirror`). A unit mirrored in 3D has no such choice: its box says "Mirrored in 3D"
+(read-only; Back to 3D changes that one) and the POST is a 400. Not locked by the Aligned approval (like the Shoes): a Completed set stays
+Completed and shows the badge "mirror changed since approval" until it is approved again.
+
+**The mirror build.** `layers/current_<lod>[__hand]__m<side>.json` beside the layer build's pointer, build id `<lod>[__hand]__m<side>-<fp12>`,
+`aligned_mirror` = {side, snap, source_build_id, ...} in its build.json. `builds.mirror_snapshot` / `mirror_build` / `mirror_usable` /
+`mirror_outdated` / `mirror_by_id` read it with the same validation as any publication (`pointer_problem`, the identity of the unit's layer
+build). It is the mirror of ONE layer build: the one shown (the normal build, or the hand-aligned variant while "Align arms by hand" is on),
+with one side and one snap. It is not a task of the layer queue, has no stale mark and is not in `stale.json`.
+
+**The lane** (`mirror_lane.py`). One worker thread in the server process, one mirror build at a time, each a child process
+`python tools/layers/layer_mirror.py <module>/layers --lod L --side S --snap P [--source-variant hand]`. It is NOT the `layers` lane of the task
+queue, so a mirror build never waits behind a layer build (and never holds one up); the pauses and the one-at-a-time-while-present rule of the
+layer builds do not apply to it (seconds of CPU). State in memory only: `request` / `state` / `ensure_set`. A failed build is remembered for
+its exact input and not started again by itself; picking the side again retries it. Three things request a build: the POST (a side whose
+build is missing or out of date), and the orchestrator's reconcile step (`_reconcile_set` -> `mirror_lane.ensure_set`) for a wanted mirror
+build that is not there because its layer build was rebuilt, or that older mirror code made and no approval froze.
+
+**What is shown** (`catalog._unit_builds`, `_mirror_record`, `aligned_mirror_state`). `info['mirror_parts'][key]` = {source: the layer
+build's record, mirror: the mirror build's state (published | outdated | queued | building | failed | none | waiting)}. Once the mirror build
+is published, `item.builds[key]` is the source record with the mirror build's `build_id`, `slots`, `warnings` and `metrics` and
+`aligned_mirror` = {side, snap, source_build_id}; status, task and stale reason stay the layer build's (that is what Rebuild rebuilds). So the
+viewer, the Amount / auto Amount, the Shoes and Hands boxes, Mix (`/api/v2/layers`) and Completed all follow without knowing. Until then the
+unmirrored build stays shown and the box says "Mirroring...". None shows the unmirrored build at once; a side whose build exists shows it at
+once. Everything about the layer builder's own publication reads `catalog.source_record(info, key)` instead (`build_records`: rebuilds and
+the stale scan; a shoe donor's pointer). `item.aligned_mirror[race]` = {possible, in_3d, choice, shown, status, build_id, source_build_id,
+error, frozen, snap_default, snap_max, snap_step}.
+
+**Approve** sends `args.mirror` = {race: null | {side, snap}} for every race with the control (absent: the saved values) and the shown build
+ids as always. Another value than the saved one is a 409 `changed`; a side whose mirror build is not the one shown yet is a 409 (the approval
+freezes the build that is shown). The layer build's staleness checks are unchanged; under the publish locks the layer build's pointer is re-read
+(it must still be the build the mirror was made from) and then the mirror pointer (fully validated, bytes rehashed; it must be the displayed
+id, mirrored from that build with that side and snap). Frozen: `aligned_approval.units.<key>.build_id` = the mirror build,
+`aligned_approval.mirror` = {race: {side, snap, build_id}}; `ready.json` `races.<race>.mirror` = {side, snap, build_id} and the unit entry
+(`races.<race>.units.outfit`) with the mirror build's id, slot files and hashes plus `aligned_mirror` = {side, snap, source_build_id}. (The
+unit's own `mirror` key remains the 3D tab's choice.) Completed certifies the frozen build BY ID (`builds.mirror_by_id`: its folder must still
+be a valid publication mirrored from the approved layer build), so changing the saved side or snap afterwards does not end Completed.
+
+**The Aligned modal** (`aligned.js`): a **Mirror** box per race under Hands: the None / Left / Right picker, the Centre snap slider (saved on
+release) and a status line ("Saving...", "Mirroring... The unmirrored build is shown meanwhile.", "Mirrored layers shown (...)", the failure
+text); `watch()` polls while a mirror build is on its way. On a mirror build the Hands box offers no "Arm ends from" (both arm ends are the
+chosen side's). Completed shows the approved choice as text, with "changed: now ..." when the saved one differs.
+
+**Agents never set, change or approve a race's Mirror in Aligned choice on the user's behalf.**
+
+Tests: `tools/preview/v2/test_aligned_mirror.py` (the lane outside the layer queue, None / side / snap switching, failure and retry, a rebuilt
+layer build mirrored again by the reconcile step, the hand-aligned variant's own mirror build, Approve / ready.json / Completed, validation).
+
 ## N. Knife cuts in Paint (user request 2026-12-04)
 
 "Click a start and an end point and it creates edges in between, across as many faces as are in the way, with a preview of where the cut will
@@ -1084,7 +1142,9 @@ the knee slice point and then even some below that a little bit, maybe proportio
 
 - **Boot tops** (`limb_morphs.boot_top_flare`): the target now moves everything from the knee ring upwards in full and fades out over
   `BOOT_BELOW_MM` (60 mm) under the ring (it was 0 at the ring and whole 25 mm above it), with a taper to 0 at the layer's pinned seam vertices
-  over `BOOT_TAPER_MM` (30 mm) along the layer. Still no target (no slider) for a boot with nothing above the ring. The automatic value still
+  over `BOOT_TAPER_MM` (30 mm) along the layer. (Changed 2026-12-10, user "it needs to flare out lower": the reach is measured across the
+  ring's own plane from its lowest vertex, `BOOT_BELOW_MM` is 120 mm, the first row under the full zone gets at least `BOOT_HOP` 0.75, the
+  face guard covers the faces straddling the ramp and cap fan centres move with their rim; `tools/layers/README.md` "Flare lower".) Still no target (no slider) for a boot with nothing above the ring. The automatic value still
   reads the garment faces wholly above the ring (`metrics.boot_top[slot].inside`); label, group, save / freeze rules as above.
 - **Shin lean** (`geodiv.centre_limb_pieces`, `CENTRE_SHIN_LEAN`; no control, no saved value): an armour boot generated leaning against the game
   shin is bent at the ankle onto it, the foot staying exactly where it was, and only where that brings the leg further inside the boot
@@ -1134,3 +1194,284 @@ don't overlap the boots parts properly, like the knee bits on the body."
    user accepted a full rebuild; no re-stamp baseline for this change).
 7. Tests: `test_phase3.py::LimbAmountTests.test_knee_size_exists_only_with_the_knee_cop_target`, `test_amount_groups.mjs`,
    `tools/layers/test_limb_morphs.py::KneeCopTest`.
+
+## W. Multi-paint (user request 2026-12-11)
+
+The user's request: inspect and paint the same body region on six races at once. A hover button **Multi-paint** on the 3D tab's cards
+opens a dialog that fills the ENTIRE window (no border, radius or margin; the dialog's head and action bar are hidden) with a 3 x 2 grid of
+synchronised face painters of ONE set and ONE unit (module) at a time. Agents never paint on the user's behalf.
+
+**Where the button is.** `cards.js` `hoverButtons` adds the client-side verb `multi_paint` (first button) when `tab === '3d'`, the card is a
+character set (`card.type === 'character'`, id `set:...`) and `card.locked` is false. `card.locked` is new (`catalog.set_card`: the set has a
+`lod_approval`, so its labels are view only). The verb is never in `card.actions` (the server knows nothing about it; `concept.js`
+`dialogVerbs` reads `card.actions`). `main.js` routes it to `multipaint.js` `showMultiPaint(card)` before the model tabs' "a hover button
+opens the dialog" fallback; it does not go through `openCard`, so there is no history entry, no hash and no previous / next.
+
+**The dialog** (`tools/preview/web/multipaint.js`, pure helpers in `multipaint_math.js`, styles `.modal.multipaint` / `.mp-*`).
+`openModal` with a no-op `onDismiss`; the class `multipaint` on `#modal` makes the dialog full-window and is removed by the teardown, which
+also disposes every painter (each saves its unsaved edits first). Esc closes.
+
+- **Pages:** page 1 = human, elf, halfling; page 2 = dwarf, orc, gnome (columns); top row `<race>_male`, bottom row `<race>_female`. There is
+  no `gnome_male`: an empty cell. A race the set does not have (dropped, no LODs, no such module) is a placeholder cell with its name and the
+  reason. Two small buttons in the slim top bar; Space / PageDown steps forward and Shift+Space / PageUp back through every (page, unit) pair, the units of a page first (armour: body armour p1, gauntlet/boot p1, body armour p2, gauntlet/boot p2), wrapping round at both ends (user 2026-12-11).
+- **Unit toggle:** the modules of the set's units that have LODs; an armour set has `body_armor` and `right_gauntlet_boot`, and the top bar's
+  toggle switches ALL panes; an outfit set has only `outfit` (no toggle).
+- **Pane:** one `createPainter` per cell, `headless` (its side panel is built but not on the page), loaded with the same target as the 3D
+  dialog's Paint mode: `{itemId, race, module, job, lod: unit.lod, url, locked, mirror}` (`unit.lod` = the LOD the 3D dialog shows; `mirror`
+  = an outfit unit's Mirror choice). It saves through the painter's own `save()` (`POST /api/v2/label_edits`, all the server's guards), so
+  the edits are the 3D dialog's. The corner label says race + LOD (+ `unsaved` / `saving...` / `view only`; the painter's notes are its
+  tooltip). Left click / drag selects, right drag orbits. One pane per unit, so two painters never hold the same edits file.
+  `model3d.js` `noteUnits` is called with the item, so a colour LOD rebuilt in place is fetched again (else its saves would fail `glb`).
+- **Saving:** every painter is flushed on a page switch, a unit switch and on closing (Ctrl+S saves the pane under the mouse). A switch does
+  not WAIT for those saves (see "Fast switches" below); closing does.
+- **Approve (user request 2026-12-11):** a small button at the top right of the bar (tooltip "Approve the set at the LODs shown (no
+  confirmation)"), hidden for a locked set. NO confirmation screen (the user's decision). See "The Approve button" below. Agents never
+  approve on the user's behalf.
+- **Keys:** the painter's keys (Backspace / Ctrl+Shift+A assign, Ctrl+Z / Ctrl+Shift+Z, M, Ctrl+S, A, L, H, K ...) act ONLY on the pane under
+  the mouse (the last one hovered): `createPainter`'s `keysActive` / `setKeysActive` gate its window listeners, and the dialog gives the keys
+  to the pane a pointer event last touched. There is one selection on the screen (user 2026-12-11): selecting faces in a pane deselects every other pane (facepaint.js `onSelect` / `clearSelection`), and the active role is always the same in every pane. The dialog's own keys (below) are a window capture listener that is
+  registered BEFORE any painter is created and stops the event (`stopImmediatePropagation`), so they never reach a painter; it takes the
+  top-row digits by `event.code` (`Digit0`..`Digit9`), so the numpad keeps nav.js's views on the hovered pane.
+- **Swatches:** a column of coloured dots down the left edge, no text (the role name is the `title`), the active one has a ring. ONE active
+  role for all panes: a dot calls `setActiveRole` on every painter; a role the painter itself makes active (a click on a face: the new
+  `onActiveRole` callback) goes to the dots and the other panes. The dots are the union of the loaded painters' `roles()` in painter order
+  (`base`, `primary`, `secondary`, ..., `remove` last). A pane whose model cannot be painted with the role keeps its own.
+- **Synchronised navigation:** nav.js `fixedPivot` (new, off by default): an orbit drag does not re-pivot to the surface under the mouse,
+  only a MIDDLE drag pans (user 2026-12-11; Shift is not a pan modifier; the pan is synced as an offset of the pivot from the region's centre
+  in units of each pane's region distance, `shared.pan`, kept across page / unit switches and reset by every view change, i.e. a region key,
+  Home or a Shift / Ctrl / Alt tap that changes the region) and the wheel / Ctrl+drag zoom about `state.target`, so the camera
+  always turns and zooms about the pane's pivot. Every camera change of a pane (`onView`) is turned into a DELTA against the view recorded for
+  it (yaw and pitch differences, zoom factor = new dist / old dist; `viewDelta`) and applied to every other pane about ITS OWN pivot
+  (`nav.setView(..., {notify: false})`, which does not call `onChange`, plus a re-entrancy flag). The deltas since the last region jump are
+  kept, so a pane that finishes loading later takes the shared region and catches up. The numpad keys of nav.js stay on the hovered pane and
+  propagate the same way (numpad `.`, frame selected, is swallowed: it would move the pivot).
+- **Region keys** (every pane at once; `REGION_KEYS` in `multipaint_math.js`): the pivot jumps to the region's `center` of the pane's own
+  model and the direction is the region's own, given as azimuth from the front towards the model's anatomical RIGHT and elevation.
+  **Framing (user 2026-12-11: "fairly zoomed in but enough to show the entire area"):** the distance comes from the region's real extent,
+  not a ball: the eight corners of the region's `box` are projected on the camera's right / up axes for that direction and BOTH the pane's
+  width and height are fitted with 15 % to spare (`fitBoxDistance`, perspective, the painter's 40 degree field of view); the pivot stays in
+  the middle of the pane. Home fits the painter's own box the same way. (An answer without a `box` falls back to `nav.fitDistance(radius)`.)
+
+  | key | region | pivot | view (azimuth, elevation) |
+  | --- | --- | --- | --- |
+  | 1 | `neck` | the neck's centre; frames the neck + the lower half of the head | front, 15 above |
+  | 2 / 4 | `upper_arm_r` / `_l` | `arm_stretch` centre; with the shoulder join | 60 to that side (30 from the side towards the front), 12 above |
+  | 3 / 5 | `wrist_r` / `_l` | the `hand` / `forearm_stretch` border; the hand + as much forearm | 45 to that side, 12 above |
+  | 6 / 8 | `foot_r` / `_l` | `foot` (foot + ankle) centre | 45 to that side, 25 above |
+  | 7 / 9 | `leg_r` / `_l` | the knee: the `knee_cop` centre, else the `leg_stretch` / `thigh_stretch` border; ankle to mid-thigh | 30 to that side, level |
+  | 0 | `pelvis` | `root.x`, towards the crotch | front, 35 BELOW |
+  | Home | `whole` | the painter's own bounds (what is drawn) | front, level; also the view the dialog opens with |
+
+  A Shift TAP (pressed and released with no other key, pointer press or wheel in between; user 2026-12-11) jumps every pane to the next
+  region in digit order 1 .. 9, 0, wrapping round (from the whole model: 1). Shift+click, Shift+drag and Shift+Space are unchanged.
+  A Ctrl TAP (user 2026-12-11; not while the Knife is on in any pane, where Ctrl snaps knife points) tours the set: the next page / unit
+  like Space, and from the last (page, unit) round to the first one together with the next region (as a Shift tap). Ctrl+Z, Ctrl+S,
+  Ctrl+drag and other Ctrl combinations are no tap. An Alt TAP (user 2026-12-11; same Knife rule) is the same tour backwards: the previous
+  page / unit, and from the first (page, unit) round to the last one together with the previous region (from the whole model: 0). The
+  dialog prevents the default of a lone Alt (the browser would move the focus to its menu).
+
+  A pane whose model has no such region (a gnome has no legs or feet) keeps its view (the top bar names the races). After a jump the
+  rotation / zoom deltas go on syncing.
+- **Front and right.** The front is the painter's existing convention: nav.js yaw 0 / pitch 0 puts the camera on +z (numpad 1, `axisView`).
+  The anatomical right is NOT a fixed world axis: `regions.right` is the horizontal unit vector from the box centres of the `*.l` parts to
+  those of their `*.r` twins (`[-1, 0, 0]` only when the model has no sided parts, `right_source: "default"`).
+
+**Server: `regions`** (`paint_labels.regions`, in the `GET /api/v2/label_edits` answer the painter already loads; the fallbacks below say
+where it comes from when the LOD's own body parts cannot be used, and when it is `null`):
+
+    "regions": {"right": [x, y, z], "right_source": "parts" | "default", "up": [0, 1, 0], "height": h,
+                "source": "parts" | "landmarks", "source_lod": "<lod>" | null,
+                "keys": {"neck": {"center": [x, y, z], "radius": r, "box": [[lo], [hi]]}, "upper_arm_r": {...}, "wrist_r": {...},
+                         "upper_arm_l": {...}, "wrist_l": {...}, "foot_r": {...}, "leg_r": {...}, "foot_l": {...}, "leg_l": {...},
+                         "pelvis": {...}, "whole": {...}}}
+
+`center` = the pivot, `box` = the extent to frame (the 1 .. 99 % vertex box of the region's parts with the pivot inside it: the neck + the
+lower half of the head; the upper arm + the near part of the shoulder; the hand + the forearm as far as the hand is long; the foot; the shin,
+the knee cop and the thigh as far up as the shin is long; `root.x`), `radius` = a ball about the pivot (kept for a client without box fit).
+
+Computed on the GLB's own triangles (`label_edits.glb_triangles(body_fit.Glb(...))`: the GLB's world coordinates, which are the painter's
+scene coordinates and the positions of `POST /api/v2/cut_mesh`) with the per-GLB-face parts `body_part_glb_order` / `body_part_names` of
+`reduced/lod_error_<lv>_colors.npz` (matched by NAME; per GLB face, so knife cuts need no remap). Robust measures: a part's centre is the
+middle of its 4 .. 96 % vertex box, a radius is the 96th percentile of the distances from the pivot, a border is the vertices two parts
+share (else the tenth of one part's vertices nearest the other); every radius is at least 4 % and at most 75 % of the height. A part with
+fewer than 3 faces is not there, and a region whose parts are missing is left out. Cached per (GLB, npz) file stamp.
+
+**A LOD whose npz is not its GLB's** (about 6 % of the LODs: the glTF exporter dropped a few triangles, so `body_part_glb_order` is longer
+than the GLB; which faces went cannot be told). Regions are only points in space and every LOD of a unit is the same source mesh in the same
+frame (measured: the pivots of two LODs of a unit differ by under 4 % of the height), so, in this order:
+
+1. the LOD's own parts: `source: "parts"`, `source_lod` = the LOD;
+2. the first SIBLING LOD of the unit whose own parts are usable (`sibling_lods`: the standard levels by nearness of density, the denser
+   first at a tie, then the colour levels the same way: 0p4 -> 0p2, 0p1, 0p4c, 0p8c, 0p2c, 0p1c): `source: "parts"`, `source_lod` = that
+   level; `whole` stays the requested LOD's own box;
+3. no sibling: a geometric estimate from the base's T-pose landmarks, `base_views/<race>/regions.json` (normalised frame: bbox centre X / Y,
+   feet Z = 0, height 2, anatomical left = +X, front = -Y), put on the GLB's box assuming the reduction's frame (up +y, front +z, right -x):
+   GLB = (cx + s X, lo.y + s Z, cz - s Y), s = height / 2. `source: "landmarks"`, `source_lod: null`, `right_source: "default"`. It is only as
+   good as the garment leaves the body's box alone (within 15 % of the height of the real pivots on the units tried; the landmarks do not
+   say where the legs are sideways, so the leg / foot boxes are wide). A base without legs (the gnome: `ankle_z` 0) gets no leg / foot keys.
+
+`null` only when there is no GLB, no numpy / GLB reader, or neither parts nor landmarks.
+
+**Fast switches (user request 2026-12-11: Space / PageUp / PageDown and the page / unit buttons must be near-instant).** A switch used to
+save all six painters first and then load every new target from scratch (GET `label_edits`, the GLB, parse, build). Keeping a painter per
+unit alive is not possible (22 units; a browser allows about 16 WebGL contexts), so there are still exactly six painters, one per cell, and:
+
+- **Read-ahead.** As soon as a page is shown, `preload()` reads in the background everything the OTHER (page, unit) pairs need, three
+  requests at a time (`PRELOAD_PARALLEL`), in the order Space reaches them from the shown pair: the unit's `GET /api/v2/label_edits` answer
+  (the dialog's `infos` cache, key `race/module/job/lod`; the painters get it through `createPainter`'s `info` option, as in the 3D dialog),
+  its GLB bytes (`viewer.js` `fetchGlb`, the shared byte cache) and, where the saved edits have knife cuts, the cut mesh
+  (`POST /api/v2/cut_mesh`, kept per saved mesh sha in `cutMeshes`; the painters get it through the new `cut` option). It is started again
+  after every switch (what is cached costs nothing) and stops when the dialog closes.
+- **No waiting for saves.** The painters are created with `backgroundSave`: `load()` STARTS the save of the model it replaces (the edits
+  are taken at that moment and also stashed in this browser until the save has worked) and builds the new model at once. The dialog keeps
+  the running saves per unit (`saves`); `infoFor` never answers for a unit whose save is still running, so a unit that comes back before
+  its own save has finished waits for THAT save only, and its model is built from what was saved (a finished save replaces the cached
+  answer with a fresh read: `paneSaved`). A save that fails behaves as before (the edits stay stashed in the browser, the toast says why,
+  the next load of that LOD restores them) and the unit is remembered in `unsaved` until it is shown again (its edits are then back in
+  its painter, unsaved) or a later save of it works. Only when a save of
+  the pane's model was ALREADY running at the switch (Ctrl+S just before it) does that pane wait for it. A pane that becomes a
+  placeholder keeps its model and is saved in the background too.
+- **No parsed-model cache.** Measured (Chrome, 1920 x 1080, an armour set's 22 units at 0.4C): with everything read ahead a switch takes
+  13 - 31 ms until all six models are built and their views set, 17 - 37 ms until the frame is drawn; parsing and building six low-poly
+  models is about 25 ms of that, so nothing is kept parsed. Without the read-ahead the same switch was 130 - 170 ms on a warm server (six
+  `label_edits` reads; about 0.9 s each when the server has to derive them).
+- The shared camera (the region and the turns / zoom since: `shared`) is applied to every pane when it has loaded, as before.
+- `document.getElementById('modal').multiPaint` (while the dialog is open) is for the browser check: `lastSwitch` {page, module, ms,
+  paintMs, panes}, `preload` {total, done, running}, `saving`, `panes`, `step(dir)`.
+
+**The Approve button (user request 2026-12-11, no confirmation).** `approve()` in `multipaint.js`:
+
+1. Nothing happens for a locked set (the button is hidden). When the set cannot be approved the reason is a toast: the 3D dialog's own
+   rules (`model3d.js` `approveBlockOf`: unreadable decisions, no live unit, a live unit that is not reduced / has no LODs).
+2. Every painter is flushed and the saves still running behind a page switch are awaited. Any failed save stops the approval (the
+   painter's toast says why); so does a unit in `unsaved` (its paint is only in this browser: the toast names it).
+3. When the set's 3D card is no longer the one the item was read with (the polled state changed: a LOD pick, a label review ... elsewhere),
+   the item is read again first so the `rev` is current; if what would be approved (`shownUnitsOf`: job, LOD, saved, mirror of every live
+   unit) is then no longer what the panes showed, nothing is sent: a toast, the panes are drawn from the fresh item. (Label edit saves do
+   not bump the rev.)
+4. `api.action(item.id, 'approve', {rev: item.rev, args: approveArgs(shownUnitsOf(item))})`: exactly the 3D dialog's request (the helpers
+   are exported from `model3d.js` and used by its `doApprove` too): `units` = {"race/module": {job, lod, mirror}} for EVERY live unit of
+   the set, all races and modules, not only the shown page; `lods` = the units whose LOD is not saved yet.
+5. Success: `noteApproved` (the 3D dialog's toast "Approved: building layers" / "rebuilding ..." / "... kept" with Undo, and the card, see
+   below), the dialog closes, the grid is refreshed. A 409 or any other error: a toast with the reason (no confirmation table), the dialog
+   stays open and the item is read again. The button is disabled ("Approving...") while this runs.
+
+**Cards leave their tab at once (user request 2026-12-11).** A state read can take 20 - 30 s; no approval waits for it any more.
+`state.js`: an optimistic edit can be SETTLED (`edit.settle()`: the server accepted the action): it stays laid over the state until the
+answer of a `refresh()` that STARTED after that moment is applied, so an answer asked for before the action (or a refresh that failed or was
+overtaken) cannot bring the old card back; it is dropped after 2 minutes regardless. `actions.js` `runAction` settles its removal right
+after the HTTP 200 and no longer waits for the refresh before the toast / moving on (the refresh runs in the background); `cardSettled(tab,
+id, result, patch)` does the same for the dialogs that post their verb themselves, from the stage the answer names (`result.stage`,
+`actions.py` `_finish_set`): another stage than the tab = the card is removed from the tab; the same stage = only `patch` is laid over it.
+Used by: the 3D dialog's and Multi-paint's Approve (`noteApproved`: a set whose layers have to be built STAYS in 3D by the server's rule 3,
+so its card is only marked `locked`, which takes its Multi-paint button away; it leaves 3D at once when the answer says the set is in
+Aligned already, i.e. nothing had to be built), Aligned's Approve (through `actThenAdvance` -> `runAction`) and Back to 3D, and every card
+hover button / concept dialog verb (`runAction`). Nothing else about a card is ever made up.
+
+**Painter / nav additions (all opt-in; the 3D dialog's Paint mode is unchanged).** `createPainter` options `headless`, `keysActive`,
+`fixedPivot`, `onView`, `onActiveRole`, `onDraw`, `onSelect`, and for the fast switches `backgroundSave`, `cut(target, info, ops)` and
+`onSaveFailed(target)`; handle `setKeysActive`, `keysActive`, `loaded`, `target`, `roles()`, `setActiveRole(name)`, `assign()`, `notes()`,
+`info`, `saving` (the SHOWN model is being saved), `outgoing` (the promise of the save `load()` last started for the model it replaced),
+`readOnly`, `bounds()`. `createNavigation` option `fixedPivot`; nav `setView(view, {notify})` and `fitDistance(radius)`.
+
+**Tests:** `tools/preview/v2/test_multipaint.py` (the regions and their boxes on a synthetic body with the right on either world side and on
+real LODs, the sibling and landmark fallbacks, the endpoint, `card.locked`), `tools/preview/v2/test_multipaint.mjs` (pages, region keys,
+view directions, the box fit, the delta sync, the role union) and `tools/preview/v2/test_optimistic.mjs` (settled edits, `cardSettled`).
+
+## X. Stitch and Decimate of the limb pieces (user 2026-12-11)
+
+User: per race in the Aligned modal, for the limb pieces only, a Stitch menu and a Decimate control; then (the same day) "just do all of
+them and have them selectable quickly in the web app". **Limb pieces** (`builds.LIMB_SLOTS`): an armour set's `right_gauntlet_boot` unit
+(`lower_arm.r/.l`, `lower_leg.r/.l` and the fitted pairs `lower_arm_handfit.*`, `lower_leg_footfit.*`) and an outfit unit's shoes
+(`lower_leg.r/.l` at the Knee join, `foot.r/.l` at the Ankle join). Nothing else of a unit is ever touched by this section.
+
+**Order.** layer build (normal / hand-aligned, sections G, U) -> Mirror in Aligned (V) -> Stitch (the limb slots) -> Decimate (the limb
+slots). The unit's record in `item.builds` stays its LAYER build's (id, status, task: what Rebuild rebuilds); only the urls of its limb
+slots change, and `builds[key].limbs` = {build_id (where the limb pieces come from), slots, stitch {method, build_id} | null, decimate
+{ratio, distance_mm, skin_only, build_id, source_build_id} | null, bare_under, under, no_op, base_slots (the welded pieces)} says so. A race
+with neither choice has no `limbs` and its record is byte for byte what it was (`test_limbs.test_a_set_without_a_choice_is_what_it_was`).
+
+### The stitch pack
+
+One extra layer build per unit with limb pieces, holding the limb pieces of all three non-weld methods (`tools/layers/README.md` "Stitch
+pack"; `build.py module ... --stitch-pack`):
+
+* variant name `builds.PACK` = `stitch`: tag `<lod>__stitch`, build id `<lod>__stitch-<fp12>`, pointer `layers/current_<lod>__stitch.json`,
+  failure file `last_failure__stitch.json`, stale key `<set>/<unit>#stitch`, task arg `stitch_pack: true`. The unit's own pointer is never
+  touched. **Simpler rule for the variants:** there is ONE pack per unit, built from the unit's normal arm fit (the hand-aligned arm fit
+  does not change a shoe) and with the unit's 3D Mirror choice (part of the normal fingerprint); a Mirror in Aligned build keeps its own
+  shoes, so the pack's pieces replace them the same way.
+* fingerprint = sha256(the unit's normal fingerprint + `:stitch-pack`) (`builds.pack_fingerprint`, `build.stitch_pack_fingerprint`): a pack
+  is stale exactly when the unit's normal build is, and is rebuilt with it (the stale scan, `rebuild_stale`, Rebuild).
+* record: `stitch_pack: true`, `methods`, slots `<slot>__<method>` (and `<slot>__garment_under`, the limb under a garment-only piece), no
+  `contract` / `required` / `optional`. The app's contract for it is `builds.pointer_problem` (only pack slots of the kind's limb pieces)
+  + `builds._pack_checks` (digests, GLB parse, morph target except on an under-limb, faces); the builder's is `build.validate_pack`.
+* **queued by the app itself** (`actions.variant_wanted`, `ensure_set_tasks` through `catalog.build_records`, the orchestrator's
+  `_needs_work`): for every 3D-approved unit whose SHOWN layer build is published and has at least one limb slot (an outfit without shoes,
+  a gnome: no pack), whatever the Stitch choices are. An ordinary `layers` task (Queue setting Layer builds, one at a time while the user
+  is present), at priority `builds.PACK_PRIORITY` = 8 (12 for an away-only one) against 5 / 10 of a normal layer build and 3 of a bare
+  build: `taskqueue.next_queued` orders by priority, so no pack starts while a normal layer build is queued. Built where any layer build is
+  (user 2026-12-12: "can we do these on Colab?"; before: always on this PC): with Layer builds = `colab` / `auto` the orchestrator's
+  `colab_argv` adds `--stitch-pack`, `layers_task.py` passes it to `build.build_module` and `layers_backend.submit`, the job's spec and
+  `job.json` carry `stitch_pack: true` (its own fingerprint, so its own `lid`) and `layers_runner.build_command` adds `--stitch-pack` on the
+  runtime; the client verifies and publishes it under `current_<lod>__stitch.json` as on this PC.
+* **menu hint** (user 2026-12-12: "the stitch types just look the same"): most methods change nothing on many pieces (all 613 packs of
+  2026-12-12: strip on about half the pieces, socket on about a quarter, garment almost never, all where the garment crosses the seam ring),
+  and where they do it is a handful of faces at the seam. `item.stitch_same` = {race: {method: [pieces it changes nothing on, pieces]}}
+  (catalog.stitch_same, from the slot notes; only in the item of one set) makes the menu say `(same as Current)` / `(changes 2 of 4
+  pieces)` beside each method, and a shown method that changes nothing says so in the hint.
+* **switch** `builds.packs_on()`: off (nothing read, queued or built; the menu only has Current) while this checkout's
+  `tools/layers/build.py` has no `stitch_pack_fingerprint` or `tools/tripo_pipeline/post_select.py` no `--stitch-pack`. `builds.STITCH_PACKS`
+  forces it (the tests: on in `test_limbs.py`, off elsewhere).
+
+### Stitch
+
+`pipeline_v2.json` `stitch` = {race: `strip` | `socket` | `garment`} (absent = Current / weld). `POST /api/v2/stitch` {id, race, method,
+rev} (`actions.set_stitch`; needs the 3D approval; the same value writes nothing; not locked by the Aligned approval: a Completed set
+shows the badge `stitch changed since approval`). Nothing is built for a choice; a pack that is missing or failed is queued again as an
+explicit request. `item.stitch[race]` (`catalog.stitch_state`) = {unit, method, methods, available (weld + the methods the published pack
+has pieces of), shown, status (of the pack), build_id, error, task, queue, slots, bare_under, under, no_op, frozen}. With a method chosen
+and the pack published, `catalog._with_stitch` puts `pack.slots['<slot>__<method>']` in place of each limb slot the unit has (a method
+without a piece for a slot leaves the welded one), and the under-limbs as slots `<slot>_under`.
+
+* **garment only**: the slot JSON says `bare_under: true`; the modal (and Mix) draw the pack's `<slot>_under` piece under it when the pack
+  has one (`under_url` in `/api/v2/layers`), else the race's bare limb slot (`decimate.bareSlotFor`), at morph weight 1.
+* **no_op** (`notes.stitch.no_op` of the slot JSON / `metrics.stitch`): the method changed nothing for that piece; shown as the tooltip.
+* Donor pieces (another set's gloves / boots / shoes tried on) are always that set's WELDED, un-decimated pieces (`base_url`).
+
+### Decimate
+
+`pipeline_v2.json` `decimate` = {race: {ratio (0.2 .. <1), distance_mm (0 .. 1000 | null = all), skin_only}} (absent = off).
+`POST /api/v2/decimate` {id, race, ratio, distance_mm, skin_only, rev} = **Bake** (`actions.set_decimate`; ratio 1 = off).
+
+* **Live preview** (browser only, nothing saved): `aligned.js` reads the shown limb GLBs (`item.decimate[race].source_slots`) with
+  `glb_lite.js`, runs `decimate.js` with the sliders (debounced), and shows the results as Blob URLs; the ring is the cap of the race's bare
+  slot. Skin only defaults OFF for armour gloves / boots and ON for an outfit's shoes.
+* **Bake** (`decimate_lane.py`, like `mirror_lane.py`: one at a time in the app's own thread, NOT the layer queue): the SAME code in node
+  (`decimate_bake.mjs`) on the build the limb pieces come from: the stitch pack when a method is chosen (only `<slot>__<method>`), else the
+  shown build (normal, hand-aligned or the Mirror in Aligned build). Result: a build folder `<source tag>__d-<fp12>` beside its source
+  (fp = source build id + fingerprint, the race's bare build id, the choice, the method, the decimate code), every other file hard-linked,
+  `decimate` = {ratio, distance_mm, skin_only, method, source_build_id, source_fingerprint, bare_build_id, code, slots: stats}; validated
+  (`build.validate_build`, a pack's bake by `builds.pointer_problem`) before and after the rename; the pointer
+  `current_<source tag>__d.json` is informational (a bake is found by its deterministic id).
+* `item.decimate[race]` (`catalog.decimate_state`) = {unit, choice, shown, status (published | queued | building | failed | none | waiting
+  | no_limbs), build_id, source_build_id, stats, error, source_slots, skin_only_default, min_ratio, frozen}.
+* **Rebake**: the orchestrator's reconcile step (`decimate_lane.ensure_set`) requests a wanted bake that is not there (its source was
+  rebuilt or mirrored, the pack was published, another Stitch method, new decimate code); a failed bake is only retried by Bake.
+
+### Approve, Completed, Mix
+
+Approve args `stitch` {race: weld | strip | socket | garment}, `decimate` {race: choice | null}, `limbs` {race: the limb build id shown |
+null}; each must equal what is saved AND shown (409 `changed`; sliders that differ from the bake: the modal says "not baked" and keeps
+Approve disabled). Under the publish lock the pack (pointer, fully validated, bytes rehashed) and the bake (by id, rehashed) are read
+again. Frozen: `aligned_approval.stitch` = {race: {method, build_id}}, `aligned_approval.decimate` = {race: {ratio, distance_mm, skin_only,
+build_id}}; `ready.json` `races.<race>.stitch` {method, build_id, unit, slots, bare_under, under}, `races.<race>.decimate` {ratio,
+distance_mm, skin_only, build_id, source_build_id, unit, slots}, and in the unit: `slots[<limb slot>]` = {glb, sha256, build_id} (the
+frozen file; the under-limb as `<slot>_under`) + `limbs` {stitch?, decimate?, slots}. A race with neither has none of these keys.
+Completed rule: + `catalog.limbs_problems` (the frozen pack is still THE published pack of its unit; the frozen bake is still a valid bake
+of the frozen source; a bake frozen by an approval stays valid when the decimate code changes). Mix (`/api/v2/layers`) serves the shown
+limb files with `base_url`, `bare_under`, `under_url`.
+
+**Tests:** `tools/preview/v2/test_limbs.py` (names and fingerprints, the automatic pack at lower priority, instant switching, refusals,
+an outfit's shoes + under-limb, stale / rebuild / the switch, the bake outside the layer queue, failure and retry, the bake following the
+method, the freeze into `ready.json`, a set without a choice, the real node bake), `tools/preview/v2/test_decimate.mjs` (the decimation).

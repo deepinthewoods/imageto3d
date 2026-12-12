@@ -62,7 +62,7 @@ import { decodeCutMesh, expandMirrorInfo } from './knife.js';
 import { lipPrep, YELLOW_LADDER_STEP, yellowEdgeMap, yellowEdgeParams } from './lips.js';
 import { buildMirror, HAND_JOIN_DEFAULT, HAND_JOINS, mirrorPrep, mirrorSpec, SNAP_DEFAULT, SNAP_MAX, SNAP_STEP } from './mirror3d.js';
 import { createViewer, fetchGlb, forgetGlb, hasGlb, prefetchGlb } from './viewer.js';
-import { raceVerb, undoAction } from './actions.js';
+import { cardSettled, raceVerb, undoAction } from './actions.js';
 import { confirmDialog } from './confirm.js';
 import { mutationKey } from './modal.js';
 import { refresh } from './state.js';
@@ -85,7 +85,7 @@ const glbSeen = new Map();        // url -> what the item said about that level 
 const PREFETCH_PARALLEL = 3;
 
 /** Remember the item's levels; returns the [unit, lod] whose GLB may have changed since they were last seen (their cached bytes are dropped). */
-function noteUnits(units) {
+export function noteUnits(units) {
   const changed = [];
   for (const unit of units || []) {
     for (const [lod, level] of Object.entries(unit.lods || {})) {
@@ -100,6 +100,60 @@ function noteUnits(units) {
     }
   }
   return changed;
+}
+
+// ---- the approval of a set in 3D: shared with Multi-paint's Approve button (multipaint.js, user 2026-12-11) -------------------------
+/** The unit's Mirror choice {side, snap, hand_join?} (outfit units only), or null. hand_join (Left only) is absent for the default, wrist. */
+export const unitMirror = unit => (unit?.module === 'outfit' && unit.mirror?.side ? unit.mirror : null);
+
+/** The units an approval is about: every unit of the item that is not dropped and has LODs. */
+export const liveUnitsOf = item => (item?.units || []).filter(u => u.status !== 'dropped' && hasLods(u));
+
+/** Why the item cannot be approved in 3D, or null. The server checks the same (and answers 400 with the missing units). */
+export function approveBlockOf(item) {
+  if (item?.error) return `Decisions unreadable: ${item.error}`;
+  if (!item) return 'Loading...';
+  const live = (item.units || []).filter(u => u.status !== 'dropped');
+  if (!live.length) return 'No unit to approve';
+  const bad = live.filter(u => u.status !== 'reduced' || !hasLods(u));
+  if (bad.length) return `Not ready: ${bad.map(u => `${pretty(u.race)} ${moduleShort(u.module)} (${u.status})`).join(', ')}`;
+  return null;
+}
+
+/** What an approval freezes: {"race/module": {job, lod, saved (the LOD pick is saved), mirror ('left:1.0' | null)}} of every live unit. */
+export const shownUnitsOf = item => Object.fromEntries(liveUnitsOf(item).map(u => [keyOf(u),
+  { job: u.job, lod: u.lod, saved: !!u.lod_saved, mirror: mirrorSpec(unitMirror(u)) }]));
+
+/**
+ * The `args` of the `approve` verb for a shown map (shownUnitsOf): `units` = {"race/module": {job, lod, mirror}} for EVERY unit (the
+ * server refuses when a newer conversion, another LOD or another Mirror choice is current) and `lods` = the units whose LOD was never
+ * saved (the server writes those with the approval).
+ */
+export const approveArgs = shown => ({
+  lods: Object.fromEntries(Object.entries(shown).filter(([, v]) => !v.saved).map(([key, v]) => [key, v.lod])),
+  units: Object.fromEntries(Object.entries(shown).map(([key, v]) => [key, { job: v.job, lod: v.lod, mirror: v.mirror ?? null }])),
+});
+
+/**
+ * The server accepted a 3D approval (`result` = its answer): the toast with Undo, and the set's 3D card at once (user 2026-12-11; not
+ * when the state was read again): it leaves the 3D tab when the answer says the set is in another stage already (nothing had to be
+ * built), else it is marked `locked` (approved: no Multi-paint button) while its layers are built.
+ */
+export function noteApproved(itemId, result) {
+  cardSettled('3d', itemId, result, { locked: true });
+  // the server's undo descriptor has no rev: ask for the current one (the approval just bumped it)
+  const undoable = result?.undo ? async () => {
+    const rev = typeof result.rev === 'number' ? result.rev : (await api.item(itemId)).rev;
+    await undoAction({ ...result.undo, rev });
+    refresh().catch(() => {});
+  } : null;
+  // only units whose inputs changed since their published layers are built again (user 2026-12-04: `building`, `kept`)
+  const building = Array.isArray(result?.building) ? result.building : null;
+  const text = !building ? 'Approved: building layers'
+    : !building.length ? 'Approved: nothing changed, the published layers are kept'
+      : `Approved: rebuilding ${building.map(key => { const [r, m] = key.split('/'); return `${pretty(r)} ${moduleShort(m)}`; }).join(', ')}`
+        + (result.kept ? ` (${result.kept} kept)` : '');
+  toast(text, { undo: undoable });
 }
 
 /** What the next set opens with (race, module, camera); wireframe is kept in localStorage. */
@@ -426,7 +480,7 @@ export async function showModel3d(modal, host) {
   const isLocked = () => !!item?.locked || ['aligned', 'completed'].includes(item?.stage ?? tab);
   const shownLod = unit => (unit && isLocked() ? (viewLods.get(keyOf(unit)) ?? unit.lod) : unit?.lod);
   /** The unit's Mirror choice {side, snap, hand_join?} (outfit units only), or null. hand_join (Left only) is absent for the default, wrist. */
-  const mirrorOf = unit => (unit?.module === 'outfit' && unit.mirror?.side ? unit.mirror : null);
+  const mirrorOf = unitMirror;
 
   // ---- caches / prefetch (user 2026-12-02) ------------------------------------------------------------------
   const infoKey = (unit, lod) => `${unit.race}/${unit.module}/${unit.job}/${lod}`;
@@ -839,15 +893,7 @@ export async function showModel3d(modal, host) {
   }
 
   /** Why Approve is not possible, or null. The server checks the same (and answers 400 with the missing units). */
-  function approveBlock() {
-    if (item?.error) return `Decisions unreadable: ${item.error}`;
-    if (!item) return 'Loading...';
-    const live = units().filter(u => u.status !== 'dropped');
-    if (!live.length) return 'No unit to approve';
-    const bad = live.filter(u => u.status !== 'reduced' || !hasLods(u));
-    if (bad.length) return `Not ready: ${bad.map(u => `${pretty(u.race)} ${moduleShort(u.module)} (${u.status})`).join(', ')}`;
-    return null;
-  }
+  const approveBlock = () => approveBlockOf(item);
 
   function setMessage(text) {
     message.hidden = !text;
@@ -1351,7 +1397,7 @@ export async function showModel3d(modal, host) {
   let confirm = null;     // the open confirmation: {node, shown: {"race/module": {job, lod, saved}}, busy}
   let timer = null;
 
-  const liveUnits = () => units().filter(u => u.status !== 'dropped' && hasLods(u));
+  const liveUnits = () => liveUnitsOf(item);
   const buildOf = unit => item?.builds?.[keyOf(unit)];
   const built = unit => ['published', 'stale'].includes(buildOf(unit)?.status);
   const shortJob = job => String(job || '').slice(0, 8);
@@ -1362,7 +1408,7 @@ export async function showModel3d(modal, host) {
   }
 
   /** What the confirmation shows (and what Approve sends back): the conversion (job) and LOD of every live unit. */
-  const shownUnits = () => Object.fromEntries(liveUnits().map(u => [keyOf(u), { job: u.job, lod: u.lod, saved: !!u.lod_saved, mirror: mirrorSpec(mirrorOf(u)) }]));
+  const shownUnits = () => shownUnitsOf(item);
 
   /** Differences between two shown maps: [{key, text}] (a unit's LOD, its conversion, a unit that appeared or went). */
   function diffShown(before, now) {
@@ -1447,24 +1493,10 @@ export async function showModel3d(modal, host) {
       const drift = diffShown(mine.shown, shownUnits());
       if (drift.length) { renderConfirm(drift); return; }    // what the cells show changed behind the dialog: look again
       // (`mirror` = the choice shown, 'left:1.0' | null: the server refuses the approval when the unit's saved choice is another one)
-      const sent = Object.fromEntries(Object.entries(mine.shown).map(([key, v]) => [key, { job: v.job, lod: v.lod, mirror: v.mirror ?? null }]));
-      const lods = Object.fromEntries(Object.entries(mine.shown).filter(([, v]) => !v.saved).map(([key, v]) => [key, v.lod]));
-      const result = await api.action(item.id, 'approve', { rev: item.rev, args: { lods, units: sent } });
+      const result = await api.action(item.id, 'approve', { rev: item.rev, args: approveArgs(mine.shown) });
       done = true;
       closeConfirm();
-      // the server's undo descriptor has no rev: ask for the current one (the approval just bumped it)
-      const undoable = result?.undo ? async () => {
-        const rev = typeof result.rev === 'number' ? result.rev : (await api.item(item.id)).rev;
-        await undoAction({ ...result.undo, rev });
-        refresh().catch(() => {});
-      } : null;
-      // only units whose inputs changed since their published layers are built again (user 2026-12-04: `building`, `kept`)
-      const building = Array.isArray(result?.building) ? result.building : null;
-      const text = !building ? 'Approved: building layers'
-        : !building.length ? 'Approved: nothing changed, the published layers are kept'
-          : `Approved: rebuilding ${building.map(key => { const [r, m] = key.split('/'); return `${pretty(r)} ${moduleShort(m)}`; }).join(', ')}`
-            + (result.kept ? ` (${result.kept} kept)` : '');
-      toast(text, { undo: undoable });
+      noteApproved(item.id, result);           // the toast with Undo; the 3D card changes at once
     } catch (error) {
       if (error.conflict && confirm === mine && [null, 'rev', 'job', 'lod', 'changed'].includes(error.code)) {
         await changedUnderDialog(mine, error);

@@ -278,7 +278,8 @@ already at Amount 0. Three rules close it:
   to change) but on the PLANE of the game body's elbow ring (the plane fitted to the `arm_stretch | forearm_stretch` border vertices, normal
   towards the hand): in the loaded module, before any layer is cut, the divided pieces' faces on that arm (by body part: upper arm, forearm,
   hand) that cross the plane are split there, the way `select_layer` splits skin at a seam (a vertex within `ELBOW_CUT_SNAP_MM` = 3 mm of the
-  plane is put on it instead; every other face on a split edge is split at the same vertex, so the module stays welded). Beyond the plane ->
+  plane is put on it instead, and since 2026-12-10 a vertex whose edge crosses within a quarter of the edge from it slides to the crossing,
+  see "Triangle quality at the seams"; every other face on a split edge is split at the same vertex, so the module stays welded). Beyond the plane ->
   `forearm_gen.<s>`, before it -> the outfit. Both layers so end on one straight border with the same vertices.
 - **Nothing moves the border at Amount 0** (`build_layer(..., hold=)`). The 8.5 mm were the ring snap's follow rows (`ROW_FRACS`): in
   `forearm_gen` the little skin at the elbow is moved onto the ring and the neighbouring vertices follow by 50 % / 20 %, the sleeve's border
@@ -627,9 +628,48 @@ at the `BOOT_MAX_MM` cap (the boot top stood 35 mm behind the leg: the shin lean
 both changes: 32 candidates (14 under the ring), 0 deep, 0 unreachable, 30 moved (12 under the ring), largest move 25 mm, 0 % inside at weight 1.
 `BOOT_DEEP_MM` and `BOOT_MAX_MM` were looked at and left alone: with the lean nothing on that boot is deep or out of reach any more.
 
+**Flare lower (user 2026-12-10):** "you end up having to have extremely flared boot tops to get them to not clip with the skin from the upper body.
+It should move all points above the knee joint and also ... one level of connectedness below as well ... the bottom of the skin from the base body
+or from the outfit body is still sticking out because it's at the bottom of where it flares out. It needs to flare out lower." Measured on
+chain_mail_05 orc_male (the worst boot of 203): at the bottom of the flare the vertices needed 3 mm on average (16 at most) and the ramp gave them
+0.2-1.3 mm, the faces under the full zone were never checked, and the knee ring is tilted 40 mm either way against the thigh bone, so heights
+from its centre along the bone put the full zone well above the seam on the ring's low side. What changed (the bullets above describe the state
+before; the constants are in `limb_morphs.py`):
+
+- **heights** are measured across the knee ring's own plane from its lowest vertex (`ring_P`; `seam_low_mm` in the metrics), so "all of it at the
+  seam and above" holds all round the leg; the move is still straight away from the thigh bone's line;
+- **the ramp** reaches `BOOT_BELOW_MM` = 120 mm under the seam (60 before), and a vertex **one edge under the full zone** takes at least
+  `BOOT_HOP` (0.75) of the move however long that edge is (unless it is more than `BOOT_HOP_MAX_MM` 200 under the seam; `hop_vertices`);
+- **faces that straddle the ramp** are guarded too (every face with at least `BOOT_FACE_RAMP` 5 % of the move): each sample goes at least its
+  share of the way to `BOOT_FACE_MM` outside the body; samples deeper than `BOOT_DEEP_MM` as built are lining and not guarded;
+- **deep and out-of-reach vertices** have no need of their own but go with their neighbours (`BOOT_DEEP_FOLLOW`; they stayed before, which
+  folded the faces round them);
+- **folds:** no face may be turned over at weight 1 or 2 (`BOOT_FOLD_WEIGHTS`; 2 = the slider at 100): the lagging corners of such a face are
+  lifted to the face's mean move (`BOOT_FOLD_LIFT` 6 rounds), what is left takes its corners' smallest move (`folds_first`, `fold_lifted`, `folds`);
+- **cap fan centres** take the mean move of their rim (`fan_centres_moved`). A cap centre lies inside the thigh by construction (the fan is the
+  lid across the boot's opening, the leg passes through it), so "cap faces inside the body" is not a defect and is not counted below.
+
+Garment faces of the boot with a sample inside the game body, by height band about the ring (mm), before -> after, slider 50 / 100 (weights 1 / 2):
+
+| boot (scratch CPU builds) | -60..-40 | -40..-20 | -20..0 | 0..20 | 20..40 | 40+ | folds at 100 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| chain_mail_05 orc_male 0p2, 50 | 13 -> 4 | 5 -> 1 | 1 -> 0 | 2 -> 0 | 4 -> 4 | 0 -> 1 | |
+| ... 100 | 9 -> 1 | 3 -> 0 | 0 -> 0 | 1 -> 0 | 3 -> 2 | 0 -> 0 | 7 -> 3 |
+| studded_leather_09 dwarf_male 0p2, 50 | 17 -> 9 | 12 -> 3 | 3 -> 3 | 8 -> 5 | 2 -> 0 | 6 -> 5 | |
+| ... 100 | 16 -> 6 | 9 -> 1 | 3 -> 0 | 4 -> 2 | 2 -> 0 | 5 -> 0 | 11 -> 1 |
+| scale_mail_15 halfling_male 0p4, 50 | 0 -> 0 | 0 -> 0 | 0 -> 0 | 1 -> 0 | 5 -> 3 | 0 -> 0 | |
+| ... 100 | 0 -> 0 | 0 -> 0 | 0 -> 0 | 1 -> 0 | 5 -> 1 | 0 -> 0 | 0 -> 0 |
+| noble_outfit_01 human_male 0p2 (outfit), 50 | 2 -> 0 | 4 -> 2 | 2 -> 0 | 8 -> 4 | 0 -> 0 | 19 -> 12 | |
+| ... 100 | 1 -> 0 | 3 -> 0 | 2 -> 0 | 8 -> 2 | 0 -> 0 | 16 -> 1 | 9 -> 1 |
+
+The bare thigh's skin poking out through the boot (samples of the bare torso layer outside the boot's shell, -40..+20 mm about the ring): orc
+16 -> 2 at 50 and 3 -> 0 at 100, dwarf 3 -> 0 and 2 -> 0. So the slider at 50 now does what 100 did not. What is left above the ring is lining
+more than 20 mm inside the thigh. The direction stayed radial (it is not the limit: the bands round the ring come out clean), and a least
+flare for a boot that is clear of the body was tried on paper only and left out (it would widen boots that fit).
+
 The base thigh is what is cleared. Another set's body armour over the thigh is not looked at (its own Amount moves it out; the slider can simply be
 turned up further). `metrics.boot_top[slot]` = `{vertices, above_ring, below_ring, candidates, deep, unreachable, taper_vertices, face_guard, clear_mm, below_mm,
-taper_mm, moved, moved_below_ring, move_mm_max, move_mm_mean, inside_before, deepest_before_mm, min_clear_mm [Amount 0, Amount 100], folds, seconds, inside}`; `inside` is the inside
+taper_mm, hop, hop_vertices, seam_low_mm, fold_lifted, folds_first, fan_centres_moved, moved, moved_below_ring, move_mm_max, move_mm_mean, inside_before, deepest_before_mm, min_clear_mm [Amount 0, Amount 100], folds (at weights 1 and 2), seconds, inside}`; `inside` is the inside
 curve (`weight_curve`: the format of "Inside curve") of the garment faces wholly above the ring along the WEIGHT of the target, at Amount 0, which
 gives the slider's automatic value. A boot with nothing above the ring to move has no target (`limb_morphs_skipped`).
 **Examples** (scratch builds, the share of the shaft above the knee that is inside the thigh, as built -> weight 1): breastplate_07 dwarf_female
@@ -748,6 +788,320 @@ along the Amount slider, 4 of them left by the fold guard. A mirrored outfit wit
 wide cuff over a very small generated hand) closes its cuffs with the new strips instead of two end caps, but the strips come out turned over
 there (back faces of about 1 cm2 at each wrist where the caps were; outfit wrist rings 1/8 -> 0/8 open edges, +2 edges with three faces).
 `layers.HEM_SPLIT = False` is the old behaviour.
+
+## Triangle quality at the seams (user 2026-12-10: "it sometimes creates very small triangles")
+
+Measured first on the 947 published builds (min corner angle under 5 degrees, area under 1 mm2 or an edge under 2 mm = a "bad" triangle): 3.8 % of
+the generated garment triangles are bad anywhere (inherited from the generated mesh); within 5 mm of a ring 15.5 % are under 5 degrees, but that
+is 1,115 triangles in all; the end-cap fans are the large excess (82,751 cap triangles, and 25-33 % bad on the caps of a divided sleeve's elbow
+border). What changed:
+
+- **The elbow cut slides near vertices onto the plane** (`cut_at_plane(frac, max_snap)`, `ELBOW_CUT_SNAP_FRAC` = 0.25, `ELBOW_CUT_SNAP_MAX_MM` =
+  10). The 3 mm snap is tiny against a low-poly sleeve's 20-60 mm edges, so the plane left crossings a few mm from a vertex: strips of sliver
+  triangles along the cut and an uneven border (5 of 29 border edges under 2 mm on african_tribal_05 human_male 0p2). Now a vertex whose edge
+  crosses the plane within a quarter of the edge's length from it (and at most 10 mm from the plane) slides ALONG that edge to the crossing (its
+  most direct edge first; it stays on the garment's surface), unless a face at the vertex would turn over or lose 90 % of its area. Notes:
+  `load.arm_garment.elbow_cut.<s>.slid`.
+- **End caps are triangulated in the rim's plane** (`END_CAP_MESH`, `cap_triangulation`, `_cap_loop`): an opening whose rim is ONE simple loop
+  (seen in its best-fit plane) gets the Delaunay triangulation of its rim vertices, with the rim's centre as one more point when that is the
+  better of the two (the mean of the worst quarter of the min angles), instead of the fan to the centre. Any other opening (several loops
+  meeting at a vertex, a rim through a three-way edge, a rim that crosses itself in its plane, a Delaunay that misses a rim edge) keeps the fan.
+  The centre point is a fixed combination of the rim's vertices, so it moves with the rim along the slider exactly as the fan's centre did; the
+  loop starts at its smallest vertex, so the two layers of a divided sleeve get the same cap on the shared border. A cap has at most ONE vertex
+  of its own (limb_morphs' "vertices only fan faces use" and the knee cop's fan rule read it as before). Notes: `end_caps.meshed`. On 1,248
+  rims of published builds: 9.0 % -> 7.3 % bad cap triangles (25 % of the rims keep the fan).
+- **The end cap at the neck is skin** (user 2026-12-11, `NECK_END_CAP_SKIN`, `NECK_END_CAP_REACH` = 2.0, `neck_spots`): an end cap takes the
+  colour of the garment faces round its rim, so a high collar that crosses the neck ring (african_ceremonial_outfit_05: a feather ruff on the
+  short-necked races) was closed by a pink (accent) lid that ran up inside the game head and showed at the chin and jaw. An opening whose rim
+  centre lies within 2 x a neck ring's radius of that ring's centre is now closed in skin (both the meshed cap and the fan; the parts as
+  before). A head with no ring between it and the body (the gnome's closed head) uses its lowest 15 % of height as the ring
+  (`NECK_SPOT_BAND`). Notes: `end_caps.neck_skin`. Of the 947 published builds, 288 (225 outfits, 58 body armours, in 61 sets) had a
+  garment-coloured lid there; the others were re-stamped (`restamp_baselines/2026-12-11_neck_cap_skin.json`).
+- **Tried and left off** (`SEAM_SPREAD_MM` = 0, `_spread_move`): carrying the seam vertices' move onto the ring into the layer as a smooth field
+  over 50 mm (or 100 mm) instead of the two follow rows. It removes most triangles the snap turns over (68 -> 20 over the five units below) but
+  shears every row in reach: more triangles under 5 degrees near the seams on every unit, more faces turning over along the slider on the
+  low-poly ones. Not changed either: `ELBOW_MIRROR_SNAP_MM` stays 40 (the mirrored forearms' borders are 11 - 21 mm from the worn arm's line on
+  the units measured: 10 mm would reopen the gap), and no re-triangulation / clean-up pass at the rings (ring-touching garment triangles were
+  0 - 2 % bad on four of the five units; the fifth's are the game body's own short edges on the seam band's inner ring).
+
+Scratch builds 2026-12-10 (`--cpu`, temporary folder, before -> after; "bad" as above; every build: status ok, no warning, 0 boundary edges in
+every layer, the same `ring_vertices`, snap folds and wall crossings as before; elbow border 0.00 mm apart at Amount 0 / 50 / 100, own and mirrored):
+
+| Unit | End-cap triangles bad | All triangles bad | Elbow border vertices r / l |
+| --- | --- | --- | --- |
+| african_tribal_05 human_male 0p2 (outfit) | 33.1 % of 329 -> 7.2 % of 279 | 8.4 % -> 7.6 % | 23 / 29 -> 20 / 22 |
+| african_tribal_05 dwarf_male 0p2 (outfit) | 23.4 % of 363 -> 6.5 % of 309 | 7.4 % -> 6.6 % | 23 / 19 -> 14 / 12 |
+| peasant_outfit_09 gnome_female 0p2 (outfit) | 12.0 % of 125, unchanged (its one bad rim is not a simple loop in its plane: the fan) | 6.8 %, unchanged | no divided sleeve |
+| chain_mail_05 orc_male 0p2 body_armor | 4.0 % of 25 -> 0.0 % of 23 | 0.8 %, unchanged | - |
+| chain_mail_05 orc_male 0p2 right_gauntlet_boot | 0.0 % of 60, unchanged | 1.0 %, unchanged | - |
+
+## Skin bridge at the shoe joins (user 2026-12-10; `SKIN_BRIDGE`, `skin_bridge`, prov `skinfill`, build.json `metrics.skinfill`)
+
+**Switched off (`SKIN_BRIDGE = False`, 2026-12-10).** Measured on colonial_warm_outfit_03 human_male it closed the shin gap with
+another outfit's knee shoes (uncovered shin 49-63 % -> 0.4-1.4 %), but with the outfit's OWN shoes the game skin then showed through its own
+trousers / shoe collars where those sit inside the game leg (623 cm2 at Amount 0, 147 cm2 at 100). Until the bridge is made a separate slot that
+only another outfit's shoes switch on, the app draws the race's bare lower leg under another outfit's knee-join shoes (aligned.js / mix.js,
+`ready.json` `shoes.bare_under`; `catalog.skin_filled` is false because builds carry no `metrics.skinfill`). The code and tests stay.
+
+User report: swapping an outfit's shoes leaves a blank band of shin. At the knee join a donor outfit that wore trousers over a low shoe has a
+`lower_leg.r/.l` that is only the floating shoe (no generated skin on the shin: the trousers stayed with its outfit layer; 0/5 knee ring edges
+joined), and the host's `outfit_above_knee` ends at the knee ring. Likewise a host whose own boot went up the shin has no skin on
+`outfit_above_ankle` / `_knee` down to the ring.
+
+For the shoe-join slots of an OUTFIT module only (`SKIN_BRIDGE_SLOTS`: `outfit_above_knee`, `outfit_above_ankle`, `lower_leg.r/.l`,
+`foot.r/.l`), after the layer is cut and morphed and before its caps: every knee / ankle ring of the slot that the layer's own faces do not
+join all round gets the GAME body's own faces of the slot (the output body the rings come from):
+
+- the faces that touch the ring (so the layer joins it all round and gets the normal ring cap), never one whose ring edge the layer already has
+  a face on; unless the layer covers every one of them (garment crosses the ring all round: nothing to bridge, the end caps close it as before);
+- the faces reached from those over faces the layer does not cover (`geodiv.covered_count`'s test: at least 3 of 4 samples have a layer face on
+  their normal line, 40 mm inside to 150 mm outside, at Amount 0 AND at Amount 100): the bare band down to the shoe's collar / up to the hem;
+- one more row of covered faces round that (the overlap, so there is no crack).
+
+Vertices of the added faces under the layer's own faces, and those only the overlap row has, are tucked `SKIN_BRIDGE_TUCK_MM` = 4 mm into the
+body; a vertex with garment of the whole MODULE inside the body behind it (the outfit's own trousers over this shoe's shin: generated legs are
+often thinner than the game leg) goes that much deeper, at most `SKIN_BRIDGE_UNDER_MM` = 20 mm more. Ring vertices never move. The faces are
+skin, prov `skinfill` (material `skin:skinfill`), the same at every Amount (no `fill` move), welded to the ring's vertices; they are pinned for
+the slider fold guard like the seam band. Slot notes `skin_bridge` = {faces, overlap_faces, tucked_vertices, tucked_under_garment, tuck_mm_max,
+area_cm2, rings {k: joined_before, status joined | covered | bridged | open, strip_faces, strip_covered, joined}}; a bridged ring's
+`seams.rings[k]` has `joined_before_bridge` (the body strip rule reads that: a ring only the bridge joined gets no seam band).
+**build.json `metrics.skinfill`** = {slot: true when every knee / ankle ring of that slot is joined, bridged or covered}: always there for an
+outfit built with the bridge (empty for a body without legs), absent in older builds; the app's `catalog.skin_filled` reads it and then stops
+drawing the bare lower leg under another outfit's knee shoes.
+
+Scratch builds 2026-12-10 (`--cpu`, 0p4c, human_male; host colonial_warm_outfit_03's `outfit_above_knee` + each donor's `lower_leg.r/.l`; the
+share of the game shins' surface with no composed face on its normal line, 6,000 samples; published builds -> with the bridge):
+
+| Donor | Knee rings joined (r, l) | Uncovered shin, Amount 0 | Amount 100 | Bridge skin with garment behind it and none in front, Amount 0 / 100 |
+| --- | --- | --- | --- | --- |
+| colonial_warm_03's own shoes | 0/5, 0/5 -> 5/5, 5/5 | 1.9 % -> 0.8 % | 1.4 % -> 0.0 % | 623 / 147 cm2 |
+| asian_warm_outfit_02 | 0/5, 0/5 -> 5/5, 5/5 | 49.3 % -> 0.5 % | 48.5 % -> 0.4 % | 489 / 91 cm2 |
+| colonial_warm_outfit_33 | 0/5, 0/5 -> 5/5, 5/5 | 63.0 % -> 1.4 % | 62.9 % -> 1.4 % | 259 / 87 cm2 |
+| colonial_warm_outfit_37 | 0/5, 0/5 -> 5/5, 5/5 | 61.7 % -> 1.2 % | 61.7 % -> 1.2 % | 212 / 88 cm2 |
+
+Every build: status ok, no warning, 0 boundary edges in every layer; `metrics.skinfill` true for all six shoe-join slots of the four units
+(the host's and the donors' `outfit_above_knee` knee rings are 'covered': their trousers cross the ring all round, nothing added there).
+
+**Known limits.** The game body's faces are coarse (the human knee ring has 5 vertices, the shin's rows are ~100 mm apart) and the tuck is per
+vertex: where a garment lies inside the game body BETWEEN two rows, or at the ring itself (ring vertices cannot be tucked), the bridge skin
+shows through it at a low Amount, as the game body's bare layers do (the figures above: the host's own trousers 8 - 19 mm inside the knee, a
+shoe collar 8 - 18 mm inside the shin). A bridge vertex tucked under the donor's own trousers leaves the shin up to 24 mm thin when that donor's
+shoes are worn with a host in shorts. `SKIN_BRIDGE = False` builds the layers as before (and writes no `metrics.skinfill`).
+
+## Stitch methods (user 2026-12-11; `layers.STITCH`, `STITCH_METHODS`, `stitch_of`, `build.py --stitch`)
+
+**Phase 1 of 3: geometry only, opt-in, scratch builds.** How a LIMB piece ends at its joint is a choice of four methods. Only the limb side
+changes and every method still meets the same game ring (or, `garment`, deliberately has no skin there), so the pieces stay swappable between
+sets. The limb pieces are (`STITCH_LIMBS`, `stitch_of`): a `right_gauntlet_boot` module's `lower_arm.l/.r`, `lower_arm_handfit.l/.r`,
+`lower_leg.l/.r`, `lower_leg_footfit.l/.r`, and an outfit's shoes `lower_leg.r/.l` (knee join) and `foot.r/.l` (ankle join). Never the outfit
+layers above them, the torso, an outfit's arm ends (`forearm_gen` / `hand_gen`) or the bare layers. The left pieces are cut from the mirrored
+module with the same method. The Boot tops flare (`limb_morphs.boot_top_flare`) and `limb_morphs.py` are unchanged, and nothing is subdivided:
+the only new vertices are the ones named below.
+
+`module_layers(..., stitch=)`, `build_module(..., stitch=)`, `build.py module ... --stitch weld|strip|socket|garment`. `weld` (also None) is
+the default and the build exactly as it was: the layer code is called without the argument, nothing is added to the fingerprint and the record
+has no `stitch` key (checked: five units rebuilt with the default after the change, `restamp.compare_build` against their builds from before it: all 50 slots identical bytes). Another method adds `stitch=<method>` to the fingerprint and is recorded as build.json `stitch`
+and `metrics.stitch` = `{slot: {method, constants, counts}}`, in the slot JSON as `stitch` (+ `bare_under: true` for `garment`) and
+`notes.stitch` (counts: `strip_faces`, `lip_faces`, `plug_faces`, `lips`, `cut_vertices`, `skin_faces`, `ring_vertices_pinned`). A stitch build
+has the unit's NORMAL build id prefix and pointer name: until phase 2 gives it a place in the app, build it only into a scratch folder (`--out`).
+Not for `body_armor` (a failed result, nothing written).
+
+| method | what the limb piece is | new vertices | provenance (`role:prov` materials) |
+| --- | --- | --- | --- |
+| `weld` (default) | `select_layer` -> `snap_to_rings` (the seam vertices moved onto the ring, `ROW_FRACS`, fold relax / collapse) -> the `BODY_BAND` strip -> `add_caps` / `add_end_caps` | the ring's, the band's, cap centres | `skin:seamband`, `skin:cap`, `<role>:endcap` |
+| `strip` ("clean transition strip") | the generated skin is CUT `STRIP_BACK_MM` inside the slot (not at the ring) and a strip of new triangles joins that border to the ring's own vertices; no snap, no follow rows, no fold relax, no body band; ring caps / end caps as weld | the ring's, the cut's crossings, cap centres | `skin:strip`, `skin:cap`, `<role>:endcap` |
+| `socket` ("socket & plug") | weld, but a garment rim an end cap would close flat gets an inward LIP, and a ring the layer's own skin joins all round gets a PLUG in place of the ring cap | one row per lip (+ at most a lid centre), one row per plug (+ at most an end centre) | `<role>:lip` (wall), `skin:lip` (lid), `skin:plug`, `skin:seamband` |
+| `garment` ("garment only") | the garment faces alone: no generated skin, no ring weld, no ring cap, no body band, nothing pinned at the ring; open rims get the lip | one row per lip (+ lid centre) | `<role>:lip`, `skin:lip` |
+
+**strip** (`select_layer(cut_mm=STRIP_BACK_MM)`, `_strip_snap`, `strip_to_rings`, `_zipper`). The cut is the level `STRIP_BACK_MM` = 30 of the same
+signed field along the game body that `select_layer` cuts the seam with (`ring_field`). A vertex whose edge crosses the cut within
+`STRIP_SNAP_FRAC` = 0.25 of the edge from it (at most `STRIP_SNAP_MAX_MM` = 10 from the cut) is ON the cut: a vertex only skin faces use slides
+along that edge onto it (`cut_at_plane`'s slide; not when a face at it would turn over), a garment vertex is never moved and counts as on the cut
+where it is; every other crossing is a new vertex, so the cut makes no slivers. The layer's border towards the ring is then every open edge
+between the ring and the cut: the cut's own edges and, where the layer's own garment hem lies nearer the ring than the cut (the skin under it is
+gone), the hem's edges, so the strip stops at the hem. A border vertex nearer the ring than `STRIP_MIN_MM` = 3, or past it (garment over the
+ring), gets no strip: the border there is an open arc and the end caps close that stretch as in weld. Per ring the border edges are chained into
+closed loops and open arcs; the ring's own vertices are added to the layer exactly as `snap_to_rings` adds them (the layer ends on them, they are
+the pinned `ring_v` of the Amount fill and of every guard, as in weld); a loop is joined to the whole ring, an arc to the ring vertices between
+its ends (by arc position along the ring, `_arc_of`). The triangles come from a dynamic programme over the two polylines that advances one side
+per triangle and makes the smallest corner angle as large as it can (ties: the larger sum of the triangles' smallest angles; a triangle facing
+the other way than the layer counts as worse than any angle). **Slivers (2026-12-11, after the first renders):** before the strip is made,
+`_strip_merge` merges away every border edge shorter than `STRIP_MIN_EDGE_MM` = 3 (one end snapped onto the other, existing vertex; shortest
+first) and the shortest edge (under `STRIP_SLIVER_EDGE_MM` = 20) of every skin face at the border with a corner under `STRIP_MIN_ANGLE_DEG` = 8
+(the wedge the cut leaves where it crosses a face at a flat angle); a vertex of a garment face never goes, and no merge that would turn a face
+over, pinch the mesh or leave a thinner face than there was (notes `seams.border_edges_merged`). The dynamic programme now first of all makes as
+few triangles under `STRIP_MIN_ANGLE_DEG` as the two polylines allow (then the largest smallest angle, then the sum), and judges the triangles
+with the border where `seam_blend` will put it (its skin vertices on the game body), so a triangle that is fine as cut but thin once blended is
+not picked. Apart from those merges no vertex of the layer moves, and no vertex but the ring's is added. The cut's
+vertices are ordinary skin vertices: `seam_blend` puts them on the game body and they move with the fill.
+
+**socket** (a) the LIP (`add_end_caps(lip=)`, `_lip_row`): an opening `add_end_caps` closes whose rim is one simple loop of GARMENT faces (a boot
+top, a glove cuff, a shoe collar) gets ONE row of new vertices: each rim vertex moved towards the limb's axis by `LIP_THICK_MM` = 8 (never more
+than `LIP_MAX_RADIUS` = 0.25 of its distance from the axis, never nearer than `LIP_CLEAR_MM` = 2 to the game body: shortened, to nothing where
+the rim itself is that near) and `LIP_DEPTH_MM` = 12 along the axis into the garment. The axis is the limb's bone line (`stitch_axis`: elbow -
+wrist - hand end, knee - ankle - foot end, `limb_morphs.chain_closest`) when it runs through the rim (within half the rim's mean radius of its
+centre), else the rim's own centre line (a finger hole, a slit). The rim is joined to the row (each quad split along its better diagonal; the
+role of the rim's face) and the row is closed like an end cap (`cap_triangulation`, else a fan), recessed, in SKIN (it is inside). The row has
+its rim vertex's move in every morph target (`fill`, `boot_top`, `glove_size`: `follow_apply`, also after the fold guards), a lid centre the
+weighted move of its row, so the lip keeps its shape along the sliders. An opening that is not one simple loop, whose rim has a skin face (a
+seam the skin joins only part of the way round), at the neck, or smaller than `LIP_MIN_RADIUS_MM` = 15 (mean distance of the rim from its
+centre) keeps the flat end cap; `end_caps.lips_skipped` says why. The lip's wall is not counted in the inside curve.
+(b) the PLUG (`add_plugs`, in place of `add_caps`): a ring the layer's own skin joins all round gets a skin skirt running on past the ring
+into the neighbouring slot: one new row = each ring vertex moved `PLUG_DEPTH_MM` = 30 along `-R['a']` (away from the slot) and `PLUG_INSET_MM`
+= 5 towards the ring's axis (at most `PLUG_MAX_RADIUS` = 0.25 of its distance from it), the ring joined to the row and the row's end closed.
+**The plug stays inside the game body (`_plug_fit`, 2026-12-11; on the orc the upper arm 30 mm past the elbow ring is thinner than the ring):**
+a row vertex that lies outside the game body, or less than `PLUG_UNDER_MM` = 2 inside it, goes further towards the axis until it is that far
+inside (at most `PLUG_TUCK_MAX_RADIUS` = 0.6 of its distance from the axis in all). Then every plug FACE is checked: a grid of samples
+(`PLUG_SAMPLES` = 6 steps a side) of each triangle must lie under the body's surface by `PLUG_UNDER_MM` x min(1, 2 w), w the sample's share of the
+row (0 on the ring, which is the body's own edge; the full 2 mm from mid-wall on). The row vertices of a failing face go further in (at least
+`PLUG_FIT_STEP_MM` = 2 a round, to the same 0.6), then the plug gets shorter there (x 0.75 a round, never under `PLUG_MIN_DEPTH_MM` = 8: a steeper
+wall), for at most `PLUG_FIT_ROUNDS` = 24 rounds. A ring whose plug still leaves the body keeps the ring cap of weld (`neck_caps[i].fallback:
+'cap'` with the reason; `notes.stitch.why.plug`). The notes of a plug carry `fit_rounds`, `depth_mm_min`, `inset_mm_max` and `max_outside_mm`
+(the largest signed distance of a sample off the ring; negative = inside). The plug is the same at every
+Amount and every other morph weight (zero move; pinned for the slider guard like `cap` / `seamband`).
+
+**garment** (`select_garment`): the layer is the module's garment faces of the slot alone (the same garment rule as weld). It has no seam: no
+ring vertex, nothing pinned (`ring_v` is empty, so `coherent_fill`'s ramp is 1 everywhere and `RING_TAPER_MM` does nothing: a collar or cuff
+next to the joint lifts freely), no seam blend, no ring cap, no body band. Every open rim gets the lip of (a). The slot JSON says
+`"stitch": "garment", "bare_under": true`: the app is to draw a bare limb under the piece. A slot with no garment at all is
+skipped as before (an optional pair is dropped, a required slot fails the build with "no garment found").
+**The under-limb (`under_limb`, 2026-12-11; the race's bare limb is thicker than many generated garments and came through them at Amount 0):**
+every garment piece is written with its own bare limb, the slot file `<slot>_under.glb` / `.json` (+ `scenes/<slot>_under__a0.npz`) next to it
+in the same build, and the piece's JSON says `"under": "<slot>_under"` (`null` only when it could not be made: the app then draws the plain bare
+limb; `notes.under` has the counts or the error). It is exactly the bare layer of that slot (the game body's faces of the slot with their ring
+caps: same vertices, same faces, role skin, materials `skin:game` / `skin:cap`, NO morph target, as the bare layers have none) with every vertex
+that lies under the piece's garment at Amount 0 moved towards the limb's bone line (`stitch_axis`) until it is `UNDER_CLEAR_MM` = 2 inside the
+garment. Under garment = the line from the vertex outwards (away from the bone line) meets the garment (moved only when nearer than the
+clearance) or, when it does not, the line inwards meets it before the bone line (the limb pokes through). The ring's vertices (the joint the
+limb welds to) and the cap centres never move; no move is more than `UNDER_MAX_RADIUS` = 0.85 of the vertex's distance from the bone line. Faces
+with all three corners under garment are checked on a grid (`UNDER_SAMPLES` = 4) and their corners moved on until the samples are inside too
+(at most `UNDER_ROUNDS` = 8; `notes.under.left` = faces still not inside). A face ACROSS the garment's rim (a corner under it, a corner past
+it or on the ring: `rim_faces`) is left as the vertex rule makes it: with no new vertex it cannot follow the rim, so a wedge of skin can still
+show there at Amount 0 (the ankle ring of a shoe whose collar is narrower than the game ankle). The under-limb is not a slot of the build
+contract (not in `res['slots']`, so not in build.json `slots`); `metrics`-wise a slot's `under` notes ride in `_slot_metrics(...)['under']`.
+
+**Why a method did nothing (`notes.stitch.why`, `notes.stitch.no_op`).** Where the geometry gives a method nothing to do, the slot's notes say
+so: `why` = {feature: reason} for each feature of the method that was not made (`strip`; `plug`, `lip`; `skin`, `lip`), e.g. `plug: 'the piece
+has no generated skin here (its garment crosses the ring)'`, `plug: 'the skin joins no ring all round (the garment crosses the ring)'`,
+`plug: 'ring cap kept: a plug face would leave the game body ...'`, `lip: 'the garment has no open rim'` / `'no rim for a lip: not a garment rim'`,
+`skin: 'the piece has no generated skin to leave out ...: the same piece as socket'`. `no_op` (the reasons joined) is only there when NONE of the
+method's features applies, i.e. the piece is the welded one.
+
+**Stitch pack (user 2026-12-11: "just do all of them and have them selectable quickly").** `module_layers(mod, lod, out_dir, mirror=None,
+arm_align=None, stitch=('strip', 'socket', 'garment'))`: with a tuple / list of methods (any of `STITCH_METHODS`, each once; `weld` allowed)
+ONE run builds only the LIMB pieces (`STITCH_LIMBS`), once per method, after the shared work is done once (load / prep, limb centring, the hand
+and foot fits, the mirrored module, an outfit's arm fit, elbow cut and shoe masks). No other slot is made (no outfit layers, no arm ends; an
+outfit's Mirror choice is not applied: the shoes never depend on it), so `res['slots']` is empty and `expected` / `optional` are `[]`. Files:
+`<slot>__<method>.glb` / `.json` and `scenes/<slot>__<method>__a0.npz` / `__a100.npz` (`PACK_SEP` = `__`), a garment piece's under-limb
+`<slot>__garment_under.*`; the JSON's `slot` is the file stem, `pack_slot` the slot, `stitch` the method. The result carries `stitch_pack` =
+`{methods, sep, limbs: [the limb slots this unit may have], slots: {method: {slot: metrics + file (stem), under (stem or None), seconds}},
+skipped: {method: {slot: reason}}, skinfill: {method: {slot: bool}}, files: {method: {slot: stem}}, under: {method: {slot: stem}},
+seconds: {method: s}, memo: {made, reused}}`. A method that fails on one piece is recorded in `skipped` and the rest is still made; per method a
+limb piece exists on both sides or not at all. Each file is byte for byte the GLB of the separate `stitch=<method>` build (checked on the five
+units: 112 files). Within a pack the Amount fill and the inside curve (most of a piece's time) are remembered per exact layer (`_memo`), so
+methods that leave the same mesh (a piece with no generated skin: strip = socket up to the lips) share them. Outside a pack nothing is
+remembered and the weld path is the code it was.
+
+Measured (scratch builds 2026-12-11, `--cpu`, the right pieces; "near" = faces within 60 mm of the joint's ring (80 mm of its vertices); "bad" = a triangle with a
+corner under 5 degrees, an area under 1 mm2 or an edge under 2 mm, backing faces not counted; open / non-manifold edges by position; "turned" =
+faces whose normal reverses between Amount 0 and 100):
+
+| unit, slot | method | faces | near | bad near (all) | open / non-manifold edges | turned | new faces by provenance |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| padded_orc `lower_arm.r` | weld | 348 | 92 | 1 (4) | 0 / 0 | 0 | cap 17, seamband 34 |
+| padded_orc `lower_arm.r` | strip | 350 | 94 | 1 (3) | 0 / 0 | 0 | cap 17, strip 35 |
+| padded_orc `lower_arm.r` | socket | 382 | 125 | 1 (4) | 0 / 0 | 0 | plug 51, seamband 34 |
+| padded_orc `lower_arm.r` | garment | 300 | 30 | 1 (5) | 0 / 0 | 0 | lip 30 |
+| padded_orc `lower_leg.r` | weld | 236 | 68 | 0 (1) | 0 / 0 | 0 | endcap 9 |
+| padded_orc `lower_leg.r` | strip | 236 | 68 | 0 (1) | 0 / 0 | 0 | endcap 9 |
+| padded_orc `lower_leg.r` | socket | 254 | 86 | 0 (1) | 0 / 0 | 0 | lip 27 |
+| padded_orc `lower_leg.r` | garment | 254 | 86 | 0 (1) | 0 / 0 | 0 | lip 27 |
+| chain_orc `lower_arm.r` | weld | 2852 | 83 | 0 (22) | 0 / 0 | 0 | cap 17, seamband 34 |
+| chain_orc `lower_arm.r` | strip | 2880 | 110 | 0 (24) | 0 / 0 | 0 | cap 17, strip 45 |
+| chain_orc `lower_arm.r` | socket | 2886 | 116 | 0 (22) | 0 / 0 | 0 | plug 51, seamband 34 |
+| chain_orc `lower_arm.r` | garment | 2820 | 14 | 0 (26) | 0 / 0 | 0 | lip 54 |
+| chain_orc `lower_leg.r` | weld | 2400 | 264 | 8 (27) | 0 / 2 | 0 | endcap 15 |
+| chain_orc `lower_leg.r` | strip | 2396 | 257 | 10 (29) | 0 / 2 | 0 | endcap 17, strip 4 |
+| chain_orc `lower_leg.r` | socket | 2400 | 264 | 8 (27) | 0 / 2 | 0 | endcap 15 |
+| chain_orc `lower_leg.r` | garment | 2420 | 282 | 10 (29) | 0 / 2 | 0 | lip 45 |
+| padded_gnome `lower_arm.r` | weld | 248 | 132 | 5 (6) | 0 / 0 | 0 | endcap 11 |
+| padded_gnome `lower_arm.r` | strip | 246 | 128 | 2 (3) | 0 / 0 | 0 | endcap 12, strip 2 |
+| padded_gnome `lower_arm.r` | socket | 248 | 132 | 5 (6) | 0 / 0 | 0 | endcap 11 |
+| padded_gnome `lower_arm.r` | garment | 272 | 155 | 2 (3) | 0 / 0 | 0 | lip 42 |
+| colonial_human `foot.r` | weld | 34 | 21 | 0 (0) | 0 / 0 | 0 | endcap 6 |
+| colonial_human `foot.r` | strip | 34 | 21 | 0 (0) | 0 / 0 | 0 | endcap 6 |
+| colonial_human `foot.r` | socket | 46 | 33 | 0 (0) | 0 / 0 | 0 | lip 18 |
+| colonial_human `foot.r` | garment | 46 | 33 | 0 (0) | 0 / 0 | 0 | lip 18 |
+| colonial_human `lower_leg.r` | weld | 108 | 0 | 0 (1) | 0 / 0 | 0 | endcap 7 |
+| colonial_human `lower_leg.r` | strip | 108 | 0 | 0 (1) | 0 / 0 | 0 | endcap 7 |
+| colonial_human `lower_leg.r` | socket | 122 | 0 | 0 (1) | 0 / 0 | 0 | lip 21 |
+| colonial_human `lower_leg.r` | garment | 122 | 0 | 0 (1) | 0 / 0 | 0 | lip 21 |
+| noble_human `foot.r` | weld | 66 | 47 | 1 (5) | 0 / 0 | 0 | endcap 6 |
+| noble_human `foot.r` | strip | 66 | 47 | 1 (5) | 0 / 0 | 0 | endcap 6 |
+| noble_human `foot.r` | socket | 84 | 65 | 2 (6) | 0 / 0 | 0 | lip 24 |
+| noble_human `foot.r` | garment | 84 | 65 | 2 (6) | 0 / 0 | 0 | lip 24 |
+| noble_human `lower_leg.r` | weld | 226 | 70 | 3 (13) | 0 / 1 | 0 | endcap 19 |
+| noble_human `lower_leg.r` | strip | 226 | 70 | 3 (13) | 0 / 1 | 0 | endcap 19 |
+| noble_human `lower_leg.r` | socket | 264 | 75 | 4 (15) | 0 / 0 | 0 | lip 57 |
+| noble_human `lower_leg.r` | garment | 264 | 75 | 4 (15) | 0 / 0 | 0 | lip 57 |
+
+All 20 builds `ok` with no warnings (weld rebuilt with this code: all 50 slots identical bytes to the builds from before the stitch methods);
+over all 28 slots per method (both sides, the fitted pairs included) no method has an open edge, none adds a non-manifold edge to weld's (weld /
+strip 10, socket / garment 8), and no face turns between Amount 0 and 100. What the numbers and the renders show (2026-12-11, second round):
+- **strip** differs where the piece has generated skin between the garment and the ring: the two orc gloves and a little on the gnome glove and the
+  chain boot. With the merges (chain_orc glove: 6 merges, padded_orc glove: 1) and the blend-aware triangles its bad faces near the ring are
+  at most weld's on every unit but one: chain_orc's boots, 10 against weld's 8. Those 10 are the generated chain mail's own garment faces (the
+  garment method has the same 10); weld has 8 because its snap happens to collapse two of them, and strip never moves garment.
+- **socket**: the plug (both orc elbows, 51 faces) is inside the game body everywhere: no sample of a plug face outside it, the nearest sample off
+  the ring 0.26 mm under the surface (0.04 mm before the face check, where 2 faces failed the margin), the row 13.8 / 15.6 mm in at most. The
+  "plug through the upper arm" of the first renders was mostly the renders themselves (whole triangles sorted by depth); `renders2/` uses a depth
+  buffer. Where the garment crosses the ring there is no plug (`why.plug`), where the rim is not one simple garment loop no lip (`why.lip`).
+- **garment**: with the under-limb the bare skin no longer comes through the piece where the limb is under garment (outfit shoes: the under-limb
+  has the bare limb's faces (armour 260 / 212, the gnome's arm 72, outfit shoes 66 / 32), 50 to 100 % of its free vertices moved, 15 to 55 mm
+  on average: the game hands and feet are much wider than the generated ones). What is left is at the rim: faces between a vertex under the garment and one past it / on the ring (`rim_faces`).
+
+Tests: `test_build.py::StitchTest` (the fingerprint, weld = the call and record as before, a method recorded, not for body armour, the CLI) and
+`RealCodeTest.test_stitch_strip_joins_the_cut_to_the_ring_vertices`, `test_stitch_lip_adds_one_row_that_keeps_the_rim_move`,
+`test_stitch_plug_is_a_static_skirt_past_the_ring` (with the face check and the ring-cap fallback),
+`test_stitch_strip_merges_short_border_edges_and_avoids_thin_triangles`, `test_stitch_garment_under_limb_lies_inside_the_garment`,
+`test_stitch_pack_memo_reuses_only_identical_layers`, `test_stitch_garment_keeps_no_skin_and_pins_nothing` (synthetic limbs, the real code).
+
+## Stitch pack (user 2026-12-11; `build.py --stitch-pack`, `build_module(stitch_pack=True)`, `pack_layers`)
+
+User: "just do all of them and have them selectable quickly in the web app". Instead of a build per chosen method, every unit with limb
+pieces gets ONE extra build, the **stitch pack**, beside its normal build and never in place of it: only the LIMB pieces (`PACK_LIMBS` =
+`layers.STITCH_LIMBS`), once per non-weld method (`PACK_METHODS` = strip, socket, garment), from one shared run of the layer code
+(`layers.module_layers(stitch=(methods...))`: the module is loaded, aligned and fitted once and the method-independent work is reused;
+`pack_layers` is the one function that calls it, and falls back to a run per method with a layer code that has no shared run).
+Measured (CPU, human_male, 0p4c): an armour gauntlet / boot unit 102 s for the pack against 58 s for its normal build (32 files: 8 limb
+slots x 3 methods + 8 under-limbs); an outfit's shoes 31 s against 135 s (16 files).
+
+* **Names.** Tag `<lod>__stitch` (`STITCH_PACK`): build id `<lod>__stitch-<fp[:12]>`, pointer `current_<lod>__stitch.json`, failure file
+  `last_failure__stitch.json`. Slots `<slot>__<method>` (`pack_key`; files `<slot>__<method>.glb` / `.json`, scenes
+  `<slot>__<method>__a0.npz` / `__a100.npz`), and for a garment-only piece its under-limb `<slot>__garment_under` (no morph target): the
+  layer code's own pack names (`layers.PACK_SEP`), nothing is renamed. The slot JSON says `slot` = the pack name, `pack_slot` = the plain
+  slot, `stitch` = the method, `under` = the under-limb's pack slot, `notes.stitch.no_op` / `.why` = what the method did not do.
+* **Fingerprint** `stitch_pack_fingerprint(fp)` = sha256(`<the unit's normal fingerprint>:stitch-pack`), with the unit's Mirror choice in
+  the normal fingerprint as always: a pack is stale exactly when the unit's normal build is. Nothing about the fingerprint, the record or
+  the files of any other build changes (checked: see below).
+* **Record** (build.json = the pointer): `stitch_pack: true`, `methods`, `slots` ({glb, json, faces, size, sha256}), `metrics.stitch`
+  ({pack slot: {method, constants, counts, no_op?}}), `metrics.skipped` ({pack slot: why}), `metrics.pack` ({shared, seconds per method,
+  memo {made, reused}, limbs}), `mirror` when the unit is mirrored; NO `contract` / `required` / `optional`.
+* **Contract** (`validate_pack`, reached through `validate_build` for a record with `stitch_pack: true` or an `expect` that asks for one):
+  a kind with limb pieces, at least one slot, only pack slots of that kind's limb pieces, an under-limb only beside its piece, every slot
+  its own files with the recorded size / sha256, parsed whole, with the morph target `fill` (not an under-limb) and the recorded faces. A
+  pack is never valid where a unit's build is expected, and a unit's build never where a pack is.
+* **Single-method builds** (`--stitch garment`, scratch only): the under-limbs `<slot>_under.glb` / `.json` the layer code writes are
+  recorded as build.json `under` = {slot: {glb, json, faces, size, sha256}} (not slots of the contract).
+* **Failures.** A method that fails for a piece (or its pair) is skipped and recorded, the others are published; a run without any piece
+  is a failed build (`last_failure__stitch.json`; the unit's own files are never touched). Not with `--arm-align` / `--stitch`
+  (ValueError), not for body_armor.
+* **The app** (`tools/preview/v2/DESIGN_PHASE3.md` section X) queues it by itself for every approved unit whose layer build has limb
+  pieces, as a `layers` task behind every normal layer build, through `post_select.py module ... --stitch-pack`.
+
+```
+python tools/layers/build.py module <module_dir> --lod 0p4c --stitch-pack [--out DIR] [--cpu] [--force] [--expect-source-sha256 HEX] [--mirror ...]
+```
 
 ## Re-stamping after a code change (`restamp.py`, user 2026-12-05)
 
@@ -928,6 +1282,83 @@ elbow 147 s (a wide sleeve over the elbow: the sleeve runs through the ring on b
 offset 0.0000 mm at Amount 0 and 100, every ring edge two faces, the 12 stump caps per ring taken out. So the Elbow join welds where the skin
 reaches the elbow ring and behaves like a sleeve (end caps, no weld) where garment covers it; which one it is depends on the mesh.
 
+## Mirror in Aligned (user 2026-12-10; `layer_mirror.py`)
+
+The 3D tab's Mirror ("Mirrored outfits" above) is a BUILD INPUT: the module is mirrored before anything is cut, so trying it means Back to 3D and a
+full layer build (minutes per race). **Mirror in Aligned** is the fast way round, chosen per race in the Aligned modal: `layer_mirror.py` takes
+the layers a unit's normal layer build ALREADY published and mirrors them. No fit, no fill and no cut runs again; it takes about 8 to 11 s per
+race (2 s of that is Python start + the game body), against 140 to 430 s for the layer builds it was measured on.
+
+It is NOT part of the layer build: `build.py` never imports it and it is not in `build.CODE_DEPS`, so a normal build is not slower for it and
+never stale because of it. Only an UNMIRRORED `outfit` build can be mirrored this way (a unit mirrored in 3D is refused).
+
+    python tools/layers/layer_mirror.py <module>/layers --lod 0p2 --side left|right [--snap 1.0] [--source-variant hand] [--out DIR] [--force] [--gpu]
+    layer_mirror.mirror_build(layers_root, lod, side, snap=1.0, source_variant=None, out_root=None, force=False, gpu=False) -> dict
+
+**The result is a build of its own beside the source build**, in the builder's format (build.json, slot GLBs with the morph targets, slot
+JSONs, `scenes/`), checked with `build.validate_build` and published under the builder's publish lock of the folder; the source build and its
+pointer are never written:
+
+| source pointer | mirror pointers |
+| --- | --- |
+| `current_<lod>.json` | `current_<lod>__mleft.json`, `current_<lod>__mright.json` |
+| `current_<lod>__hand.json` (hand-aligned variant) | `current_<lod>__hand__mleft.json`, `current_<lod>__hand__mright.json` |
+
+Build id `<lod>[__hand]__m<side>-<fp12>`; fingerprint = sha256(source build id, source fingerprint, side, snap, `layer_mirror.py`). build.json
+has `aligned_mirror` = {side, snap, source_build_id, source_fingerprint, source_tag} and `metrics.layer_mirror` (per slot: faces, snapped /
+split / seam vertices, open and non-manifold edges, fold guard, ring matches, seconds); `mirror` (the 3D choice) stays absent. A mirror build
+is out of date, and simply made again, when the source build, the snap or the file changes. `restamp.py` ignores these pointers.
+
+**The outfit's body layers** (`outfit`, `outfit_above_knee`, `outfit_above_ankle`) are read from the source GLBs (positions and the morph
+targets `fill` / `fill_shoulders`, welded; `backing` faces dropped), then (`mirror_layer`):
+
+1. the plane is the GAME body's sagittal plane (`fit_lab.mirror_plane`), as for the 3D Mirror;
+2. **centre snap** as the 3D Mirror's (snap = % of the game body's height, 0 to 3, default 1.0): an end of an edge crossing the plane within the
+   snap distance is moved onto the plane. Vertices on a game-body vertex and skin that does not move with the slider (seam rings, ring-line
+   vertices, the seam band, ring caps) are never moved;
+3. faces still crossing are split on the plane (`outfit_mirror.split_faces`), the base position AND the morph move interpolated on every split
+   edge; the chosen anatomical half is kept;
+4. a vertex on the plane gets no morph move across it (x = 0 in every target), and a kept vertex whose move would cross the plane is stopped on
+   it: the centre seam stays welded at every Amount and Shoulders value;
+5. a kept vertex that only TOUCHES the plane (the kept half does not end there) is put 0.01 mm into the kept half, so no edge carries four faces;
+6. the builder's fold guard (`layers.patch_fold_guard`) runs on the faces within two rings of the seam, and only on faces this step made turn
+   (the source's own turning faces, the builder's seam curtains, are left as built); nothing away from the seam changes, so the borders to
+   the shoes and the arm ends keep their exact moves;
+7. the half is reflected (winding flipped, provenance `tripo` -> `mirror`), the plane vertices shared by both halves;
+8. a reflected vertex whose source lies on a game-body vertex is put on the game vertex of the other side (within 1 mm), so the seams to the
+   bare layers are exact.
+
+Then the builder's finishing steps run on the new layer: the inside curve (`layers.inside_curve`; with the shoulder split the two weighted
+curves), the back-face pass and `layers.write_layer`.
+
+**Shoes** (`lower_leg.r/.l`, `foot.r/.l`): the source's files, byte for byte (the shoes always come from the right).
+
+**Arm ends**: both arms get the CHOSEN side's. `forearm_gen` / `hand_gen` of the chosen side are the source's files; the other side's are
+their plain reflection (`reflect_layer`: every vertex, the morphs and the backing faces). Outfit and forearm are reflected by the same rule,
+so a divided sleeve's elbow border meets on the reflected side exactly as it does on the chosen side (measured: the same gap to 0.0001 mm at
+Amount 0 / 50 / 100). The source's `_fromr` / `_froml` slots are not carried (they were fitted to the other upper sleeve), so the app offers
+no "Arm ends from" on a mirror build; Game hands (wrist / elbow) work as before. An arm end the chosen side does not have is on neither arm.
+
+**Measured on published builds** (2026-12-10, output in a scratch folder; CPU): african_tribal_outfit_05 human_male left / right,
+asian_warm_outfit_09 gnome_female left / right, dwarf_female left, human_male left / right (the last three contract 4, sleeves divided at the
+elbow): 8.0 to 11.1 s each; 0 open edges along the seam and the same open-edge count as the source everywhere; symmetry of every layer at
+Amount 0 / 50 / 100 within 0.0001 mm; the vertices shared with the bare layers and the ankle shoes are still shared exactly; the share of
+garment more than 5 mm inside the body differs from the source's by about 3 points at most (it is another mesh: one half twice).
+
+**Known limits.** (a) The left shoe of an outfit is the mirror of the right one, while the outfit's own left leg is the generator's: in the
+SOURCE build the knee-join shoe shares its ring vertices with the outfit on the right leg only. Mirror Right gives both legs that exact seam;
+Mirror Left gives both legs the left leg's (looser) one. (b) An edge that lies on the plane between two seam vertices with kept faces on both
+sides is left as it is (reported in `metrics.layer_mirror.slots.<slot>.nonmanifold_edges`; 1 edge on 2 of the 7 measured builds). (c) Faces
+thinner than 1 mm can remain along the seam when the snap is small (`seam_faces.thinner_than_1mm`); a larger snap removes them.
+
+**In the app** (`tools/preview/v2/DESIGN_PHASE3.md` section V): a per-race Mirror box in the Aligned modal, the app's own mirror lane
+(`tools/preview/v2/mirror_lane.py`, one at a time, never the layer-build queue), `pipeline_v2.json` `aligned_mirror`, and the Aligned approval
+freezing exactly the mirror build shown (`ready.json` `races.<race>.mirror`).
+
+Tests: `python tools/layers/test_layer_mirror.py` (the choice and names, both sides with the two morph targets, the plane seam at every slider
+mix, rings pinned and matched, a move across the plane, a surface that only touches the plane, the GLB round trip, a whole mirror build on the
+gnome body, the refusals).
+
 ## API (`build.py`)
 
 ```python
@@ -983,7 +1414,7 @@ the module folder or the checkout: traced 2026-12-04 for all three module kinds)
 ## CLI
 
 ```
-python tools/layers/build.py module <module_dir> --lod 0p2 [--out DIR] [--cpu] [--force] [--expect-source-sha256 HEX] [--mirror none|left[:snap]|right[:snap]] [--arm-align hand]
+python tools/layers/build.py module <module_dir> --lod 0p2 [--out DIR] [--cpu] [--force] [--expect-source-sha256 HEX] [--mirror none|left[:snap]|right[:snap]] [--arm-align hand] [--stitch weld|strip|socket|garment] [--stitch-pack]
 python tools/layers/build.py bare <race> [--out DIR] [--cpu] [--force]
 python tools/layers/build.py parity <ref_dir> <ref_set> <new_dir> [--lod 0p2] [--json FILE]
 ```
@@ -1064,7 +1495,8 @@ module are another build), every repo-local file the build imports (`build.CODE_
 `tools/tripo_pipeline/{body_fit,align_body,fit_lab,gpu_geometry,rewear,portable}.py`, `tools/outfit_studio/core/transform.py`,
 `experiments/body_mask_20261104/bm_core.py`), `tools/preview/cache/bases/<race>.npz` and `<race>_rig.npz`, `<module>/fit/align.json`,
 `reduced/lod_error_<lod>.glb`, its `_colors.npz` (or `absent`), `reduced/manifest.json`, the lod string, and for an outfit unit with a Mirror choice
-`mirror=<side>:<snap>` (nothing without one), and for the hand-aligned variant build `arm_align=hand` (nothing without it; "Hand-aligned arm fit").
+`mirror=<side>:<snap>` (nothing without one), and for the hand-aligned variant build `arm_align=hand` (nothing without it; "Hand-aligned arm fit"),
+and for a limb stitch method other than weld `stitch=<method>` (nothing for weld; "Stitch methods").
 Source files are hashed with LF line endings.
 Bare: schema, kind, race, code, the two body caches. `build_id` = `<lod>-<fingerprint[:12]>` / `bare-<fingerprint[:12]>` (the hand-aligned variant:
 `<lod>__hand-<fingerprint[:12]>`, pointer `current_<lod>__hand.json`). CPU and GPU share a key
@@ -1122,6 +1554,12 @@ scratch output; eight modules + two bare races): every compared slot has the sam
   degrees and then reads symmetric; a symmetric mesh, a 1 degree turn, a turn under `YAW_FIX_MIN_GAIN`, a one-sided mesh and another module kind are untouched; the
   bare skin faces are not read).
   `test_build.py::RealCodeTest.test_a_hem_next_to_a_seam_is_split_at_the_ring`: `HEM_SPLIT` on a synthetic thigh (off: the gap; on: joined all round).
+  `test_build.py::RealCodeTest` (2026-12-10): `test_the_plane_cut_slides_a_near_vertex_onto_the_plane` (`cut_at_plane` `frac` / `max_snap`: no 5 mm
+  sliver, welded, the same area, nothing turned), `test_end_caps_are_triangulated_in_the_rim_plane` (`END_CAP_MESH`: closed and consistently wound,
+  roles, the extra point follows its rim, fewer slivers than the fan, the same cap from both sides of a border, two loops meeting at a vertex keep
+  the fan), `test_the_seam_move_is_spread_over_the_layer` (the `SEAM_SPREAD_MM` switch against the follow rows; held vertices stay),
+  `test_the_skin_bridge_joins_a_floating_shoe_to_its_ring` (`skin_bridge`: the ring joined all round, the overlap row tucked, deeper under the
+  module's trousers, nothing where garment crosses the ring / the ring is joined / it is no leg ring, never two faces on a ring edge).
   `python tools/layers/test_restamp.py` (under a second, the stub layer code): the baseline gives the old fingerprint, a dry run writes nothing,
   `--apply` re-stamps with the audit entry and the builder then answers `current`, a differing sample blocks the kind, stale-before builds stay.
 - `python tools/layers/test_outfit_mirror.py` (numpy only, under a second): the Mirror choice and its spec, the model plane, the split, and the

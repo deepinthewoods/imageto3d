@@ -90,6 +90,12 @@ export const api = {
   hands: body => request('/hands', { method: 'POST', json: body }),
   /** POST /api/v2/hand_align {id, race, on, rev}: an outfit race's "Align arms by hand" (user 2026-12-10); on also queues the hand-aligned variant build when it is missing. */
   handAlign: body => request('/hand_align', { method: 'POST', json: body }),
+  /** POST /api/v2/aligned_mirror {id, race, side: none | left | right, snap, rev}: an outfit race's Mirror in Aligned (user 2026-12-10); a side also starts the fast mirror build when it is missing. */
+  alignedMirror: body => request('/aligned_mirror', { method: 'POST', json: body }),
+  /** POST /api/v2/stitch {id, race, method: weld | strip | socket | garment, rev}: the Stitch method of a race's limb pieces (user 2026-12-11); a method other than weld also queues the unit's stitch variant build when it is missing. */
+  stitch: body => request('/stitch', { method: 'POST', json: body }),
+  /** POST /api/v2/decimate {id, race, ratio, distance_mm (null = the whole piece), skin_only, rev}: Bake = save the Decimate settings of a race's limb pieces and bake them (user 2026-12-11); ratio 1 = off. */
+  decimate: body => request('/decimate', { method: 'POST', json: body }),
   /** The Fit glove hands checkbox of one race of an armour set (Aligned, user 2026-12-01): {id, race, on: true|false, rev}. */
   handFit: body => request('/hand_fit', { method: 'POST', json: body }),
   /** The Fit boot feet checkbox of one race (with legs) of an armour set (Aligned, user 2026-12-01): {id, race, on: true|false, rev}. */

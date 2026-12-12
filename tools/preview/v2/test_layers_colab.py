@@ -14,6 +14,7 @@ import sys
 import time
 import types
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 for _p in (HERE.parent, HERE):
@@ -33,6 +34,12 @@ class LayersColabTests(Phase3Case):
         self.queue = taskqueue.for_root(self.root)
         self.settings_file = self.root / '.codex_jobs' / '_app' / 'settings.json'
         self.settings_file.parent.mkdir(parents=True, exist_ok=True)
+        # the dispatch limit is runtimes x `expected_slots` x 1.25: pin the CPU-HM shape (8 slots) these tests count with, whatever runtime
+        # the live layers_config.json names (standard CPU, 2 slots, since 2026-12-12)
+        real = orchestrator.colab_layers.load_config
+        patcher = mock.patch.object(orchestrator.colab_layers, 'load_config', lambda: real() | {'expected_slots': 8, 'dispatch_ahead': 0.25})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     # ------------------------------------------------------------------------------------------------------------ helpers
     def configure(self, location='colab', service=True, instances=1, **more):
@@ -91,6 +98,16 @@ class LayersColabTests(Phase3Case):
         self.assertEqual(hand, plain + ['--arm-align', 'hand'])
         local = orchestrator.Orchestrator.default_argv(me, {'lane': 'layers', 'args': args | {'arm_align': 'hand'}})
         self.assertEqual(local[-2:], ['--arm-align', 'hand'])
+
+    def test_a_stitch_pack_task_goes_to_colab_with_its_option(self):
+        """The stitch pack (user 2026-12-11; Colab too since 2026-12-12, `args.stitch_pack`): the Colab command carries --stitch-pack."""
+        args = {'module_dir': str(self.root / 'models/s/j1/human_male/outfit'), 'lod': '0p2'}
+        me = types.SimpleNamespace(root=self.root)
+        plain = orchestrator.Orchestrator.colab_argv(me, {'lane': 'layers', 'args': args})
+        pack = orchestrator.Orchestrator.colab_argv(me, {'lane': 'layers', 'args': args | {'stitch_pack': True}})
+        self.assertEqual(pack, plain + ['--stitch-pack'])
+        local = orchestrator.Orchestrator.default_argv(me, {'lane': 'layers', 'args': args | {'stitch_pack': True}})
+        self.assertEqual(local[-1], '--stitch-pack')
 
     def test_the_settings_are_validated_and_default_to_local(self):
         loaded = app_settings.load(self.root)

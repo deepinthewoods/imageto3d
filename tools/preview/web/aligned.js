@@ -32,10 +32,29 @@
 // fitted by the generated bare hand, kept beside the normal build) when it is missing, the box says "Building hand-aligned arms..." and the
 // normal build stays shown; once it is published `item.builds` IS that build (every layer of the unit), so everything below reads it without
 // knowing. Unticked the normal build is shown again at once. Approve sends the shown value of every race (`hand_align`).
+// Mirror in Aligned (user 2026-12-10; `item.aligned_mirror[race]`, an outfit unit): a per-race **Mirror** box, None (default) / Left / Right plus a
+// centre snap slider (% of the height). Unlike the 3D tab's Mirror (a build input: Back to 3D and a full layer build) this one mirrors the
+// LAYERS that are already built, in seconds (tools/layers/layer_mirror.py, the app's own mirror lane, not the layer queue). Saved at once (POST
+// /api/v2/aligned_mirror); the box says "Mirroring..." and the unmirrored build stays shown until the mirror build is published, then
+// `item.builds` IS the mirror build (every layer of the unit: both halves from the chosen side, both arm ends from that side's arm), so
+// everything below reads it without knowing. None shows the unmirrored build again at once. A unit mirrored in 3D shows "Mirrored in 3D"
+// (read-only: Back to 3D changes that one). Approve sends the shown choice of every race (`mirror`).
 // Arm ends from (user 2026-12-10): a build since then also has each arm end's reflection for the other side (forearm_gen_fromr.l, hand_gen_fromr.l,
 // forearm_gen_froml.r, hand_gen_froml.r; `item.hands[race].from_sides`), and the Hands box gains **Arm ends from** Own (default) / Right / Left:
 // both of the outfit's own arm ends from that arm. Shown only while own arm ends are in use (Game hands at the wrist, or Game hands off); saved
 // with the hands choice as `from` (no key = Own).
+//
+// Stitch and Decimate of the limb pieces (user 2026-12-11, DESIGN_PHASE3.md X; `item.stitch[race]`, `item.decimate[race]`): per race, for an
+// armour set's gloves / boots and an outfit's shoes only. **Stitch** (beside the Shoes Join menu of an outfit, in the box "Gloves and boots:
+// stitch and decimate" of an armour set): Current / Transition strip / Socket & plug / Garment only; saved at once (POST /api/v2/stitch). The
+// pieces of all three methods are in the unit's STITCH PACK, a layer build the server makes by itself for every unit with limb pieces, so
+// the menu switches at once; while the pack is not published the menu marks the methods "(building...)", the hint says so and the current
+// pieces stay shown. With a method chosen `item.builds` has that method's limb slots (`builds[unit].limbs` says so). A garment-only piece
+// (`limbs.bare_under`) is drawn over the build's own under-limb slot (`limbs.under`) or, without one, the race's bare limb. **Decimate**: a
+// ratio slider (1 = off), Distance from joint (mm, the last step = all) and Skin only; moving them only PREVIEWS, live, with the same code the
+// bake runs (decimate.js + glb_lite.js on the pieces' GLBs, the ring from the race's bare layer; debounced; shown from Blob urls). **Bake**
+// (POST /api/v2/decimate) saves the settings and makes the server bake them; until the bake is published and while the sliders differ from
+// the baked settings ("not baked") Approve is off. Approve sends `stitch`, `decimate` and `limbs` (the limb builds shown) for every race.
 //
 // Automatic Amount (user 2026-12-02, DESIGN_PHASE3.md K): an Amount that was never saved shows the server's automatic value
 // (`item.auto_amount[race][group].value`, from the builds' inside curves) marked "auto"; a saved one shows an "auto" button that deletes it again
@@ -75,9 +94,13 @@
 // drawn again when it changed). Layer urls carry the build id, so a rebuilt piece is always a new file.
 //
 // Keyboard (same rules as the other modals): the shortcuts only fire when no control has focus; after a slider / select / checkbox
-// changed, focus goes back to the dialog so Space and the arrows keep working.
+// changed, focus goes back to the dialog so Space and the arrows keep working. Backspace (Paint's Assign key, the mouse's side button C)
+// goes to the next race, like the race picker's > (user 2026-12-11).
+import { cardSettled } from './actions.js';
 import { api } from './api.js';
 import { createViewer, fetchGlb, hasGlb } from './viewer.js';
+import { parseGlb, writeGlb } from './glb_lite.js';
+import { MIN_RATIO, bareSlotFor, decimateGlb, ringFromBareCap } from './decimate.js';
 import { focusDialog, mutationKey } from './modal.js';
 import { refresh } from './state.js';
 import { toast } from './toast.js';
@@ -94,6 +117,18 @@ export const LIMBS = [
   { id: 'gloves', label: 'Gloves', limb: 'lower_arm' },
   { id: 'boots', label: 'Boots', limb: 'lower_leg' },
 ];
+/** Stitch methods of the limb pieces (user 2026-12-11): the server's ids and the menu's words. */
+export const STITCH_LABELS = { weld: 'Current', strip: 'Transition strip', socket: 'Socket & plug', garment: 'Garment only' };
+/** The unit of a set kind that holds its limb pieces, and their slots (builds.LIMB_SLOTS). */
+const LIMB_MODULE = { armour: 'right_gauntlet_boot', outfit: 'outfit' };
+const LIMB_SLOT_NAMES = {
+  armour: ['lower_arm.r', 'lower_arm.l', 'lower_arm_handfit.r', 'lower_arm_handfit.l', 'lower_leg.r', 'lower_leg.l', 'lower_leg_footfit.r', 'lower_leg_footfit.l'],
+  outfit: ['lower_leg.r', 'lower_leg.l', 'foot.r', 'foot.l'],
+};
+const DISTANCE_MAX = 300, DISTANCE_STEP = 10;        // mm; the slider's last step (DISTANCE_MAX + DISTANCE_STEP) = the whole piece
+/** A Decimate choice in words. */
+export const decimateText = c => (!c || !(c.ratio < 1) ? 'off'
+  : `ratio ${(+c.ratio).toFixed(2)}, ${c.distance_mm == null ? 'the whole piece' : `within ${c.distance_mm} mm of the joint`}${c.skin_only ? ', skin only' : ''}`);
 const usable = build => !!build && ['published', 'stale'].includes(build.status) && !!build.slots;
 const keyOf = (race, module) => `${race}/${module}`;
 const TASK_ACTIVE = ['queued', 'running', 'stalled'];
@@ -238,6 +273,16 @@ async function showComposite(modal, host, { readOnly }) {
   const fitPicks = { hand_fit: {}, foot_fit: {} };  // key -> race -> true | false: the Fit glove hands / Fit boot feet choice made here (saved in the background)
   const handPicks = {};                             // race -> {join: auto | wrist | elbow, game}: the Hands choice made here (saved in the background)
   const alignPicks = {};                            // race -> true | false: the Align arms by hand choice made here (saved in the background)
+  const mirrorPicks = {};                           // race -> {side, snap} | null: the Mirror in Aligned choice made here (saved in the background)
+  const stitchPicks = {};                           // race -> weld | strip | socket | garment: the Stitch method picked here (saved in the background)
+  const decForms = {};                              // race -> {ratio, distance_mm, skin_only}: the Decimate sliders as moved here (a preview until Bake)
+  let preview = null;                               // the live Decimate preview: {key, race, urls: {slot: blob url | source url}, before, after}
+  let previewTimer = null;
+  let previewSeq = 0;
+  let previewing = false;
+  const parsedGlbs = new Map();                     // source url -> parsed GLB (glb_lite), the last few
+  const bareRings = new Map();                      // bare url -> rings (decimate.ringFromBareCap)
+  const blobUrls = new Set();                       // every Blob url made here (revoked when replaced and at teardown)
   const layerLists = new Map();                     // race -> GET /api/v2/layers response (possibly out of date: see listState)
   const listState = new Map();                      // race -> {sig, stale, pending}: what the kept list was read for (listCurrent)
   let prefetchGen = 0;                              // bumped to stop a running background prefetch
@@ -274,7 +319,7 @@ async function showComposite(modal, host, { readOnly }) {
   };
   const top = h('div', { class: 'aligned-top' },
     h('span', { class: 'entry-picker' }, ...setButtons), h('strong', { class: 'set-title', text: card.title || pretty(card.name) }),
-    h('span', { class: 'entry-picker' }, button('‹', () => raceStep(-1), '', 'Previous race'), raceSelect, button('›', () => raceStep(1), '', 'Next race')));
+    h('span', { class: 'entry-picker' }, button('‹', () => raceStep(-1), '', 'Previous race'), raceSelect, button('›', () => raceStep(1), '', 'Next race (Backspace)')));
   modal.body.append(h('div', { class: 'aligned-view' }, top, h('div', { class: 'aligned-main' }, wrap, side)));
   const viewer = createViewer(wrap);
 
@@ -328,6 +373,48 @@ async function showComposite(modal, host, { readOnly }) {
   const alignText = h('div', { class: 'amount-row' });
   const handBox = h('div', { class: 'pick-box', hidden: true }, h('h3', { text: 'Hands' }),
     ...(readOnly ? [handText, alignText] : [gameLabel, handJoinPicker.node, handFromPicker.node, handHint, alignLabel, alignHint]));
+  // Mirror in Aligned (user 2026-12-10): None / Left / Right + the centre snap slider and a status line (Aligned), the approved choice as text (Completed)
+  const MIRROR_SIDES = { none: 'None', left: 'Left', right: 'Right' };
+  const mirrorPicker = stepper('Mirror', {
+    title: 'Mirror the built layers of this race: Left / Right = that anatomical half of the outfit plus its reflection (both arm ends from that arm; the shoes are unchanged). Takes a few seconds the first time, no layer rebuild',
+    onPick: value => pickMirror(value === 'none' ? null : { side: value, snap: mirrorChoice(race)?.snap ?? mirrorInfo(race)?.snap_default ?? 1 }),
+  });
+  const snapOut = h('output');
+  const snapInput = h('input', { type: 'range', min: 0, max: 3, step: 0.1, value: 1, 'aria-label': 'Centre snap',
+    oninput: () => { snapOut.textContent = `${(+snapInput.value).toFixed(1)}%`; },
+    onchange: () => { const now = mirrorChoice(race); if (now) pickMirror({ side: now.side, snap: +snapInput.value }); focusDialog(); } });
+  const snapRow = h('div', { class: 'amount-row', title: 'Centre snap, % of the height: vertices this close to the middle are moved onto it, so no tiny triangles are left along the seam' },
+    h('label', { text: 'Centre snap' }), snapInput, snapOut);
+  const mirrorHint = h('div', { class: 'hint' });
+  const mirrorText = h('div', { class: 'amount-row' });
+  const mirrorBox = h('div', { class: 'pick-box', hidden: true }, h('h3', { text: 'Mirror' }),
+    ...(readOnly ? [mirrorText] : [mirrorPicker.node, snapRow, mirrorHint, mirrorText]));
+  // Stitch and Decimate of the limb pieces (user 2026-12-11): the Stitch menu (moved beside the Shoes Join menu for an outfit), the Decimate
+  // sliders + Bake (Aligned), the approved choices as text (Completed)
+  const stitchPicker = stepper('Stitch', {
+    title: 'How the limb pieces (gloves / boots, shoes) are joined to the body at the seam: Current = welded as built; the other methods come from the stitch pieces built for every set (a method marked "building..." is shown as soon as they are)',
+    onPick: value => pickStitch(value),
+  });
+  const stitchHint = h('div', { class: 'hint' });
+  const stitchText = h('div', { class: 'amount-row' });
+  const ratioOut = h('output', { class: 'val' });
+  const ratioInput = h('input', { type: 'range', min: MIN_RATIO, max: 1, step: 0.05, value: 1, 'aria-label': 'Decimate ratio',
+    oninput: () => moveDecimate(), onchange: () => focusDialog() });
+  const ratioRow = h('div', { class: 'amount-row', title: 'Decimate: the share of the faces that may be removed which is kept (1 = off). A live preview; Bake keeps it' },
+    h('label', { text: 'Decimate' }), ratioInput, ratioOut);
+  const distOut = h('output', { class: 'val' });
+  const distInput = h('input', { type: 'range', min: 0, max: DISTANCE_MAX + DISTANCE_STEP, step: DISTANCE_STEP, value: DISTANCE_MAX + DISTANCE_STEP, 'aria-label': 'Distance from joint',
+    oninput: () => moveDecimate(), onchange: () => focusDialog() });
+  const distRow = h('div', { class: 'amount-row', title: 'Only faces within this distance of the joint ring (knee / ankle / elbow) are decimated; all = the whole piece' },
+    h('label', { text: 'Distance from joint' }), distInput, distOut);
+  const skinInput = h('input', { type: 'checkbox', onchange: () => { moveDecimate(); focusDialog(); } });
+  const skinLabel = h('label', { class: 'check', title: 'Decimate only the skin faces of the pieces (and the skin side of their border); the garment keeps every face' }, skinInput, 'Skin only');
+  const bakeButton = button('Bake', () => bakeDecimate(), '', 'Save these Decimate settings and bake them into the pieces');
+  const decHint = h('div', { class: 'hint' });
+  const decText = h('div', { class: 'amount-row' });
+  const limbTitle = h('h3', { text: 'Limb pieces' });
+  const limbBox = h('div', { class: 'pick-box', hidden: true }, limbTitle,
+    ...(readOnly ? [stitchText, decText] : [stitchPicker.node, stitchHint, ratioRow, distRow, skinLabel, bakeButton, decHint]));
   const toggles = viewToggles(viewer);
   // "Base outline": the race's bare game-body layers drawn as lines over the composition (remembered, on by default)
   let outlineOn = !!storage.get('aligned.outline', true);
@@ -341,7 +428,7 @@ async function showComposite(modal, host, { readOnly }) {
   });
   toggles.nodes.push(h('label', { class: 'check', title: 'Draw the base body this race is aligned to as a line outline' }, outlineInput, 'Base outline'));
   const notes = h('div', { class: 'layer-notes' });
-  side.append(...[amountBox, shoeBox, handBox, readOnly ? null : pickBox, fitUi.hand_fit.box, fitUi.foot_fit.box, h('div', { class: 'toggles' }, ...toggles.nodes),
+  side.append(...[amountBox, shoeBox, limbBox, handBox, mirrorBox, readOnly ? null : pickBox, fitUi.hand_fit.box, fitUi.foot_fit.box, h('div', { class: 'toggles' }, ...toggles.nodes),
     h('div', { class: 'hint', text: 'Hold Space: every layer at Amount 0.' }), notes].filter(Boolean));
 
   // ---- bottom bar ------------------------------------------------------------------------------------------
@@ -441,6 +528,54 @@ async function showComposite(modal, host, { readOnly }) {
   const alignOn = r => (alignInfo(r) ? alignPicks[r] ?? alignInfo(r).on : false);
   /** The hand-aligned build of a race is wanted and not shown yet because it is queued / being built. */
   const alignBusy = r => { const a = alignInfo(r); return !!a && a.on && !a.shown && (['queued', 'building'].includes(a.status) || TASK_ACTIVE.includes(a.task?.state)); };
+  // ---- outfit: Mirror in Aligned ----
+  /** {possible, in_3d, choice, shown, status, build_id, error, frozen, snap_default, snap_max, snap_step} of a race with an approved outfit
+   *  unit, else null (another kind, a server from before the control). */
+  const mirrorInfo = r => (kind() === 'outfit' && item?.aligned_mirror ? item.aligned_mirror[r] ?? null : null);
+  /** The Mirror choice shown for a race: {side, snap} | null (what was picked here, else the saved one; null for a unit mirrored in 3D). */
+  const mirrorChoice = r => { const m = mirrorInfo(r); return !m || !m.possible ? null : (r in mirrorPicks ? mirrorPicks[r] : m.choice); };
+  const sameMirror = (a, b) => (a?.side ?? null) === (b?.side ?? null) && (a ? a.snap === b?.snap : true);
+  /** The mirror build of a race is wanted and on its way (not shown yet). */
+  const mirrorBusy = r => { const m = mirrorInfo(r); return !!m && !!m.choice && !m.shown && ['queued', 'building', 'none'].includes(m.status); };
+  // ---- Stitch and Decimate of the limb pieces (user 2026-12-11) ----
+  /** {unit, method, methods, available, shown, status (of the unit's stitch pack), build_id, error, task, queue, slots, bare_under, under,
+   *  no_op, frozen} of a race with an approved unit with limb pieces, else null (a server from before the control). */
+  const stitchInfo = r => item?.stitch?.[r] ?? null;
+  /** The Stitch method shown for a race (what was picked here, else the saved one). */
+  const stitchOf = r => (stitchInfo(r) ? stitchPicks[r] ?? stitchInfo(r).method : 'weld');
+  /** The stitch pack of a race's unit is on its way (queued / being built, or about to be queued). */
+  const packBusy = r => { const s = stitchInfo(r); return !!s && (['queued', 'building', 'none'].includes(s.status) || TASK_ACTIVE.includes(s.task?.state)); };
+  /** A Stitch method of a race is chosen and its pieces are not shown yet because the pack is on its way. */
+  const stitchBusy = r => { const s = stitchInfo(r); return !!s && s.method !== 'weld' && !s.shown && packBusy(r); };
+  /** {unit, choice, shown, status, build_id, error, stats, source_slots, skin_only_default, min_ratio, frozen} of such a race, else null. */
+  const decInfo = r => item?.decimate?.[r] ?? null;
+  const decOff = r => ({ ratio: 1, distance_mm: null, skin_only: !!decInfo(r)?.skin_only_default });
+  /** The saved (= baked, or being baked) Decimate choice of a race, as a form (ratio 1 = off). */
+  const decSaved = r => decInfo(r)?.choice ?? decOff(r);
+  /** The Decimate sliders of a race: what was moved here, else the saved choice. */
+  const decForm = r => decForms[r] ?? decSaved(r);
+  const sameDec = (a, b) => (!(a.ratio < 1) && !(b.ratio < 1)) || (a.ratio === b.ratio && (a.distance_mm ?? null) === (b.distance_mm ?? null) && !!a.skin_only === !!b.skin_only);
+  /** The sliders of a race differ from its saved choice: what is shown is a preview, "not baked". */
+  const decDirty = r => !!decInfo(r) && !sameDec(decForm(r), decSaved(r));
+  /** The bake of a race's saved choice is on its way (not shown yet). */
+  const bakeBusy = r => { const d = decInfo(r); return !!d && !!d.choice && !d.shown && ['queued', 'building', 'none'].includes(d.status); };
+  /** The build (id) the limb pieces shown for a race come from: a stitch variant build / a bake, else null (the unit's own). */
+  const limbBuildId = r => item?.builds?.[stitchInfo(r)?.unit]?.limbs?.build_id ?? null;
+  const previewKey = r => JSON.stringify([r, decForm(r), decInfo(r)?.source_slots ?? null, bareOf(r)]);
+  /** {slot: url} of the limb pieces to show INSTEAD of the item's while a race's sliders differ from the bake: the un-decimated pieces
+   *  (sliders at off, or the preview not computed yet) or the preview's Blob urls; null = show what the item has. */
+  const previewUrls = r => (!decDirty(r) ? null : decForm(r).ratio < 1 && preview?.race === r ? preview.urls : decInfo(r).source_slots || null);
+  /** The url of an own limb piece `slot` of build `b` of race `r`: the preview's while there is one. */
+  const limbUrl = (r, b, slot) => previewUrls(r)?.[slot] ?? b.slots[slot];
+  /** What goes UNDER an own limb piece built as garment only ({key, url, ...} | null): the build's own under-limb slot, else the race's bare
+   *  limb (`plain` = the piece's plain slot name, the bare layer's). */
+  const underLayer = (r, b, slot, plain) => {
+    const limbs = b?.limbs;
+    if (!limbs || !(limbs.bare_under || []).includes(slot)) return null;
+    const own = limbs.under?.[slot] && b.slots[limbs.under[slot]];
+    const url = own || bareOf(r)[plain];
+    return url ? { key: `${plain}.bare`, url, set: null, title: own ? 'under the garment-only piece' : 'bare (under the garment-only piece)', group: null, morph: 1, under: true } : null;
+  };
   // ---- armour glove hand fit / boot foot fit (key = 'hand_fit' | 'foot_fit') ----
   /** The server knows the control (an app restarted since 2026-12-01): only then is it shown and args.<key> sent. */
   const fitApi = key => kind() === 'armour' && item?.[key] != null;
@@ -482,6 +617,8 @@ async function showComposite(modal, host, { readOnly }) {
   const seenIds = () => ({
     builds: Object.fromEntries(allUnitBuilds().map(([key, b]) => [key, b?.build_id ?? null])),
     bare: Object.fromEntries(raceList().map(r => [r, bareBuildId(r)])),
+    // the build the limb pieces of every race with the Stitch / Decimate controls come from (null = the unit's own)
+    limbs: Object.fromEntries(raceList().filter(r => stitchInfo(r)).map(r => [r, limbBuildId(r)])),
   });
 
   /** A layer slot of build `b` with the `fill_shoulders` target (build.json metrics.shoulders): {shoulders: true, morphShoulders} (the viewer
@@ -507,6 +644,8 @@ async function showComposite(modal, host, { readOnly }) {
     const bareLayer = (slot, fallback = false) => {
       if (bare[slot]) out.push({ key: slot, url: bare[slot], set: null, title: fallback ? 'bare (fallback)' : 'bare', group: null, morph: 1, fallback });
     };
+    /** The bare lower leg drawn under another outfit's knee-join shoe (key `<slot>.bare`; ready.json `shoes.bare_under`). */
+    const kneeUnder = slot => ({ key: `${slot}.bare`, url: bare[slot], set: null, title: 'bare (under the donor shoe)', group: null, morph: 1, under: true });
     if (bare.head) bareLayer('head');
     else notes.push('No bare layers for this race: build them first.');
     if (kind() === 'outfit') {
@@ -532,11 +671,17 @@ async function showComposite(modal, host, { readOnly }) {
           const slot = `${low}.${side}`;
           const found = donor ? (layerLists.get(race)?.layers || []).find(l => l.set === donor && l.kind === 'outfit' && l.slot === slot) : null;
           if (choice.source === 'own' && b.slots[slot]) {
-            out.push({ key: slot, url: b.slots[slot], ...own(), group: 'shoes', morph: amountOf(race, 'shoes') / 100, own: true,
+            const under = underLayer(race, b, slot, slot);            // a garment-only shoe (Stitch): the under-limb piece / the bare limb first
+            if (under) out.push(under);
+            out.push({ key: slot, url: limbUrl(race, b, slot), ...own(), group: 'shoes', morph: amountOf(race, 'shoes') / 100, own: true,
               ...(low === 'lower_leg' && b.metrics?.boot_top?.[slot] ? limbMorphs(race, 'boot_tops') : {}) });
           } else if (found) {
             // another set's shoe: moved by THIS set's shoes Amount (user 2026-11-28), not the donor's; its boot tops keep the donor's own value
-            out.push({ key: slot, url: found.url, set: found.set, title: found.title, group: 'shoes', morph: amountOf(race, 'shoes') / 100, donor: true,
+            // Knee join (user 2026-12-10): this outfit's layer ends at its own hem and the donor's lower_leg holds only the donor's shoe (+ its own skin
+            // where it was bare), so a band of shin would be empty: the race's bare lower leg goes underneath (what Barefoot draws)
+            if (low === 'lower_leg' && bare[slot] && !found.skinfill) out.push(kneeUnder(slot));
+            // (a donor's shoes are always its welded, un-decimated pair: `base_url` when its own set shows them stitched / baked)
+            out.push({ key: slot, url: found.base_url ?? found.url, set: found.set, title: found.title, group: 'shoes', morph: amountOf(race, 'shoes') / 100, donor: true,
               ...(found.amount_boot_tops != null ? { morphs: { [MORPH_GROUPS.boot_tops]: morphWeight('boot_tops', found.amount_boot_tops) } } : {}) });
           } else if (bare[slot]) {
             bareLayer(slot, choice.source !== 'bare');
@@ -582,14 +727,16 @@ async function showComposite(modal, host, { readOnly }) {
         const morphGroup = LIMB_MORPH_GROUP[limb];                    // glove_size | boot_tops
         if (choice === 'own' && usable(gear) && gear.slots[slot]) {
           const shown = variant && gear.slots[variant] ? variant : slot;
-          out.push({ key: slot, url: gear.slots[shown], ...own(), group, morph: amountOf(race, group) / 100, own: true,
+          const under = underLayer(race, gear, shown, slot);          // a garment-only piece (Stitch): the under-limb piece / the bare limb first
+          if (under) out.push(under);
+          out.push({ key: slot, url: limbUrl(race, gear, shown), ...own(), group, morph: amountOf(race, group) / 100, own: true,
             ...(gear.metrics?.[MORPH_GROUPS[morphGroup]]?.[shown] ? limbMorphs(race, morphGroup) : {}) });
           continue;
         }
         const found = donor && donorLayers(limb).length ? (layerLists.get(race).layers.find(l => l.set === donor && l.slot === slot)) : null;
         if (found) {
           // another set's piece: its own Amount; its Slim gloves / Boot tops target follows THIS race's slider when it has one, else the donor's value
-          out.push({ key: slot, url: found.url, set: found.set, title: found.title, group: null, morph: (found.amount ?? 100) / 100, donor: true,
+          out.push({ key: slot, url: found.base_url ?? found.url, set: found.set, title: found.title, group: null, morph: (found.amount ?? 100) / 100, donor: true,
             ...(found[`amount_${morphGroup}`] != null ? limbMorphs(race, morphGroup, found[`amount_${morphGroup}`]) : {}) });
         } else {
           bareLayer(slot, choice === 'own');
@@ -682,6 +829,8 @@ async function showComposite(modal, host, { readOnly }) {
     ownButton.disabled = donors.gloves === 'own' && donors.boots === 'own';
     drawShoes();
     drawHands();
+    drawMirror();
+    drawLimbs();
     for (const key of Object.keys(FITS)) drawFit(key);
     // buttons
     updateApprove();
@@ -819,6 +968,142 @@ async function showComposite(modal, host, { readOnly }) {
   }
 
   /** Why Approve is not possible right now, or null: decisions, stage, every unit of every race built, and the composition on screen complete. */
+  /** The Mirror box of the shown race: None / Left / Right + centre snap and a status line (Aligned), the approved choice as text (Completed),
+   *  "Mirrored in 3D" for a unit whose layer build is mirrored already. */
+  function drawMirror() {
+    const m = mirrorInfo(race);
+    const words = c => (c ? `${MIRROR_SIDES[c.side]} (centre snap ${(+c.snap).toFixed(1)}%)` : 'None');
+    mirrorBox.hidden = !m;
+    if (!m) return;
+    if (!m.possible) {
+      mirrorBox.hidden = !m.in_3d;
+      for (const node of [mirrorPicker.node, snapRow, mirrorHint]) node.hidden = true;
+      mirrorText.hidden = false;
+      mirrorText.replaceChildren(h('span', { title: 'This unit\'s layers were built mirrored (the 3D tab\'s Mirror choice): Back to 3D changes it', text: `Mirrored in 3D: ${words(m.in_3d)}` }));
+      return;
+    }
+    if (readOnly) {
+      const frozen = m.frozen || null;
+      mirrorBox.hidden = !frozen && !m.choice;
+      mirrorText.replaceChildren(h('span', { text: `Mirror: ${words(frozen)}` }),
+        m.frozen != null && !sameMirror(frozen, m.choice)
+          ? h('span', { class: 'changed', title: 'Changed after the approval: approve it again from Aligned', text: ` changed: now ${words(m.choice)}` }) : '');
+      return;
+    }
+    for (const node of [mirrorPicker.node, snapRow, mirrorHint]) node.hidden = false;
+    mirrorText.hidden = true;
+    const choice = mirrorChoice(race);
+    mirrorPicker.set(Object.entries(MIRROR_SIDES), choice?.side ?? 'none');
+    snapRow.hidden = !choice;
+    snapInput.max = m.snap_max ?? 3;
+    snapInput.step = m.snap_step ?? 0.1;
+    if (choice && document.activeElement !== snapInput) snapInput.value = choice.snap;
+    snapOut.textContent = `${(+snapInput.value).toFixed(1)}%`;
+    const saved = sameMirror(choice, m.choice);
+    mirrorHint.className = 'hint' + (choice && saved && !m.shown && m.status === 'failed' ? ' warn-text' : '');
+    mirrorHint.textContent = !choice ? ''
+      : !saved ? 'Saving...'
+      : m.shown ? `Mirrored layers shown (${words(choice)})${m.status === 'outdated' ? '; being made again with the current mirror code' : ''}`
+      : mirrorBusy(race) ? 'Mirroring... The unmirrored build is shown meanwhile.'
+      : m.status === 'failed' ? `Mirroring failed${m.error ? `: ${m.error}` : ''}. The unmirrored build is shown; pick the side again to retry, or None.`
+      : m.status === 'waiting' ? 'The layers of this race are not built yet: they are mirrored when they are.'
+      : `The mirror build is ${m.status || 'not made'}: the unmirrored build is shown.`;
+  }
+
+  /** The Stitch menu and the Decimate controls of the shown race's limb pieces (Aligned), the approved choices as text (Completed). */
+  function drawLimbs() {
+    const s = stitchInfo(race), d = decInfo(race);
+    const b = build(LIMB_MODULE[kind()]);
+    // no box for a race whose unit has no limb piece (a gnome's outfit, an outfit built before the shoe joins) and no choice
+    const pieces = !usable(b) || LIMB_SLOT_NAMES[kind()].some(name => name in b.slots);
+    const any = (!!s || !!d) && (pieces || (s && s.method !== 'weld') || !!d?.choice);
+    limbBox.hidden = !any;
+    if (!any) {
+      stitchPicker.node.hidden = stitchHint.hidden = true;
+      return;
+    }
+    const what = kind() === 'outfit' ? 'Shoes' : 'Gloves and boots';
+    limbTitle.textContent = `${what}: stitch and decimate`;
+    const words = method => STITCH_LABELS[method] || method;
+    if (readOnly) {
+      const frozen = s?.frozen ? s.frozen.method : 'weld';
+      stitchText.hidden = !s || (frozen === 'weld' && s.method === 'weld');
+      if (s) {
+        stitchText.replaceChildren(h('span', { text: `Stitch: ${words(frozen)}` }),
+          s.frozen != null && s.method !== frozen ? h('span', { class: 'changed', title: 'Changed after the approval: approve it again from Aligned', text: ` changed: now ${words(s.method)}` }) : '');
+      }
+      const baked = d?.frozen || null;
+      decText.hidden = !d || (!baked && !d.choice);
+      if (d) {
+        decText.replaceChildren(h('span', { text: `Decimate: ${decimateText(baked)}` }),
+          d.frozen != null && !sameDec(baked ?? decOff(race), decSaved(race)) ? h('span', { class: 'changed', title: 'Changed after the approval: approve it again from Aligned', text: ` changed: now ${decimateText(d.choice)}` }) : '');
+      }
+      limbBox.hidden = stitchText.hidden && decText.hidden;
+      return;
+    }
+    // ---- Stitch: beside the Shoes Join menu of an outfit, else at the top of this box
+    stitchPicker.node.hidden = stitchHint.hidden = !s;
+    if (kind() === 'outfit' && !shoeBox.hidden) {
+      if (stitchPicker.node.parentNode !== shoeBox) joinPicker.node.after(stitchPicker.node, stitchHint);
+    } else if (stitchPicker.node.parentNode !== limbBox) limbTitle.after(stitchPicker.node, stitchHint);
+    if (s) {
+      const method = stitchOf(race);
+      const available = s.available || ['weld'];
+      const built = ['published', 'stale'].includes(s.status);
+      // (user 2026-12-12: "they just look the same"): a method that changes nothing on this race's pieces says so in the menu itself
+      // (`item.stitch_same[race][method]` = [pieces it changes nothing on, pieces], from the pack's slot notes)
+      const same = m => {
+        const [none, all] = item?.stitch_same?.[race]?.[m] || [0, 0];
+        return !none ? '' : none >= all ? ' (same as Current)' : ` (changes ${all - none} of ${all} pieces)`;
+      };
+      stitchPicker.set((s.methods || Object.keys(STITCH_LABELS)).map(m => [m, words(m) + (available.includes(m) ? same(m) : built || !s.status ? ' (none)' : packBusy(race) ? ' (building...)' : ' (not built)')]), method);
+      const where = queueText(s.queue);
+      const noOp = Object.entries(s.no_op || {}).map(([slot, why]) => `${slot}: ${why}`);
+      stitchHint.className = 'hint' + (method !== 'weld' && method === s.method && !s.shown && ['failed', 'cancelled', 'damaged'].includes(s.status) ? ' warn-text' : '');
+      stitchHint.title = noOp.join('\n');
+      stitchHint.textContent = method === 'weld' ? ''
+        : method !== s.method ? 'Saving...'
+        : s.shown && noOp.length && noOp.length >= (s.slots || []).length ? `${words(method)}: the same pieces as Current for this race, it changes nothing here (hover for why)${s.status === 'stale' ? ' (stale: use Rebuild)' : ''}`
+        : s.shown ? `${words(method)} pieces shown${s.status === 'stale' ? ' (stale: use Rebuild)' : ''}${noOp.length ? `. No change for ${Object.keys(s.no_op).join(', ')} (hover for why)` : ''}`
+        : stitchBusy(race) ? `Building the stitch pieces...${where ? ` (${where})` : ''} The current pieces are shown meanwhile.`
+        : s.status === 'failed' ? `The stitch pieces failed to build${s.error ? `: ${s.error}` : ''}. The current pieces are shown; pick Current, or use Rebuild.`
+        : built || !s.status ? `This set has no ${words(method).toLowerCase()} pieces for this race: the current pieces are shown.`
+        : `The stitch pieces are ${s.status || 'not built'}: the current pieces are shown. Use Rebuild.`;
+    }
+    // ---- Decimate
+    for (const node of [ratioRow, distRow, skinLabel, bakeButton, decHint]) node.hidden = !d;
+    if (!d) return;
+    const form = decForm(race);
+    const on = form.ratio < 1;
+    ratioInput.min = d.min_ratio ?? MIN_RATIO;
+    if (document.activeElement !== ratioInput) ratioInput.value = form.ratio;
+    if (document.activeElement !== distInput) distInput.value = form.distance_mm == null ? DISTANCE_MAX + DISTANCE_STEP : Math.min(DISTANCE_MAX, form.distance_mm);
+    skinInput.checked = !!form.skin_only;
+    ratioOut.textContent = on ? (+form.ratio).toFixed(2) : 'off';
+    distOut.textContent = form.distance_mm == null ? 'all' : `${form.distance_mm} mm`;
+    distRow.classList.toggle('off', !on);
+    skinLabel.classList.toggle('off', !on);
+    distInput.disabled = skinInput.disabled = !on;
+    const dirty = decDirty(race);
+    const failed = !dirty && !!d.choice && !d.shown && d.status === 'failed';
+    bakeButton.textContent = dirty && !on ? 'Remove bake' : failed ? 'Bake again' : 'Bake';
+    bakeButton.disabled = !(dirty || failed);
+    bakeButton.title = dirty ? (on ? 'Save these Decimate settings and bake them into the pieces (a few seconds)' : 'Back to the pieces as built: the saved Decimate settings are removed')
+      : failed ? 'Try the bake again' : on ? 'These settings are baked' : 'Move the Decimate slider below 1 first';
+    const faces = stats => { const all = Object.values(stats || {}); return all.length ? `${all.reduce((n, x) => n + (x?.facesBefore ?? 0), 0).toLocaleString('en-US')} -> ${all.reduce((n, x) => n + (x?.facesAfter ?? 0), 0).toLocaleString('en-US')} faces` : ''; };
+    decHint.className = 'hint' + (failed ? ' warn-text' : '');
+    decHint.textContent = dirty
+      ? (on ? `Preview, not baked${preview?.race === race && preview.key === previewKey(race) ? `: ${preview.before.toLocaleString('en-US')} -> ${preview.after.toLocaleString('en-US')} faces` : previewing ? ': decimating...' : ''}. Bake to keep it (Approve is off until then).`
+        : 'Preview: the pieces as built. "Remove bake" saves that (Approve is off until then).')
+      : !d.choice ? ''
+      : d.shown ? `Baked${faces(d.stats) ? `: ${faces(d.stats)}` : ''} (${decimateText(d.choice)})`
+      : bakeBusy(race) ? 'Baking... The un-decimated pieces are shown meanwhile.'
+      : d.status === 'failed' ? `The bake failed${d.error ? `: ${d.error}` : ''}. The un-decimated pieces are shown.`
+      : d.status === 'waiting' ? 'The build these pieces come from is not published yet: they are baked when it is.'
+      : d.status === 'no_limbs' ? 'This build has no limb pieces to decimate.'
+      : `The bake is ${d.status || 'not made'}: the un-decimated pieces are shown.`;
+  }
+
   /** The Align arms by hand checkbox and its status line of the shown race (Aligned), the approved value as text (Completed). */
   function drawAlign(align) {
     for (const node of [alignLabel, alignHint, alignText]) node.hidden = !align;
@@ -862,6 +1147,16 @@ async function showComposite(modal, host, { readOnly }) {
     if (noHands.length) return `Game hands at the wrist for ${noHands.map(pretty).join(', ')}, but the bare layers have no hands: rebuild them, or untick Game hands`;
     const noAlign = raceList().filter(r => alignInfo(r) && alignOn(r) && !(alignInfo(r).on && alignInfo(r).shown));
     if (noAlign.length) return `Align arms by hand is on for ${noAlign.map(pretty).join(', ')}, but its hand-aligned layers are not built yet: wait for the build, or untick it`;
+    const noMirror = raceList().filter(r => mirrorChoice(r) && !(sameMirror(mirrorChoice(r), mirrorInfo(r).choice) && mirrorInfo(r).shown));
+    if (noMirror.length) return `Mirror is on for ${noMirror.map(pretty).join(', ')}, but its mirrored layers are not made yet: wait for them, or set Mirror to None`;
+    const noStitch = raceList().filter(r => stitchInfo(r) && stitchOf(r) !== 'weld' && !(stitchOf(r) === stitchInfo(r).method && stitchInfo(r).shown));
+    if (noStitch.length) return `Stitch is not Current for ${noStitch.map(pretty).join(', ')}, but its stitch pieces are not shown (not built yet, or none): wait for them, or pick Current`;
+    const savingStitch = raceList().filter(r => stitchInfo(r) && stitchOf(r) !== stitchInfo(r).method);
+    if (savingStitch.length) return `The Stitch method of ${savingStitch.map(pretty).join(', ')} is being saved`;
+    const notBaked = raceList().filter(decDirty);
+    if (notBaked.length) return `The Decimate settings of ${notBaked.map(pretty).join(', ')} are not baked: Bake them, or move the sliders back`;
+    const noBake = raceList().filter(r => decInfo(r)?.choice && !decInfo(r).shown);
+    if (noBake.length) return `Decimate is on for ${noBake.map(pretty).join(', ')}, but its bake is not made yet: wait for it, or set the ratio to 1 and Remove bake`;
     if (approving && !ignoreApproving) return 'Approving...';
     if (!composition.ok) return composition.reason;
     return null;
@@ -1018,6 +1313,8 @@ async function showComposite(modal, host, { readOnly }) {
     const urls = [];
     for (const r of near) {
       for (const layer of computeLayers(r, r === race ? donors : { gloves: 'own', boots: 'own' }).layers) urls.push(layer.url);
+      // the shown race: every own piece too (the other Shoes / Hands Join's, user 2026-12-12), so switching a Join needs no download
+      if (r === race) for (const m of modulesOf()) for (const url of Object.values(item?.builds?.[keyOf(r, m)]?.slots || {})) urls.push(url);
       for (const [slot, url] of Object.entries(bareOf(r))) if (!slot.startsWith('foot.') && !slot.startsWith('hand.')) urls.push(url);    // the Base outline
     }
     const todo = [...new Set(urls)].filter(url => url && !hasGlb(url));
@@ -1053,6 +1350,8 @@ async function showComposite(modal, host, { readOnly }) {
     failures = [];
     drawControls();
     if (!race) { composition = { ok: false, reason: 'No race to show' }; updateApprove(); setMessage('No race to show'); return; }
+    // Decimate sliders that differ from the bake and have no preview yet (the race was switched, the pieces changed): make it, then draw again
+    if (!readOnly && decDirty(race) && decForm(race).ratio < 1 && preview?.key !== previewKey(race) && !previewTimer && !previewing) schedulePreview(0);
     const { layers, notes: extra } = computeLayers();
     composed = layers;
     if (!layers.length) {
@@ -1204,6 +1503,148 @@ async function showComposite(modal, host, { readOnly }) {
     });
   }
 
+  /** Show the Mirror choice ({side, snap} | null) of the shown race now and save it in the background; the reload that follows shows the build it
+   *  asks for (the mirror build when it is published, else the unmirrored one while it is made: watch() polls until then). */
+  function pickMirror(choice) {
+    const m = mirrorInfo(race);
+    if (readOnly || !m || !m.possible) return;
+    const owner = { setId: item.id, race };
+    mirrorPicks[race] = choice;
+    drawControls();
+    enqueue(async () => {
+      const result = await api.alignedMirror({ id: owner.setId, race: owner.race, side: choice ? choice.side : 'none', ...(choice ? { snap: choice.snap } : {}), rev: item.rev });
+      if (typeof result?.rev === 'number') item.rev = result.rev;
+      if (result?.build === 'queued' || result?.build === 'building') toast('Mirroring this race...', { ms: 2000 });
+      if (host.isCurrent() && item.id === owner.setId) await reload({ quiet: true });   // the build of the unit is the chosen one now
+    }).catch(async error => {
+      if (!error.conflict) toast(`Mirror not saved: ${error.message}`);
+      await reload();
+    });
+  }
+
+  /** Save the Stitch method of the shown race's limb pieces in the background; the reload that follows shows the pieces it asks for (that
+   *  method's from the unit's stitch pack, else the current ones while the server builds the pack: watch() polls until then). */
+  function pickStitch(method) {
+    if (readOnly || !stitchInfo(race) || !(method in STITCH_LABELS)) return;
+    const owner = { setId: item.id, race };
+    stitchPicks[race] = method;
+    drawControls();
+    enqueue(async () => {
+      const result = await api.stitch({ id: owner.setId, race: owner.race, method, rev: item.rev });
+      if (typeof result?.rev === 'number') item.rev = result.rev;
+      invalidateLists();                              // (the lists carry this set's limb pieces)
+      if (result?.build === 'queued' || result?.build === 'retried') toast('Building the stitch pieces for this race...', { ms: 2500 });
+      if (host.isCurrent() && item.id === owner.setId) await reload({ quiet: true });   // the limb pieces of the unit are the chosen ones now
+    }).catch(async error => {
+      if (!error.conflict) toast(`Stitch not saved: ${error.message}`);
+      await reload();
+    });
+  }
+
+  /** A Decimate slider / the Skin only box of the shown race moved: keep the form, say so, and preview it (debounced). Nothing is saved. */
+  function moveDecimate() {
+    if (readOnly || !decInfo(race)) return;
+    const ratio = Math.round(+ratioInput.value * 100) / 100;
+    const mm = +distInput.value;
+    const form = { ratio, distance_mm: mm > DISTANCE_MAX ? null : mm, skin_only: skinInput.checked };
+    if (sameDec(form, decSaved(race))) delete decForms[race];
+    else decForms[race] = form;
+    generation++;                                     // (what is shown is not what Approve was clicked on any more)
+    drawLimbs();
+    updateApprove();
+    schedulePreview();
+  }
+
+  function schedulePreview(ms = 150) {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(() => { previewTimer = null; updatePreview(); }, ms);
+  }
+
+  const revoke = urls => { for (const url of urls) if (blobUrls.delete(url)) URL.revokeObjectURL(url); };
+
+  async function parsedGlb(url) {
+    if (!parsedGlbs.has(url)) {
+      const glb = parseGlb(await fetchGlb(url));
+      parsedGlbs.set(url, glb);
+      while (parsedGlbs.size > 16) parsedGlbs.delete(parsedGlbs.keys().next().value);
+    }
+    return parsedGlbs.get(url);
+  }
+
+  async function ringsOf(url) {
+    if (!bareRings.has(url)) {
+      const rings = ringFromBareCap(parseGlb(await fetchGlb(url)).prims);
+      bareRings.set(url, rings);
+      while (bareRings.size > 32) bareRings.delete(bareRings.keys().next().value);
+    }
+    return bareRings.get(url);
+  }
+
+  /** Make the live preview of the shown race's Decimate sliders (the code and options of the bake: decimate_bake.mjs optionsOf) and draw it. */
+  async function updatePreview() {
+    const r = race;
+    const mine = ++previewSeq;
+    const info = decInfo(r);
+    if (readOnly || !info || !host.isCurrent()) return;
+    const form = decForm(r);
+    if (!decDirty(r) || !(form.ratio < 1)) { render(); return; }      // (back at the bake, or off: the item's / the un-decimated pieces)
+    const key = previewKey(r);
+    if (preview?.key === key) { render(); return; }
+    previewing = true;
+    drawLimbs();
+    const urls = {};
+    let before = 0, after = 0;
+    try {
+      for (const [slot, url] of Object.entries(info.source_slots || {})) {
+        const glb = await parsedGlb(url);
+        const bareUrl = bareOf(r)[bareSlotFor(slot)];
+        const rings = bareUrl ? await ringsOf(bareUrl) : [];
+        await new Promise(resolve => setTimeout(resolve));           // (let the page breathe between pieces)
+        if (mine !== previewSeq || !host.isCurrent()) { revoke(Object.values(urls)); return; }
+        const done = decimateGlb(glb, { ratio: form.ratio, maxDistance: form.distance_mm == null ? Infinity : form.distance_mm / 1000, skinOnly: !!form.skin_only, rings });
+        before += done.stats.facesBefore;
+        after += done.stats.facesAfter;
+        if (done.glb === glb) urls[slot] = url;                        // (nothing to collapse: the piece itself)
+        else {
+          urls[slot] = URL.createObjectURL(new Blob([writeGlb(done.glb)], { type: 'model/gltf-binary' }));
+          blobUrls.add(urls[slot]);
+        }
+      }
+    } catch (error) {
+      revoke(Object.values(urls));
+      if (mine === previewSeq) { previewing = false; toast(`Decimate preview failed: ${error.message}`); drawLimbs(); }
+      return;
+    }
+    if (mine !== previewSeq || !host.isCurrent()) { revoke(Object.values(urls)); return; }
+    const old = preview;
+    preview = { key, race: r, urls, before, after };
+    previewing = false;
+    if (old) setTimeout(() => revoke(Object.values(old.urls).filter(url => !Object.values(preview?.urls || {}).includes(url))), 15000);   // (the viewer may still be reading them)
+    if (race === r) render();
+  }
+
+  /** Bake: save the Decimate sliders of the shown race (ratio 1 = remove the choice) and have the server bake them; the reload that follows
+   *  shows the bake when it is published (watch() polls until then; the un-decimated pieces meanwhile). */
+  function bakeDecimate() {
+    const d = decInfo(race);
+    if (readOnly || !d) return;
+    const owner = { setId: item.id, race };
+    const form = { ...decForm(race) };
+    bakeButton.disabled = true;
+    enqueue(async () => {
+      const result = await api.decimate({ id: owner.setId, race: owner.race, ratio: form.ratio, distance_mm: form.distance_mm ?? null, skin_only: !!form.skin_only, rev: item.rev });
+      if (typeof result?.rev === 'number') item.rev = result.rev;
+      invalidateLists();
+      if (decForms[owner.race] && sameDec(decForms[owner.race], form)) delete decForms[owner.race];   // saved: the item says the same now
+      if (result?.bake === 'queued' || result?.bake === 'building') toast('Baking the decimated pieces...', { ms: 2000 });
+      if (host.isCurrent() && item.id === owner.setId) await reload({ quiet: true });
+    }).catch(async error => {
+      if (!error.conflict) toast(`Decimate not baked: ${error.message}`);
+      await reload();
+    });
+    focusDialog();
+  }
+
   /** Show the Fit glove hands / Fit boot feet choice (`key`) of the shown race now and save it in the background (one write at a time, with the rev). */
   function pickFit(key, on) {
     const info = fitInfo(key, race);
@@ -1256,6 +1697,10 @@ async function showComposite(modal, host, { readOnly }) {
       for (const key of Object.keys(shoePicks)) delete shoePicks[key];
       for (const key of Object.keys(handPicks)) delete handPicks[key];
       for (const key of Object.keys(alignPicks)) delete alignPicks[key];
+      for (const key of Object.keys(mirrorPicks)) delete mirrorPicks[key];
+      for (const key of Object.keys(stitchPicks)) delete stitchPicks[key];
+      // (the Decimate sliders are NOT saved values: a form that differs from the saved choice stays a preview; one that is the same goes)
+      for (const key of Object.keys(decForms)) if (!decInfo(key) || sameDec(decForms[key], decSaved(key))) delete decForms[key];
       for (const picks of Object.values(fitPicks)) for (const key of Object.keys(picks)) delete picks[key];
       if (!raceList().includes(race)) race = raceList().includes(carry.race) ? carry.race : raceList()[0] ?? null;
       // a race whose builds changed has a new raceSig: its kept list is read again (the shown one now, the others in prefetchAll)
@@ -1291,9 +1736,12 @@ async function showComposite(modal, host, { readOnly }) {
   function watch() {
     const all = [...Object.values(item?.builds || {}), ...Object.values(item?.bare_builds || {})];
     const aligning = raceList().some(alignBusy);          // a hand-aligned variant build on its way (not in item.builds until it is published)
-    const busy = all.some(buildBusy) || aligning;
+    const mirroring = raceList().some(mirrorBusy);        // a mirror build on its way (seconds; not in item.builds until it is published)
+    const stitching = raceList().some(stitchBusy);        // a chosen Stitch method whose pack is on its way (its limb slots are not in item.builds until it is published)
+    const baking = raceList().some(bakeBusy);             // a Decimate bake on its way (seconds)
+    const busy = all.some(buildBusy) || aligning || mirroring || stitching || baking;
     const stalled = all.some(b => b?.task?.state === 'stalled') || raceList().some(r => alignInfo(r)?.on && alignInfo(r).task?.state === 'stalled');
-    if (!holding) status.textContent = busy ? (stalled ? 'Layer build stalled...' : all.some(buildBusy) ? 'Building layers...' : 'Building hand-aligned arms...') : '';
+    if (!holding) status.textContent = busy ? (stalled ? 'Layer build stalled...' : all.some(buildBusy) ? 'Building layers...' : aligning ? 'Building hand-aligned arms...' : mirroring ? 'Mirroring...' : stitching ? 'Building the stitch pieces...' : 'Baking...') : '';
     if (busy && !timer) timer = setInterval(() => reload({ quiet: true }), 2500);
     if (!busy && timer) { clearInterval(timer); timer = null; }
   }
@@ -1314,8 +1762,9 @@ async function showComposite(modal, host, { readOnly }) {
 
   async function sendBack() {
     const open = { race, paint: true };
+    let result;
     try {
-      await api.action(item.id, 'unapprove', { rev: item.rev, args: { to: '3d' }, quiet: true });
+      result = await api.action(item.id, 'unapprove', { rev: item.rev, args: { to: '3d' }, quiet: true });
     } catch (error) {
       if (error.code === 'busy') toast('Back to 3D: this set is busy (being written by another process); try again in a moment', { ms: 15000 });
       else if (error.conflict) toast(error.stale ? 'Changed elsewhere; reloaded' : error.message);
@@ -1326,6 +1775,7 @@ async function showComposite(modal, host, { readOnly }) {
     }
     // user 2026-12-10: no waiting for the state to be read again and no 3D modal popping up minutes later: close this dialog at once, the
     // tabs update in the background, and the 3D modal (on the race shown here, in Paint mode; main.js host.openIn handoff) opens only on the click
+    cardSettled(host.tab, card.id, result);          // the card leaves this tab at once (user 2026-12-11), not when the state was read again
     if (host.isCurrent()) modal.close();
     toast('Sent back to 3D: paint, then approve again (only what changed is built again)',
       { action: { label: 'Open in 3D', run: () => host.openIn?.('3d', open) }, ms: 20000 });
@@ -1353,6 +1803,24 @@ async function showComposite(modal, host, { readOnly }) {
   function alignMap() {
     const races = raceList().filter(r => alignInfo(r));
     return races.length ? Object.fromEntries(races.map(r => [r, alignOn(r)])) : null;
+  }
+
+  /** The Mirror in Aligned choice of every race with the control, as shown: {race: {side, snap} | null} (null for a set / server without it). */
+  function mirrorMap() {
+    const races = raceList().filter(r => mirrorInfo(r)?.possible);
+    return races.length ? Object.fromEntries(races.map(r => [r, mirrorChoice(r) ? { ...mirrorChoice(r) } : null])) : null;
+  }
+
+  /** The Stitch method of every race with the menu, as shown: {race: weld | strip | socket | garment} (null for a set / server without it). */
+  function stitchMap() {
+    const races = raceList().filter(r => stitchInfo(r));
+    return races.length ? Object.fromEntries(races.map(r => [r, stitchOf(r)])) : null;
+  }
+
+  /** The Decimate settings of every race with the controls, as shown (= baked: Approve is off otherwise): {race: {ratio, distance_mm, skin_only} | null}. */
+  function decimateMap() {
+    const races = raceList().filter(r => decInfo(r));
+    return races.length ? Object.fromEntries(races.map(r => { const f = decForm(r); return [r, f.ratio < 1 ? { ratio: f.ratio, distance_mm: f.distance_mm ?? null, skin_only: !!f.skin_only } : null]; })) : null;
   }
 
   /** The Fit glove hands / Fit boot feet value (`key`) of every race with the control, as shown: {race: true | false} (null for a server without it). */
@@ -1419,7 +1887,7 @@ async function showComposite(modal, host, { readOnly }) {
       let refused = null;
       const result = await host.actThenAdvance(card, 'approve', {   // no await between the check above and the request
         rev: item.rev,
-        args: { amount: amountMap(), builds: sent.builds, bare: sent.bare, ...(shoesMap() ? { shoes: shoesMap() } : {}), ...(handsMap() ? { hands: handsMap() } : {}), ...(alignMap() ? { hand_align: alignMap() } : {}), ...Object.fromEntries(Object.keys(FITS).filter(key => Object.keys(fitMap(key) || {}).length).map(key => [key, fitMap(key)])) },
+        args: { amount: amountMap(), builds: sent.builds, bare: sent.bare, ...(shoesMap() ? { shoes: shoesMap() } : {}), ...(handsMap() ? { hands: handsMap() } : {}), ...(alignMap() ? { hand_align: alignMap() } : {}), ...(mirrorMap() ? { mirror: mirrorMap() } : {}), ...(stitchMap() ? { stitch: stitchMap(), limbs: sent.limbs } : {}), ...(decimateMap() ? { decimate: decimateMap() } : {}), ...Object.fromEntries(Object.keys(FITS).filter(key => Object.keys(fitMap(key) || {}).length).map(key => [key, fitMap(key)])) },
         onError: error => { refused = error; },
       });
       if (!result && refused?.conflict && host.isCurrent()) await explainRefusal(sent, refused);
@@ -1454,6 +1922,11 @@ async function showComposite(modal, host, { readOnly }) {
       return true;
     }
     if (!readOnly && event.key.toLowerCase() === 'a') return mutationKey(event, approve);   // one fresh press, never a held key
+    if (event.key === 'Backspace') {                  // Paint's Assign key (the mouse's side button C) = the next race (user 2026-12-11)
+      event.preventDefault();
+      if (!event.repeat) raceStep(1);
+      return true;
+    }
     return false;
   });
   modal.setTeardown(() => {
@@ -1462,6 +1935,9 @@ async function showComposite(modal, host, { readOnly }) {
     timer = null;
     sliderEpoch++;
     prefetchGen++;                                    // a running background prefetch stops
+    clearTimeout(previewTimer);                       // ... and the Decimate preview; its Blob urls are released
+    previewSeq++;
+    revoke([...blobUrls]);
     document.removeEventListener('keyup', onKeyUp);
     document.removeEventListener('pointerup', onPointerUp);
     window.removeEventListener('blur', onBlur);

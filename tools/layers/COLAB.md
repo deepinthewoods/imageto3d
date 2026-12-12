@@ -105,10 +105,17 @@ in "Live smoke test" below.
 | the builder fails on the runtime (missing slot, no garment, bad input) | the builder's own failure record + `built_on` | classified like a local failure: final for invalid input, retried for `inputs changed` |
 | inputs changed between the fingerprint and the upload / during the build | `inputs changed during build (retry)` | requeued (2 automatic retries, 60 s apart) |
 | a runtime is lost | the manager puts the claim back (`max_gone_requeues` 3), another worker builds it; the task just keeps waiting | nothing to do |
+| Google ends a runtime early (it is gone less than `early_gone_s` 180 s after it was assigned; 2026-12-12: CPU-HM runtimes taken back 20-120 s after assignment for hours) | the manager puts the claim back on its own budget (`max_early_requeues` 20, not the 3 of a lost runtime) and starts no new runtime for `early_backoff_s` 120 s, doubling per early death in a row up to `early_backoff_max_s` 900 s (`early_deaths` in its state; a runtime that lives past 180 s resets it); event "the session ended after N s (ended early, N in a row)" | nothing to do |
 | the budget is used up, a job without a verdict (worker kind job / timeout / infra), an unreadable or corrupt result | `colab: ... (retry)`, retryable | requeued; after 3 attempts failed with the reason |
 | the manager stops while a job waits | after 15 min: `the Colab layers manager is not running ... (retry)` | requeued; `auto` then builds locally, `colab` waits |
 | Kill & retry, an app or client crash | the job stays in the queue for `client_grace_s` (15 min): the next attempt of the same build takes it over; else the manager withdraws it (Drive folders deleted) | as for a local attempt |
 | Drive queue folders of no job (a worker finishing a withdrawn job) | - | swept by the manager after `orphan_after_s` (15 min) |
+
+**Stitch packs** (user 2026-12-12, `tools/layers/README.md` "Stitch pack"): a unit's stitch pack is an ordinary `layers` task and goes to
+Colab like any layer build: `colab_argv` adds `--stitch-pack`, the spec and `job.json` carry `stitch_pack: true` (own fingerprint, own `lid`),
+`layers_runner.build_command` adds `--stitch-pack`, and the client publishes it under `current_<lod>__stitch.json`. **After editing
+`layers_backend.py` or `reduce_manager.py` restart the `colab` service** (Queue tab): the running manager keeps the old code, and a runtime then
+built a normal build for a pack job, which the client rejected ("inputs changed during build").
 
 ## Dispatch (orchestrator)
 
@@ -137,7 +144,11 @@ The Queue tab shows `Colab <running>/<limit> (<location>)` beside the workers, `
 Not used here: `colab_upload_window` (a task is `running` while it waits; inputs are 0.2 MB) and `colab_downloads` (a result is ~0.5-0.9 MB and its
 task waits for it; the switch stays for the big generation / reduction results).
 
-`layers_config.json`: runtime `CPU-HM` (0.26 CU/h; **a GPU type is refused**: the manager raises at start), slots = min(vCPU / `slot_cpus` 1,
+`layers_config.json`: runtime `CPU-HM` (8 vCPU / ~50 GB, 0.26 CU/h) or `CPU` (the standard runtime: 2 vCPU / 12.7 GB, 0.08 CU/h, 2 slots; a
+build takes about as long as on CPU-HM, ~125 s; **a GPU type is refused**: the manager raises at start). **Since 2026-12-12 `CPU`** (user: "try
+to do it with the standard CPUs for now"): Google answered every CPU-HM request with 503 Service Unavailable (`shape=hm`) for hours while
+standard CPU runtimes were assigned in 10 s; set `runtime` back to `CPU-HM`, `cu_per_hour` 0.26 and `expected_slots` 8 and restart the
+`colab` service (Queue tab) to go back. Slots = min(vCPU / `slot_cpus` 1,
 RAM GB / `slot_ram_gb` 4, `max_slots` 8), `backlog_per_slot` 2 (a runtime per 16 waiting builds), `idle_stop_s` 600, `cu_reserve` 50,
 `max_cu_per_hour` 10, `job_timeout_s` 2400, `client_grace_s`, `orphan_after_s`, the pip pins.
 

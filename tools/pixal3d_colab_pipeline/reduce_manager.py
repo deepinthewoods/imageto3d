@@ -137,6 +137,11 @@ class ReduceManager:
         self.stopping, self.touched, self.touch_ok = set(), {}, {}
         self.kernel_only = set()                               # runtimes started through the kernel because ssh was refused
         self.missing, self.gone, self.claims, self.claim_since = {}, {}, {}, {}
+        # runtimes Google ended soon after they started (user 2026-12-12: on a bad Colab day every new CPU runtime vanished 20-120 s after
+        # it started): how many in a row (each one doubles the wait before the next start) and name -> when, so the jobs they held are put
+        # back without spending their max_gone_requeues budget (their own, larger max_early_requeues)
+        self.early_deaths = int(saved.get('early_deaths') or 0)
+        self.early_gone = {}
         self.uploading, self.downloading, self.download_fails = {}, {}, {}
         self.orphans, self.balance, self.rate, self.usage_at = [], None, None, 0
         self.last_remote, self.last_tick = 0, None
@@ -241,7 +246,7 @@ class ReduceManager:
     def save_state(self):
         with self.lock:
             data = {'instances': self.instances, 'code_uploaded': sorted(self.code_uploaded)[-20:], 'stats': self.stats,
-                    'backoff_until': self.backoff_until}
+                    'backoff_until': self.backoff_until, 'early_deaths': self.early_deaths}
         try:
             self.rb.write_json(self.state_file, data)
         except OSError:
@@ -433,8 +438,11 @@ class ReduceManager:
     def read_heartbeats(self, sessions, remote):
         now = self.clock()
         changed = []
+        early_s = self.config.get('early_gone_s', 180)
         for name in sessions:
             self.first_seen.setdefault(name, now)
+            if self.early_deaths and now - float((self.instances.get(name) or {}).get('started_at') or now) >= early_s:
+                self.early_deaths = 0                           # a runtime lived past the early window: Google is keeping them again
             modtime = remote.workers.get(name)
             if name in remote.workers and (modtime is None or self.hb_modtime.get(name) != modtime or name not in self.heartbeats):
                 changed.append(name)
@@ -454,7 +462,17 @@ class ReduceManager:
         for name in [n for n in set(self.first_seen) | set(self.instances) if n not in sessions]:
             if f'start:{name}' not in self.tasks:
                 if name in self.instances:
-                    self.event('GONE', f'{name}: the session ended')
+                    life = now - float((self.instances.get(name) or {}).get('started_at') or now)
+                    if life < early_s:                          # ended by Google soon after it started: wait longer before the next one
+                        self.early_deaths += 1
+                        self.early_gone[name] = now
+                        wait = min(self.config.get('early_backoff_max_s', 900),
+                                   self.config.get('early_backoff_s', 120) * 2 ** (self.early_deaths - 1))
+                        self.backoff_until = max(self.backoff_until, now + wait)
+                        self.event('GONE', f'{name}: the session ended after {life:.0f} s (ended early, {self.early_deaths} in a row); '
+                                   f'no new runtime before {iso(self.backoff_until)}')
+                    else:
+                        self.event('GONE', f'{name}: the session ended')
                 for table in (self.first_seen, self.heartbeats, self.hb_seen, self.instances, self.hb_modtime, self.touched, self.touch_ok):
                     table.pop(name, None)
                 self.stopping.discard(name)
@@ -727,6 +745,8 @@ class ReduceManager:
         for table in (self.claims, self.claim_since, self.gone):
             for rid in [r for r in table if r not in claims]:
                 table.pop(rid, None)
+        for name in [n for n, at in self.early_gone.items() if now - at > dead_after]:
+            self.early_gone.pop(name, None)
         unread = [rid for rid in claims if rid in entries and rid not in self.claims and 'claim.json' in remote.claimed.get(rid, set())]
         for rid, claim in zip(unread, self.pool_map(lambda r: self.read_remote_json(f'queue/claimed/{r}/claim.json'), unread)):
             if (claim or {}).get('vm'):
@@ -744,6 +764,8 @@ class ReduceManager:
                 self.gone[rid] = self.gone.get(rid, 0) + 1
                 if self.gone[rid] >= GONE_TICKS:
                     reason, lost = f'its worker {vm} is gone', True
+                    if vm in self.early_gone:                   # Google ended the runtime early: not the job's fault
+                        reason, lost = f'its worker {vm} was ended early', 'early'
             elif rid not in held and self.instance_state(vm) != 'bootstrap':
                 if now - self.claim_since.setdefault(rid, now) > dead_after:
                     reason = f'its worker {vm} is not working on it'
@@ -755,7 +777,7 @@ class ReduceManager:
 
     def requeue(self, rid, entry, reason, lost=False):
         out, state = entry['out'], entry['state']
-        field, limit = ('gone_requeues', self.config.get('max_gone_requeues', 3)) if lost else ('requeues', self.config.get('max_requeues', 1))
+        field, limit = ('early_requeues', self.config.get('max_early_requeues', 20)) if lost == 'early' else             ('gone_requeues', self.config.get('max_gone_requeues', 3)) if lost else ('requeues', self.config.get('max_requeues', 1))
         count = int(state.get(field) or 0)
         try:
             if count >= limit:

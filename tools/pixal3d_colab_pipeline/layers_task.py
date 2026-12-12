@@ -115,7 +115,7 @@ class FileLock:
 
 # ----------------------------------------------------------------------------------------------- the build's identity
 
-def capture_job(build, source, lod, out_root, expect, mirror, arm_align=None):
+def capture_job(build, source, lod, out_root, expect, mirror, arm_align=None, stitch_pack=False):
     """(job, None) = build.py's own job object for this build (race, kind, fingerprint and the way to recompute it, the source check), made by
     build.build_module itself with its publish step replaced; or (None, failure record) when build_module refused the inputs."""
     caught = []
@@ -123,7 +123,7 @@ def capture_job(build, source, lod, out_root, expect, mirror, arm_align=None):
     build._publish = lambda root, job: caught.append(job) or {'status': '_captured'}
     try:
         answer = build.build_module(source, lod, out_root=out_root, gpu=False, expect_source_sha256=expect, mirror=mirror,
-                                    **({'arm_align': arm_align} if arm_align else {}))
+                                    **({'arm_align': arm_align} if arm_align else {}), **({'stitch_pack': True} if stitch_pack else {}))
     except ValueError as error:
         return None, failure(f'invalid input: {error}', retryable=False)
     finally:
@@ -271,9 +271,11 @@ def commit(build, out_root, job, attempt, record, built_on):
 
 # ----------------------------------------------------------------------------------------------- the task
 
-def run(module_dir, lod, out_root, expect=None, root=None, status_file=None, mirror_override=None, force_post_select=False, arm_align=None):
+def run(module_dir, lod, out_root, expect=None, root=None, status_file=None, mirror_override=None, force_post_select=False, arm_align=None,
+        stitch_pack=False):
     """The whole task; returns the result dict (never raises for an expected failure). `arm_align` 'hand' = the unit's hand-aligned variant
-    build (user 2026-12-10; build.py --arm-align: its own fingerprint, pointer and lid)."""
+    build (user 2026-12-10; build.py --arm-align: its own fingerprint, pointer and lid). `stitch_pack` True = the unit's stitch pack
+    (user 2026-12-12; build.py --stitch-pack: its own fingerprint, pointer and lid)."""
     import post_select  # noqa: PLC0415
     import label_edits  # noqa: PLC0415
     import build  # noqa: PLC0415
@@ -292,7 +294,7 @@ def run(module_dir, lod, out_root, expect=None, root=None, status_file=None, mir
     source = Path(record['build_source'])
     source_sha = label_edits.file_sha256(label_edits.source_glb(source, lod))
     # 2. the build's identity, as build.py makes it
-    job, refused = capture_job(build, source, lod, out_root, source_sha, mirror, arm_align)
+    job, refused = capture_job(build, source, lod, out_root, source_sha, mirror, arm_align, stitch_pack)
     if job is None:
         return refused
     try:
@@ -304,9 +306,10 @@ def run(module_dir, lod, out_root, expect=None, root=None, status_file=None, mir
         return got
     # 3. the build, on Colab
     say(f'colab layers: layer build of {post_select.rel(source)} at {lod}' + (f' (mirror {mirror})' if mirror else '') +
-        (f' (arm align {job.arm_align})' if job.arm_align else '') + f', fingerprint {job.fp[:12]}')
+        (f' (arm align {job.arm_align})' if job.arm_align else '') + (' (stitch pack)' if job.pack else '') + f', fingerprint {job.fp[:12]}')
     try:
-        lid, adopted = lb.submit(root, source, lod, job.fp, mirror, source_sha, job.module_path, **({'arm_align': job.arm_align} if job.arm_align else {}))
+        lid, adopted = lb.submit(root, source, lod, job.fp, mirror, source_sha, job.module_path, **({'arm_align': job.arm_align} if job.arm_align else {}),
+                               **({'stitch_pack': True} if job.pack else {}))
     except lb.Stop as error:
         return failure(str(error), retryable=False)
     say(f'colab layers: job {lid}' + (' (taken over from an earlier attempt)' if adopted else ''))
@@ -359,6 +362,7 @@ def main(argv=None):
     ap.add_argument('--root', help='the project root whose .codex_jobs/_batch holds the Colab job folders (default: this checkout)')
     ap.add_argument('--mirror', help='override the saved Mirror choice (scratch builds)')
     ap.add_argument('--arm-align', dest='arm_align', help="hand: the unit's hand-aligned variant build (build.py --arm-align)")
+    ap.add_argument('--stitch-pack', dest='stitch_pack', action='store_true', help="the unit's stitch pack (build.py --stitch-pack)")
     try:
         a = ap.parse_args(argv)
     except SystemExit as exc:
@@ -366,7 +370,7 @@ def main(argv=None):
             print(json.dumps({'status': 'failed', 'error': 'argument error: see stderr', 'retryable': False}), flush=True)
         raise
     try:
-        result = run(a.module_dir, a.lod, a.out, a.expect_source_sha256, a.root, a.status_file, a.mirror, arm_align=a.arm_align)
+        result = run(a.module_dir, a.lod, a.out, a.expect_source_sha256, a.root, a.status_file, a.mirror, arm_align=a.arm_align, stitch_pack=a.stitch_pack)
     except Exception as error:  # noqa: BLE001  (the verdict is printed on every path)
         import traceback  # noqa: PLC0415
         result = failure(f'colab client: {type(error).__name__}: {error}', traceback=traceback.format_exc()[-2000:])

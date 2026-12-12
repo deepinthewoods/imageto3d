@@ -12,16 +12,22 @@
 // to the depth of the surface under the mouse (repivot; the camera does not move). Auto perspective (pref ON): an axis view switches to ortho and orbiting
 // switches back.
 //
-// createNavigation(canvas, {fov, size, request, hitTest, leftNavigates, onChange}) -> nav
+// Fixed pivot (opt-in, `fixedPivot: true`; the Multi-paint view, user request 2026-12-11): the camera only ever orbits and zooms about
+// `state.target`: no auto depth, wheel and Ctrl+drag zoom about the target instead of the surface under the mouse, and only a MIDDLE drag
+// pans (moves the target in the view plane; user 2026-12-11; Shift is not a pan modifier there). The owner moves the target itself (setView).
+//
+// createNavigation(canvas, {fov, size, request, hitTest, leftNavigates, onChange, fixedPivot}) -> nav
 //   nav.state {target, dist, yaw, pitch, ortho, autoOrtho, radius}; nav.persp / nav.orthoCam (add both to the scene); nav.camera();
 //   nav.update() (call before rendering); orbit / pan / zoomAbout / axisView / frameSphere / surfacePoint / screenOf / handleKey;
-//   nav.dragging; setFromPositionTarget(position, target) / positionOf(); dispose().
+//   nav.dragging; setFromPositionTarget(position, target) / positionOf(); setView({target, dist, yaw, pitch, ortho}, {notify}) /
+//   fitDistance(radius) (the distance at which a ball of that radius fits the canvas, narrow canvases included); dispose().
+// (The view maths of the Multi-paint sync, deltas between views and region directions, is multipaint_math.js: no three.js, node-testable.)
 import * as THREE from 'three';
 
 export const ORBIT_SENS = THREE.MathUtils.degToRad(0.4);
 const STEP = THREE.MathUtils.degToRad(15);
 
-export function createNavigation(canvas, { fov = 40, size, request = () => {}, hitTest = () => null, leftNavigates = true, onChange = () => {} } = {}) {
+export function createNavigation(canvas, { fov = 40, size, request = () => {}, hitTest = () => null, leftNavigates = true, onChange = () => {}, fixedPivot = false } = {}) {
   const state = { target: new THREE.Vector3(), dist: 3, yaw: 0.4, pitch: -0.2, ortho: false, autoOrtho: false, radius: 1 };
   const persp = new THREE.PerspectiveCamera(fov, 1, 0.01, 1000);
   const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, -1000, 1000);
@@ -93,6 +99,23 @@ export function createNavigation(canvas, { fov = 40, size, request = () => {}, h
     if (yaw != null) state.yaw = yaw;
     if (pitch != null) state.pitch = pitch;
     changed();
+  }
+
+  /** The distance at which a ball of `radius` about the target fits the canvas (the vertical field of view, or the narrower horizontal one). */
+  function fitDistance(radius) {
+    const { w, h } = size();
+    const half = Math.atan(tanHalf() * Math.min(1, w / h));
+    return Math.max(radius, 1e-3) / Math.sin(half) * 1.05;
+  }
+
+  /** Set any of {target (Vector3 | [x, y, z]), dist, yaw, pitch, ortho, autoOrtho}; `notify: false` redraws without calling onChange. */
+  function setView(view, { notify = true } = {}) {
+    if (view.target) { if (Array.isArray(view.target)) state.target.fromArray(view.target); else state.target.copy(view.target); }
+    if (view.dist != null) state.dist = clampDist(view.dist);
+    if (view.yaw != null) state.yaw = view.yaw;
+    if (view.pitch != null) state.pitch = view.pitch;
+    if (view.ortho != null) { state.ortho = !!view.ortho; state.autoOrtho = !!view.autoOrtho; }
+    if (notify) changed(); else request();
   }
 
   /** The world point under css point (x, y): `hitTest(raycaster)`, else the plane through the target facing the camera, else null. */
@@ -167,10 +190,12 @@ export function createNavigation(canvas, { fov = 40, size, request = () => {}, h
     if (event.button !== 0) event.preventDefault();      // no middle-click autoscroll
     const p = local(event);
     // user 2026-11-27: middle drag pans (like Shift+drag); left (viewer) / right drag orbit; Ctrl = dolly
-    const kind = event.shiftKey ? 'pan' : event.ctrlKey ? 'dolly' : event.button === 1 ? 'pan' : 'orbit';
+    const kind = fixedPivot ? (event.button === 1 ? 'pan' : event.ctrlKey ? 'dolly' : 'orbit')      // fixed pivot: middle drag pans, nothing else
+      : event.shiftKey ? 'pan' : event.ctrlKey ? 'dolly' : event.button === 1 ? 'pan' : 'orbit';
+    if (!kind) return;
     if (kind === 'orbit' && state.autoOrtho) { state.ortho = false; state.autoOrtho = false; }   // what orbit() would do on the first move
-    if (kind === 'orbit' || kind === 'pan') repivot(p.x, p.y);   // pan too: its speed follows the pivot depth
-    drag = { kind, last: p, start: p, pointer: event.pointerId, point: kind === 'dolly' ? surfacePoint(p.x, p.y) : null,
+    if (!fixedPivot && (kind === 'orbit' || kind === 'pan')) repivot(p.x, p.y);   // pan too: its speed follows the pivot depth
+    drag = { kind, last: p, start: p, pointer: event.pointerId, point: kind === 'dolly' && !fixedPivot ? surfacePoint(p.x, p.y) : null,
       from: { target: state.target.clone(), dist: state.dist } };
     canvas.setPointerCapture?.(event.pointerId);
   }
@@ -191,7 +216,7 @@ export function createNavigation(canvas, { fov = 40, size, request = () => {}, h
     event.preventDefault();
     const delta = event.deltaY * (event.deltaMode === 1 ? 33 : event.deltaMode === 2 ? 400 : 1);
     const p = local(event);
-    zoomAbout(surfacePoint(p.x, p.y), Math.pow(1.2, delta / 100));
+    zoomAbout(fixedPivot ? null : surfacePoint(p.x, p.y), Math.pow(1.2, delta / 100));
   }
   const noMenu = event => event.preventDefault();
   const noAux = event => { if (event.button === 1 || event.button === 2) event.preventDefault(); };
@@ -228,7 +253,7 @@ export function createNavigation(canvas, { fov = 40, size, request = () => {}, h
 
   return {
     state, persp, orthoCam, camera, update, orbit, pan, zoomAbout, axisView, frameSphere, surfacePoint, screenOf, handleKey, repivot,
-    positionOf, setFromPositionTarget, clampDist,
+    positionOf, setFromPositionTarget, clampDist, setView, fitDistance,
     get dragging() { return !!drag; },
     cancelDrag() { drag = null; },
     dispose() {

@@ -81,6 +81,9 @@ export function mountMix(container) {
     const bare = data?.bare || {};
     const out = [];
     const add = (slot, source) => {
+      // a limb piece built as garment only (Stitch, user 2026-12-11): the build's own under-limb piece, else the race's bare limb, goes under it
+      const plain = source?.variant_of || slot;
+      if (source?.bare_under && (source.under_url || bare[plain])) out.push({ key: `${slot}.bare`, url: source.under_url || bare[plain], title: 'under the garment-only piece', stage: '', morph: 1 });
       if (source) out.push({ key: slot, url: source.url, title: source.title, stage: source.stage, morph: amount / 100 });
       else if (bare[slot]) out.push({ key: slot, url: bare[slot], title: 'bare', stage: '', morph: 1 });
     };
@@ -98,7 +101,14 @@ export function mountMix(container) {
       }
       add(join.above, find(set, join.above));
       const from = choice.source === 'own' ? set : choice.source.startsWith('set:') ? choice.source.slice(4) : null;
-      for (const side of ['l', 'r']) add(`${join.low}.${side}`, from ? find(from, `${join.low}.${side}`) : null);
+      for (const side of ['l', 'r']) {
+        const slot = `${join.low}.${side}`;
+        // another outfit's knee-join shoe: the race's bare lower leg underneath fills the shin band the host's hem leaves (same as Aligned / ready.json)
+        if (join.low === 'lower_leg' && from && from !== set && bare[slot] && !find(from, slot)?.skinfill) out.push({ key: `${slot}.bare`, url: bare[slot], title: 'bare (under the donor shoe)', stage: '', morph: 1 });
+        // (another outfit's shoes are always its welded, un-decimated pair, as in Aligned: `base_url`, nothing under them but the knee band above)
+        const row = from ? find(from, slot) : null;
+        add(slot, row && from !== set && row.base_url ? { ...row, url: row.base_url, bare_under: false } : row);
+      }
       arms();
       return out;
     }

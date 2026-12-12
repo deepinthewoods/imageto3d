@@ -54,6 +54,9 @@ these labels; this module is named paint_labels so it does not shadow that one o
   material and not in `roles` (the assignable palette roles every automatic writer picks from: the label review, Clean hems and the lips never
   propose it); GET names it as `remove_role` and gives its swatch in `colors`. The painted faces are deleted from the unit's mesh in the
   post-select shadow and every hole is closed there; the LOD GLB is never rewritten and the painter only hides them ("Hide removed").
+* REGIONS (user request 2026-12-11; tools/preview/web/multipaint.js): GET also returns `regions` (see `regions()` below): where the body
+  regions of this LOD are (pivot, framing box and radius per region, the anatomical right), for the Multi-paint view's region keys; from
+  the LOD's own body parts, else a sibling LOD's (`source_lod`), else the base's landmarks (`source: "landmarks"`); null when unknown.
 * A write is refused (409) when the GLB changed since the client loaded it (sha256), when the file changed since the client read it
   (`base_updated_at`), when the conversion is not the displayed one, or when the set is approved (locked). The previous file is kept under
   `label_edits/history/` before every overwrite; the write itself is atomic.
@@ -340,6 +343,316 @@ def mirror_info(module_dir: Path, lod: str, faces: int) -> dict | None:
     return info
 
 
+# -------------------------------------------------------------------------------------------------------------- regions
+
+# Multi-paint (user request 2026-12-11; tools/preview/web/multipaint.js, DESIGN_PHASE3.md section W): where the body regions of a LOD are,
+# so six panes can jump to "the right wrist" of six different models at once. Worked out here, on the GLB's own triangles (the painter's
+# scene coordinates: label_edits.glb_triangles, the positions POST /api/v2/cut_mesh sends) and the per-GLB-face body parts of the colours npz.
+REGION_CACHE_SIZE = 512
+_REGION_LOCK = threading.Lock()
+_REGION_CACHE: dict[str, tuple[tuple, tuple]] = {}
+REGION_MIN_FACES = 3        # a part with fewer faces is not there (a stray face of the transfer)
+REGION_KEYS = ('neck', 'upper_arm_r', 'wrist_r', 'upper_arm_l', 'wrist_l', 'foot_r', 'leg_r', 'foot_l', 'leg_l', 'pelvis', 'whole')
+
+
+def _entry(centre, radius, pts, height: float, must=()) -> dict:
+    """One region: the pivot `center`, a framing `radius` and `box` = [[lo], [hi]], the extent of the points to frame (1 .. 99 %, the pivot
+    included): the client fits what the box looks like from its view direction into the pane."""
+    import numpy as np
+    centre = np.asarray(centre, float)
+    radius = min(max(float(radius), height * 0.04), height * 0.75)
+    if len(pts) >= 3:
+        lo, hi = np.percentile(pts, [1, 99], axis=0)
+        lo, hi = np.minimum(lo, centre), np.maximum(hi, centre)
+    else:
+        lo, hi = centre - radius, centre + radius
+    for point in must:
+        lo, hi = np.minimum(lo, point), np.maximum(hi, point)
+    r6 = lambda v: [round(float(x), 6) for x in v]  # noqa: E731
+    return {'center': r6(centre), 'radius': round(radius, 6), 'box': [r6(lo), r6(hi)]}
+
+
+def _regions(tri, order, names: list[str]) -> dict | None:
+    """The regions of triangles `tri` (n, 3, 3) whose body part is `names[order[i]]` (module doc of `regions`)."""
+    import numpy as np
+    if not len(tri):
+        return None
+    index = {n: i for i, n in enumerate(names)}
+    allv = tri.reshape(-1, 3)
+    lo, hi = allv.min(0), allv.max(0)
+    height = float(hi[1] - lo[1]) or 1.0
+    up = np.array([0.0, 1.0, 0.0])
+    none = np.zeros((0, 3))
+
+    def verts(*parts):
+        ids = [index[p] for p in parts if p in index]
+        mask = np.isin(order, ids) if ids else np.zeros(len(order), bool)
+        return tri[mask].reshape(-1, 3) if int(mask.sum()) >= REGION_MIN_FACES else none
+
+    def box_centre(pts):                                   # robust: the middle of the 4 .. 96 % box, not a centroid (uneven face sizes)
+        a, b = np.percentile(pts, [4, 96], axis=0)
+        return (a + b) / 2
+
+    def reach(pts, centre, pct=96):                        # how far the points go from `centre` (a few stray vertices ignored)
+        return float(np.percentile(np.linalg.norm(pts - centre, axis=1), pct)) if len(pts) else 0.0
+
+    def within(pts, centre, dist):
+        """The part of a neighbouring part to frame with a region: its points at most `dist` from `centre`, and the point `dist` along
+        the way to its middle (a low-poly limb may have no vertex that near), never further than the part goes."""
+        if not len(pts):
+            return pts
+        away = np.linalg.norm(pts - centre, axis=1)
+        mid = box_centre(pts) - centre
+        length = float(np.linalg.norm(mid))
+        step = centre + mid / length * min(dist, float(away.max())) if length > 1e-9 else centre
+        must.append(step)                                  # (always inside the box, whatever the percentiles cut)
+        return pts[away <= dist]
+
+    def border(a, b):
+        """The vertices faces of part set `a` share with faces of part set `b` (welded by position), else the tenth of a's vertices
+        nearest to b's box centre; None when either is missing."""
+        va, vb = verts(*a), verts(*b)
+        if not len(va) or not len(vb):
+            return None
+        eps = height * 1e-5
+        keys = {tuple(k) for k in np.round(vb / eps).astype(np.int64).tolist()}
+        shared = np.array([tuple(k) in keys for k in np.round(va / eps).astype(np.int64).tolist()])
+        if int(shared.sum()) >= 2:
+            return va[shared]
+        d = np.linalg.norm(va - box_centre(vb), axis=1)
+        return va[np.argsort(d)[:max(3, len(va) // 10)]]
+
+    must: list = []                                        # points the next entry's box has to hold (within)
+
+    def entry(centre, radius, pts):
+        made = _entry(centre, radius, pts, height, must)
+        must.clear()
+        return made
+
+    out: dict[str, dict] = {}
+    # anatomical right: from the data (the centroid of every *.r part that has an *.l twin, minus the twins'), never a fixed world axis
+    rs, ls = [], []
+    for name in names:
+        if name.endswith('.r') and name[:-2] + '.l' in index:
+            a, b = verts(name), verts(name[:-2] + '.l')
+            if len(a) and len(b):
+                rs.append(box_centre(a))
+                ls.append(box_centre(b))
+    right = None
+    if rs:
+        d = np.mean(rs, axis=0) - np.mean(ls, axis=0)
+        d = d - up * float(d @ up)
+        if float(np.linalg.norm(d)) > height * 1e-3:
+            right = d / np.linalg.norm(d)
+    right_source = 'parts'
+    if right is None:
+        right, right_source = np.array([-1.0, 0.0, 0.0]), 'default'    # the reduction's facing: front +z, so the right is -x
+
+    neck, head = verts('neck.x'), verts('head.x')
+    if len(neck):
+        c = box_centre(neck)
+        low_head = head[head[:, 1] <= np.median(head[:, 1])] if len(head) else head     # neck + the lower half of the head
+        out['neck'] = entry(c, max(reach(neck, c), reach(low_head, c)) * 1.05, np.concatenate([neck, low_head]))
+    elif len(head):
+        edge = border(('head.x',), ('spine_01.x', 'shoulder.l', 'shoulder.r'))
+        c = box_centre(edge) if edge is not None else np.array([box_centre(head)[0], np.percentile(head[:, 1], 4), box_centre(head)[2]])
+        out['neck'] = entry(c, reach(head, c, 50) * 1.05, head[head[:, 1] <= np.median(head[:, 1])])
+    for side in ('r', 'l'):
+        arm = verts(f'arm_stretch.{side}')
+        if len(arm):
+            c = box_centre(arm)
+            own = reach(arm, c)
+            join = verts(f'arm_stretch.{side}', f'shoulder.{side}')          # with the shoulder join, but never the whole torso
+            r = min(reach(join, c), own * 1.5) * 1.1
+            out[f'upper_arm_{side}'] = entry(c, r, np.concatenate([arm, within(join, c, own * 1.5)]))
+        hand = verts(f'hand.{side}')
+        if len(hand):
+            edge = border((f'hand.{side}',), (f'forearm_stretch.{side}',))
+            c = box_centre(edge) if edge is not None else box_centre(hand)
+            # the hand and the same length of forearm: a ball of the hand's own reach about the wrist
+            r = reach(hand, c)
+            out[f'wrist_{side}'] = entry(c, r * 1.15, np.concatenate([hand, within(verts(f'forearm_stretch.{side}'), c, r)]))
+        foot = verts(f'foot.{side}')
+        if len(foot):
+            c = box_centre(foot)
+            out[f'foot_{side}'] = entry(c, reach(foot, c) * 1.2, foot)
+        shin, thigh, cop = verts(f'leg_stretch.{side}'), verts(f'thigh_stretch.{side}'), verts(f'knee_cop.{side}')
+        if len(shin) or len(thigh):
+            if len(cop):
+                c = box_centre(cop)
+            else:
+                edge = border((f'leg_stretch.{side}',), (f'thigh_stretch.{side}',))
+                if edge is not None:
+                    c = box_centre(edge)
+                elif len(shin):                             # no thigh: the top of the shin
+                    c = box_centre(shin)
+                    c[1] = np.percentile(shin[:, 1], 96)
+                else:                                       # no shin: the bottom of the thigh
+                    c = box_centre(thigh)
+                    c[1] = np.percentile(thigh[:, 1], 4)
+            # ankle .. mid-thigh: the shin's reach below the knee (the same distance up the thigh), else half the thigh's
+            r = reach(shin, c) if len(shin) else reach(thigh, c) * 0.5
+            out[f'leg_{side}'] = entry(c, r * 1.08, np.concatenate([shin, cop, within(thigh, c, r)]))
+    root = verts('root.x')
+    if len(root):
+        a, b = np.percentile(root, [4, 96], axis=0)
+        c = (a + b) / 2
+        c[1] = a[1] + (b[1] - a[1]) * 0.3                   # towards the crotch: the view is from below
+        out['pelvis'] = entry(c, reach(root, c, 90), root)
+    out['whole'] = _whole(lo, hi)
+    return {'right': [round(float(v), 6) for v in right], 'right_source': right_source, 'up': [0.0, 1.0, 0.0],
+            'height': round(height, 6), 'source': 'parts', 'keys': out}
+
+
+def _whole(lo, hi) -> dict:
+    """The whole model's region (the painter's own "frame all": the box and its bounding sphere)."""
+    import numpy as np
+    r6 = lambda v: [round(float(x), 6) for x in v]  # noqa: E731
+    return {'center': r6((lo + hi) / 2), 'radius': round(float(np.linalg.norm(hi - lo) / 2), 6), 'box': [r6(lo), r6(hi)]}
+
+
+def _landmark_regions(landmarks: dict, lo, hi) -> dict | None:
+    """The geometric estimate (regions `source: "landmarks"`): the T-pose landmarks of base_views/<race>/regions.json (normalised frame:
+    bbox centre X / Y, feet Z = 0, height 2, anatomical left = +X, front = -Y) put on a GLB whose box is lo .. hi, assuming the reduction's
+    frame (up +y, front +z, so the anatomical right is -x): GLB = (cx + s X, lo.y + s Z, cz - s Y) with s = height / 2. Only as good as the
+    garment leaves the body's box alone. A base without legs (the gnome: ankle at the ground, knee just above it) gets no leg / foot keys."""
+    import numpy as np
+    try:
+        band = [float(v) for v in landmarks['arm_band_z']]
+        wrist, elbow, shoulder = (float(landmarks[k]) for k in ('wrist_x', 'elbow_x', 'shoulder_x'))
+        neck, crotch, knee, ankle = (float(landmarks[k]) for k in ('neck_z', 'crotch_z', 'knee_z', 'ankle_z'))
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    height = float(hi[1] - lo[1]) or 1.0
+    s = height / 2
+    cx, cz = (lo[0] + hi[0]) / 2, (lo[2] + hi[2]) / 2
+    to_glb = lambda x, y, z: np.array([cx + s * x, lo[1] + s * z, cz - s * y])  # noqa: E731
+
+    def entry(centre, a, b):                               # a, b: opposite corners of the framed box (normalised)
+        pa, pb = to_glb(*a), to_glb(*b)
+        c = to_glb(*centre)
+        corners = np.array([[x, y, z] for x in (pa[0], pb[0]) for y in (pa[1], pb[1]) for z in (pa[2], pb[2])])
+        e = _entry(c, float(np.max(np.linalg.norm(corners - c, axis=1))), np.zeros((0, 3)), height)
+        blo, bhi = np.minimum(np.minimum(pa, pb), c), np.maximum(np.maximum(pa, pb), c)
+        e['box'] = [[round(float(v), 6) for v in blo], [round(float(v), 6) for v in bhi]]
+        return e
+
+    out: dict[str, dict] = {}
+    head = max(2.0 - neck, 0.1)
+    out['neck'] = entry((0, 0, neck), (-0.45 * head, -0.45 * head, neck - 0.25 * head), (0.45 * head, 0.45 * head, neck + 0.5 * head))
+    arm_z, arm_h = (band[0] + band[1]) / 2, max(abs(band[1] - band[0]), 0.08)
+    reach_x = max(abs(lo[0] - cx), abs(hi[0] - cx)) / s                            # how far the model goes sideways
+    hand = min(max(reach_x - wrist, 0.12), 0.35)
+    legs = ankle > 0.03 and knee - ankle > 0.12
+    leg_x, foot_x, shin = 1.0 * shoulder, 1.3 * shoulder, knee - ankle      # (no landmark says where the legs are sideways: wide boxes)
+    for side, sx in (('r', -1.0), ('l', 1.0)):
+        out[f'upper_arm_{side}'] = entry((sx * (shoulder + elbow) / 2, 0, arm_z), (sx * (shoulder - 0.08), -arm_h, band[0] - 0.08), (sx * elbow, arm_h, band[1] + 0.08))
+        out[f'wrist_{side}'] = entry((sx * wrist, 0, arm_z), (sx * (wrist - hand), -arm_h, arm_z - arm_h), (sx * (wrist + hand), arm_h, arm_z + arm_h))
+        if legs:
+            out[f'foot_{side}'] = entry((sx * foot_x, -0.04, ankle / 2), (sx * foot_x - 0.2, -0.28, 0.0), (sx * foot_x + 0.2, 0.16, ankle * 1.4))
+            out[f'leg_{side}'] = entry((sx * leg_x, 0, knee), (sx * leg_x - 0.2, -0.17, ankle), (sx * leg_x + 0.2, 0.17, knee + shin))
+    out['pelvis'] = entry((0, 0, crotch + 0.05), (-1.3 * shoulder, -0.22, crotch - 0.1), (1.3 * shoulder, 0.22, crotch + 0.3))
+    out['whole'] = _whole(lo, hi)
+    return {'right': [-1.0, 0.0, 0.0], 'right_source': 'default', 'up': [0.0, 1.0, 0.0], 'height': round(height, 6),
+            'source': 'landmarks', 'keys': out}
+
+
+def _lod_regions(module_dir: Path, lod: str) -> tuple[dict | None, tuple | None]:
+    """(the regions of this LOD from ITS OWN body parts | None, its box (lo, hi) | None), cached per (GLB, npz) file stamp. None regions:
+    no colours npz / no parts in it / the npz is not this GLB's (the glTF exporter dropped degenerate triangles: about 6 % of the LODs)."""
+    glb = module_dir / 'reduced' / f'lod_error_{lod}.glb'
+    npz = module_dir / 'reduced' / f'lod_error_{lod}_colors.npz'
+    try:
+        a = glb.stat()
+    except OSError:
+        return None, None
+    try:
+        b = npz.stat()
+        stamp = (a.st_mtime_ns, a.st_size, b.st_mtime_ns, b.st_size)
+    except OSError:
+        stamp = (a.st_mtime_ns, a.st_size, None, None)
+    with _REGION_LOCK:
+        hit = _REGION_CACHE.get(str(glb))
+        if hit and hit[0] == stamp:
+            return hit[1]
+    out, box = None, None
+    try:
+        import numpy as np
+        import body_fit
+        import label_edits as pipeline_edits
+        tri, _normals = pipeline_edits.glb_triangles(body_fit.Glb(glb))
+        tri = np.asarray(tri, np.float64)
+        if len(tri):
+            flat = tri.reshape(-1, 3)
+            box = (flat.min(0), flat.max(0))
+            with np.load(npz, allow_pickle=False) as z:
+                order, names = np.asarray(z['body_part_glb_order'], np.int64), [str(n) for n in z['body_part_names']]
+            if len(order) == len(tri):
+                out = _regions(tri, order, names)
+    except Exception:  # noqa: BLE001  (display data only: the painter works without it)
+        out = None
+    with _REGION_LOCK:
+        _REGION_CACHE[str(glb)] = (stamp, (out, box))
+        while len(_REGION_CACHE) > REGION_CACHE_SIZE:
+            _REGION_CACHE.pop(next(iter(_REGION_CACHE)))
+    return out, box
+
+
+def sibling_lods(lod: str) -> list[str]:
+    """The other LOD ids in the order their regions stand in for `lod`'s: the standard levels by nearness of density (0p4 -> 0p2, 0p1),
+    then the colour levels the same way (the denser one first when two are as near)."""
+    import math
+    density = lambda lv: float(lv.rstrip('c').replace('p', '.'))  # noqa: E731
+    try:
+        mine = math.log(density(lod))
+        others = [lv for lv in decisions.ALL_LODS if lv != lod]
+        return sorted(others, key=lambda lv: (lv.endswith('c'), round(abs(math.log(density(lv)) - mine), 6), -density(lv)))
+    except ValueError:
+        return []
+
+
+def regions(module_dir: Path, lod: str, faces: int | None = None, root: Path | None = None) -> dict | None:
+    """Body regions of a LOD for the Multi-paint view's region keys (user request 2026-12-11), in the GLB's world (glTF) coordinates = the
+    painter's scene: {right (unit vector towards the anatomical right, horizontal), right_source ('parts' | 'default'), up, height,
+    source ('parts' | 'landmarks'), source_lod, keys: {<region>: {center [x, y, z] (the pivot), radius (a ball about it that frames the
+    region), box [[lo], [hi]] (the extent to frame)}}} with the regions of REGION_KEYS the model has (a gnome has no legs: no foot_* /
+    leg_*; `whole` is always there). Regions are only points in space and every LOD of a unit is the same source mesh in the same frame, so:
+    1. the LOD's own body parts (`body_part_glb_order` of its colours npz, per GLB triangle, so knife cuts change nothing): source_lod = lod;
+    2. its npz is not this GLB's (face count; `faces` = the caller's count of the GLB): the first sibling LOD of the unit (sibling_lods)
+       whose own parts are usable: source_lod = that level, `whole` stays this LOD's own box;
+    3. no sibling either: the estimate from the base's landmarks (`root`/base_views/<race>/regions.json; _landmark_regions),
+       source = 'landmarks', source_lod = None.
+    None when nothing can be worked out (no GLB, no numpy / pipeline GLB reader, no landmarks)."""
+    own, box = _lod_regions(module_dir, lod)
+    if box is None:
+        return None
+    if own is not None and faces is not None and not _faces_match(module_dir, lod, faces):
+        own = None
+    if own is not None:
+        return {**own, 'source_lod': lod}
+    for other in sibling_lods(lod):
+        found, _box = _lod_regions(module_dir, other)
+        if found is not None:
+            return {**found, 'keys': {**found['keys'], 'whole': _whole(*box)}, 'source_lod': other}
+    race = module_dir.parent.name
+    base = (root if root is not None else module_dir.parents[4]) / 'base_views' / race / 'regions.json'
+    try:
+        landmarks = json.loads(base.read_text(encoding='utf-8-sig'))['landmarks']
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    out = _landmark_regions(landmarks, *box) if isinstance(landmarks, dict) else None
+    return {**out, 'source_lod': None} if out else None
+
+
+def _faces_match(module_dir: Path, lod: str, faces: int) -> bool:
+    """Does the GLB of this LOD have `faces` triangles (the count the caller read)? A mismatch means the files changed under the cache."""
+    try:
+        return sum(p['faces'] for p in primitives(glb_json(module_dir / 'reduced' / f'lod_error_{lod}.glb'))) == faces
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return False
+
+
 # ---------------------------------------------------------------------------------------------------------------- units
 
 def _unit(root: Path, data: dict, fresh: bool | str) -> tuple[dict, dict, Path, str]:
@@ -461,6 +774,7 @@ def get(root: Path, query: dict) -> dict:
             'roles': roles, 'colors': {**colors, REMOVE: REMOVE_HEX}, 'remove_role': REMOVE, 'locked': bool(info.get('locked')),
             'face_index': FACE_INDEX,
             'mirror': unit.get('mirror'), 'mirror_info': mirror_info(module_dir, lod, sum(p['faces'] for p in prims)),
+            'regions': regions(module_dir, lod, faces, root),      # Multi-paint's region keys (user 2026-12-11); None when not known
             'edits': rec, 'stale': stale, 'path': edits_path(module_dir, lod).relative_to(root).as_posix()}
 
 

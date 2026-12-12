@@ -310,6 +310,23 @@ class Facts:
         self.views_only = convert_list.read_views_only(root)       # "Approve (views only)" sets (user 2026-12-05): {set: record}
         locks = convert_locks(root)
         self.fails, self.job_locks = locks['fails'], locks['locks']
+        self._status: dict[str, dict] = {}
+        self._refusals: dict[tuple, str | None] = {}
+
+    def list_status(self, prefix: str) -> dict:
+        """convert_list.status of a job prefix against this derivation's patterns, computed once per prefix (every unit of a job asks; the
+        list has thousands of lines). The record is shared: read it, never change it."""
+        if prefix not in self._status:
+            self._status[prefix] = convert_list.status(prefix, self.patterns)
+        return self._status[prefix]
+
+    def owner_refusal(self, job: dict) -> str | None:
+        """convert_list.owner_refusal of a catalog job record, once per job for this derivation (it reads the namespace file each time)."""
+        key = (job['name'], job.get('parent_set') or None)
+        if key not in self._refusals:
+            self._refusals[key] = convert_list.owner_refusal(self.root, job['name'], {'parent_set': job['parent_set']} if job.get('parent_set') else {},
+                                                             self.patterns)
+        return self._refusals[key]
 
     # ---------------------------------------------------------------------------------------------------- lookups
     def _newest(self, names: list[str], prefix: str | None) -> str | None:
@@ -629,7 +646,7 @@ def unit_progress(root, set_name: str, unit: dict, job: dict | None, facts: Fact
     elif status == 'held':
         out.update(held_kind='held_conversions', held_reason='held for review (held_conversions/)')
     elif job and stage in convert_list.STAGES and status in ('ready', 'converting'):
-        info = convert_list.status(prefix, facts.patterns)
+        info = facts.list_status(prefix)
         if set_name in facts.views_only and info['state'] != 'listed':
             # approved with "Approve (views only)": held on purpose until Release (its exclude lines belong to the marker)
             out.update(held_kind='views_only', held_reason=convert_list.VIEWS_ONLY_REASON,
@@ -639,8 +656,7 @@ def unit_progress(root, set_name: str, unit: dict, job: dict | None, facts: Fact
         elif info['state'] == 'unlisted':
             out.update(held_kind='convert_list', held_reason='not in convert list', held_detail='Release adds the set to convert_sets.txt')
         else:    # listed, but the worker's dispatch check of the recorded owner refuses the job (DESIGN_PHASE4.md I.10)
-            refusal = convert_list.owner_refusal(root, job['name'], {'parent_set': job['parent_set']} if job.get('parent_set') else {},
-                                                 facts.patterns)
+            refusal = facts.owner_refusal(job)
             if refusal:
                 out.update(held_kind='owner', held_reason='owner not verified', held_detail=refusal)
     if job and status in ('ready', 'converting') and job['name'] in facts.job_locks:

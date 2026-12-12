@@ -6,6 +6,7 @@ import { api } from './api.js';
 export const TAB_KEYS = ['concepts', 'provisional', 'approved', '3d', 'aligned', 'completed', 'review', 'archive', 'trash'];
 const POLL_MS = 10000;
 const OPTIMISTIC_TTL_MS = 30000; // a stuck edit never hides a card for longer than this
+const SETTLED_TTL_MS = 120000;   // ... and an edit the server already accepted (see `settle`) for this long: a state read can take 20-30 s
 
 export const state = {
   loaded: false,
@@ -41,7 +42,7 @@ let rawText = '';        // its JSON, to skip identical polls
 let sequence = 0;
 let timer = null;
 const listeners = new Set();
-const edits = new Set(); // {tab, id, remove?, patch?, born}
+const edits = new Set(); // {tab, id, remove?, patch?, born, after?}  (`after`: settled, see addEdit)
 
 export function subscribe(fn) {
   listeners.add(fn);
@@ -54,7 +55,7 @@ function notify() {
 
 function derive() {
   const now = Date.now();
-  for (const edit of edits) if (now - edit.born > OPTIMISTIC_TTL_MS) edits.delete(edit);
+  for (const edit of edits) if (now - edit.born > (edit.after != null ? SETTLED_TTL_MS : OPTIMISTIC_TTL_MS)) edits.delete(edit);
   const tabs = {};
   for (const key of TAB_KEYS) {
     let cards = raw?.tabs?.[key] || [];
@@ -95,8 +96,12 @@ export async function refresh() {
   raw = next;
   rawText = text;
   state.loaded = true;
+  // settled edits (the server accepted the action): this answer replaces them only when its request STARTED after the action was
+  // accepted; an answer asked for earlier may still show the card where it was, so the edit stays laid over it
+  let settled = false;
+  for (const edit of edits) if (edit.after != null && mine > edit.after) { edits.delete(edit); settled = true; }
   derive();
-  if (changed || hadError) notify();
+  if (changed || hadError || settled) notify();
   return changed;
 }
 
@@ -115,6 +120,12 @@ function addEdit(edit) {
     commit() { edits.delete(edit); derive(); notify(); },
     /** The server refused: put the card back. */
     revert() { edits.delete(edit); derive(); notify(); },
+    /**
+     * The server accepted (HTTP 200) but the state was not read again yet (user 2026-12-11: a card must not wait 20-30 s for that): the
+     * edit stays until the answer of a refresh that starts from now on is applied (refresh() drops it then), so neither an answer that
+     * was asked for before the action nor a refresh that failed or was overtaken can bring the card back. Dropped after 2 min regardless.
+     */
+    settle() { edit.after = sequence; edit.born = Date.now(); },
   };
 }
 

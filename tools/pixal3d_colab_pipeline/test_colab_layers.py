@@ -207,6 +207,18 @@ class BackendTest(Case):
         _folder, job = lb.stage_inputs(lb.job_dir(self.root, lid), state, 'h1', self.root)
         self.assertEqual((job['arm_align'], job['fingerprint']), ('hand', fp))
 
+    def test_a_stitch_pack_is_its_own_job(self):
+        """`stitch_pack` (user 2026-12-12): recorded in the spec and job.json only when set; the pack's fingerprint gives it its own lid."""
+        plain = self.submit()
+        self.assertNotIn('stitch_pack', self.state(plain)['spec'])
+        fp = build.stitch_pack_fingerprint(build.fingerprint_module(self.mod, LOD))
+        lid = lb.submit(self.root, self.mod, LOD, fp, stitch_pack=True)[0]
+        self.assertNotEqual(lid, plain)
+        state = self.state(lid)
+        self.assertIs(state['spec']['stitch_pack'], True)
+        _folder, job = lb.stage_inputs(lb.job_dir(self.root, lid), state, 'h1', self.root)
+        self.assertEqual((job['stitch_pack'], job['fingerprint']), (True, fp))
+
     def test_submit_writes_the_job_and_stage_packs_the_four_inputs(self):
         lid = self.submit(mirror=None, expect_source_sha256='ab' * 32, module_path='models/x')
         self.assertTrue(lid.startswith(f'set_a__job1__human_male__right_gauntlet_boot__{LOD}__{self.fingerprint()[:12]}__r1'))
@@ -360,6 +372,32 @@ class ManagerTest(Case):
         self.assertEqual(state['state'], 'failed')
         self.assertIn('is gone', state['error'])
 
+    def test_a_runtime_google_ends_early_backs_off_and_does_not_spend_the_jobs_budget(self):
+        """User 2026-12-12: on a bad Colab day every new runtime vanished 20-120 s after it started. Such an early end doubles the wait
+        before the next start (120 s, 240 s, ...), and the job it held goes back to pending on its own early_requeues budget, never
+        gone_requeues; a runtime that lives past the early window resets the count."""
+        lid = self.submit()
+        self.manager.tick()
+        self.assertIn('l3dc-1', self.fake.sessions)
+        for n, wait in ((1, 120), (2, 240)):
+            self.fake.claim(lid, 'l3dc-1')
+            self.now[0] += 30
+            self.fake.sessions.remove('l3dc-1')
+            self.manager.tick()
+            self.manager.tick()
+            state = self.state(lid)
+            self.assertEqual((state.get('early_requeues'), state.get('gone_requeues') or 0), (n, 0))
+            self.assertIn(f'queue/pending/{lid}/READY', self.fake.files)
+            self.assertEqual(self.manager.early_deaths, n)
+            self.assertAlmostEqual(self.manager.backoff_until, self.now[0] + wait, delta=1)
+            self.assertNotIn('l3dc-1', self.fake.sessions)                                # no new runtime while it waits
+            self.now[0] += wait + 1
+            self.manager.tick()
+            self.assertIn('l3dc-1', self.fake.sessions)                                   # then it tries again
+        self.now[0] += 200                                                                # this one lives past the early window
+        self.manager.tick()
+        self.assertEqual(self.manager.early_deaths, 0)
+
     def test_a_job_without_a_verdict_fails_and_an_infra_error_is_uploaded_again(self):
         lid = self.submit()
         self.manager.tick()
@@ -457,6 +495,8 @@ class RunnerTest(Case):
         command = layers_runner.build_command({'lod': '0p4', 'arm_align': 'hand'}, Path('m'), Path('o'), python='py')
         self.assertEqual(command[-2:], ['--arm-align', 'hand'])
         self.assertNotIn('--arm-align', layers_runner.build_command({'lod': '0p4'}, Path('m'), Path('o'), python='py'))
+        self.assertEqual(layers_runner.build_command({'lod': '0p4', 'stitch_pack': True}, Path('m'), Path('o'), python='py')[-1], '--stitch-pack')
+        self.assertNotIn('--stitch-pack', layers_runner.build_command({'lod': '0p4'}, Path('m'), Path('o'), python='py'))
 
     def test_a_build_of_other_inputs_or_code_is_reported_as_inputs_changed(self):
         archive = self.remote_result(fingerprint='0' * 64)

@@ -96,11 +96,13 @@ class StubLayers:
         self._LAYER_BODY = {}
         self.mirror_seen = []              # per call: the `mirror` argument, or 'not passed' (an unmirrored build passes none)
         self.arm_align_seen = []           # per call: the `arm_align` argument, or 'not passed' (only the hand-aligned variant build passes one)
+        self.stitch_seen = []              # per call: the `stitch` argument, or 'not passed' (only a build with another method than weld passes one)
 
-    def module_layers(self, mod, lod, out_dir, mirror='not passed', arm_align='not passed'):
+    def module_layers(self, mod, lod, out_dir, mirror='not passed', arm_align='not passed', stitch='not passed'):
         self.calls += 1
         self.mirror_seen.append(mirror)
         self.arm_align_seen.append(arm_align)
+        self.stitch_seen.append(stitch)
         out = Path(out_dir)
         if self.hook:
             self.hook()
@@ -121,6 +123,8 @@ class StubLayers:
                         'inside': dict(self.inside, slot=k) if self.inside else None}
             if split:                                              # (what layers._slot_metrics adds for a split slot)
                 slots[k].update({'shoulders': self.shoulders['region'], 'inside_shoulders': self.shoulders['inside']})
+            if stitch != 'not passed':                             # (what layers._slot_metrics adds for a limb piece built with another method)
+                slots[k]['stitch'] = {'method': stitch, 'constants': {}, 'counts': {'strip_faces': 3}}
         res = {'race': Path(mod).parts[-2], 'set': 's', 'job': 'j', 'module': self.module, 'module_path': 'x', 'lod': lod, 'slots': slots,
                'skipped': dict(self.skipped), 'expected': list(self.expected), 'optional': list(self.optional), 'shoes': self.shoes,
                'load': {'source_lod': lod}}
@@ -132,6 +136,8 @@ class StubLayers:
             res['hands'] = self.hands
         if self.arm_fit is not None:
             res['arm_fit'] = self.arm_fit
+        if stitch != 'not passed':
+            res['stitch'] = stitch
         if isinstance(mirror, dict):
             res['mirror'] = {'side': mirror['side'], 'snap': mirror['snap'], 'notes': {'open_edges': 0},
                              'hand_join': (mirror.get('hand_join') or 'wrist') if mirror['side'] == 'left' else None}   # (what layers.module_layers records)
@@ -1460,6 +1466,55 @@ class ArmAlignTest(Base):
         self.assertIn('arm_align must be one of', res['error'])
 
 
+class StitchTest(Base):
+    """The stitch method of the limb pieces (user 2026-12-11, `stitch=`): 'weld' / None is the build exactly as before (the same fingerprint,
+    the layer code called without the argument, no `stitch` in the record); another method has its own fingerprint and is recorded."""
+
+    def test_fingerprint(self):
+        plain = build.fingerprint_module(self.mod, '0p2')
+        for same in (None, 'weld', 'none', ''):
+            self.assertEqual(build.fingerprint_module(self.mod, '0p2', stitch=same), plain)
+        fps = {m: build.fingerprint_module(self.mod, '0p2', stitch=m) for m in ('strip', 'socket', 'garment')}
+        self.assertEqual(len({plain, *fps.values()}), 4)
+        self.assertEqual(build.STITCH_METHODS, ('weld', 'strip', 'socket', 'garment'))
+        self.assertIsNone(build.stitch_spec('weld'))
+        with self.assertRaises(ValueError):
+            build.stitch_spec('glue')
+        with self.assertRaises(ValueError):
+            self.build(stitch='glue')
+
+    def test_weld_is_the_build_as_before_and_a_method_is_recorded(self):
+        plain = self.build()
+        again = self.build(stitch='weld', force=True)
+        self.assertEqual((plain['status'], again['status'], self.stub.stitch_seen), ('ok', 'ok', ['not passed', 'not passed']))
+        self.assertEqual(again['fingerprint'], plain['fingerprint'])
+        self.assertNotIn('stitch', plain)
+        self.assertNotIn('stitch', plain['metrics'])
+        out2 = self.tmp / 'scratch'
+        res = build.build_module(self.mod, '0p2', out2, gpu=False, stitch='strip')
+        self.assertEqual((res['status'], res['stitch'], self.stub.stitch_seen[-1]), ('ok', 'strip', 'strip'), res)
+        self.assertEqual(res['fingerprint'], build.fingerprint_module(self.mod, '0p2', stitch='strip'))
+        self.assertNotEqual(res['fingerprint'], plain['fingerprint'])
+        self.assertEqual(sorted(res['metrics']['stitch']), ['lower_arm.l', 'lower_arm.r'])
+        self.assertEqual(res['metrics']['stitch']['lower_arm.r']['method'], 'strip')
+        self.assertEqual(build.validate_build(out2 / res['build_id'], fp=res['fingerprint']), [])
+        self.assertEqual(build.build_module(self.mod, '0p2', out2, gpu=False, stitch='strip')['status'], 'current')
+
+    def test_not_for_body_armour(self):
+        armour = make_module(self.tmp, set_name='set_b', kind='body_armor')
+        self.stub.module, self.stub.expected = 'body_armor', ['torso']
+        res = build.build_module(armour, '0p2', self.tmp / 'out2', gpu=False, stitch='socket')
+        self.assertEqual(res['status'], 'failed')
+        self.assertIn('limb pieces only', res['error'])
+        self.assertEqual(self.stub.calls, 0)
+
+    def test_cli(self):
+        cli = CliTest.run_cli
+        code, res, p = cli(self, 'module', str(self.mod), '--lod', '0p2', '--out', str(self.out), '--cpu', '--stitch', 'glue')
+        self.assertEqual((code, res['status']), (1, 'failed'), p.stderr[-300:])
+        self.assertIn('stitch must be one of', res['error'])
+
+
 class CliTest(Base):
     def run_cli(self, *args):
         p = subprocess.run([sys.executable, str(HERE / 'build.py'), *args], capture_output=True, text=True, cwd=str(self.tmp), timeout=120)
@@ -1856,6 +1911,676 @@ print(json.dumps(out))
         self.assertLess(abs(out['new']['zmin_mm']), 1.0)                                         # cut at the ring, nothing below it
         self.assertEqual((out['joined'], out['folded']), ('12/12', 0))
         self.assertEqual(out['other_new'], out['other_old'])                                     # garment another layer takes: as before
+
+    def test_the_plane_cut_slides_a_near_vertex_onto_the_plane(self):
+        """layers.cut_at_plane, ELBOW_CUT_SNAP_FRAC (2026-12-10): a vertex 5 mm before the plane on 40 mm edges (outside the 3 mm snap) left
+        crossings 5 mm from it: sliver triangles along the cut. With the relative snap it slides along its crossing edge onto the plane (no
+        new vertex there), the mesh stays welded with the same area, and the shortest edge at the cut is no longer the 5 mm one. A vertex further
+        from the plane than `max_snap`, or a slide that would turn a face over, is left to the split."""
+        code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+from shell_slots import Mesh
+xs = np.array([-0.04, 0.035, 0.075, 0.115])                         # the plane is x = 0.04: the column at 0.035 is 5 mm before it
+ys = np.arange(6) * 0.04
+V = np.array([[x, y, 0.] for x in xs for y in ys])
+n = len(ys)
+F = []
+for i in range(len(xs) - 1):
+    for j in range(n - 1):
+        a, b, c, d = i * n + j, i * n + j + 1, (i + 1) * n + j, (i + 1) * n + j + 1
+        F += [(a, c, b), (b, c, d)]
+F = np.array(F)
+m = Mesh(V, F, ['primary'] * len(F), [0] * len(F), 'tripo')
+c, nrm = np.array([0.04, 0, 0]), np.array([1., 0, 0])
+sel = np.ones(len(F), bool)
+def facts(args):
+    m2, parent, sv, nt = L.cut_at_plane(m, sel, c, nrm, 0.003, *args)
+    e = np.unique(np.sort(np.concatenate([m2.F[:, [0, 1]], m2.F[:, [1, 2]], m2.F[:, [2, 0]]]), 1), axis=0)
+    ln = np.linalg.norm(m2.V[e[:, 0]] - m2.V[e[:, 1]], axis=1)
+    eu, cnt = np.unique(np.sort(np.concatenate([m2.F[:, [0, 1]], m2.F[:, [1, 2]], m2.F[:, [2, 0]]]), 1), axis=0, return_counts=True)
+    rim = eu[cnt == 1]
+    nn = np.cross(m2.V[m2.F[:, 1]] - m2.V[m2.F[:, 0]], m2.V[m2.F[:, 2]] - m2.V[m2.F[:, 0]])[:, 2]
+    side = sv[m2.F]
+    return {'notes': nt, 'faces': int(len(m2.F)), 'vertices': int(len(m2.V)), 'min_edge_mm': float(ln.min() * 1000), 'area': float(m2.tri_area().sum()),
+            'open': round(float(np.linalg.norm(m2.V[rim[:, 0]] - m2.V[rim[:, 1]], axis=1).sum()), 9), 'turned': int((nn * nn[0] <= 0).sum()), 'on_plane': int((np.abs(m2.V[:, 0] - 0.04) < 1e-12).sum()),
+            'straddle': int(((side.max(1) > 1e-12) & (side.min(1) < -1e-12)).sum())}
+print(json.dumps({'old': facts(()), 'new': facts((0.25, 0.010)), 'short_reach': facts((0.25, 0.004)), 'area0': float(m.tri_area().sum()),
+                  'open0': round(2 * float(xs[-1] - xs[0]) + 2 * float(ys[-1]), 9)}))
+'''
+        out = self.run_py(code)
+        old, new = out['old'], out['new']
+        self.assertEqual((old['notes']['snapped'], old['notes'].get('slid', 0)), (0, 0))
+        self.assertGreater(old['notes']['edges_split'], 0)
+        self.assertLess(old['min_edge_mm'], 5.01)                                                 # the sliver: 5 mm beside 40 mm edges
+        self.assertEqual((new['notes']['slid'], new['notes']['edges_split'], new['on_plane']), (6, 0, 6), new)   # the whole column, no new vertex
+        self.assertEqual((new['faces'], new['vertices']), (30, 24))
+        self.assertGreater(new['min_edge_mm'], 34.9)                                              # (the slid column's 40 mm edges are 35 mm now)
+        for r in (old, new, out['short_reach']):
+            self.assertAlmostEqual(r['area'], out['area0'], places=12)
+            self.assertEqual((r['open'], r['turned'], r['straddle']), (out['open0'], 0, 0), r)   # welded: the only open edges are the sheet's outline
+        self.assertEqual(out['short_reach']['notes']['slid'], 0)                                  # 5 mm from the plane, the reach 4 mm: split as before
+        self.assertEqual(out['short_reach']['faces'], old['faces'])
+
+    def test_end_caps_are_triangulated_in_the_rim_plane(self):
+        """layers.add_end_caps, END_CAP_MESH (2026-12-10): the open end of a flat (elliptic) garment tube with an uneven rim is closed by a
+        triangulation in the rim's plane instead of the fan to its centre: the opening is closed (every rim edge two faces, wound against each
+        other), the cap's faces take the role of the rim's faces, any extra point moves with the rim along the Amount, and the cap has fewer
+        sliver triangles than the fan. An opening that is not one simple loop (two loops meeting at a vertex) keeps the fan; so does everything
+        with the switch off. Two layers with the same rim, wound opposite ways, get the same cap."""
+        code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+import geodiv as gd
+from shell_slots import Mesh
+t = np.sort(np.r_[np.linspace(0, 2 * np.pi, 16, endpoint=False), [0.02, 0.05, 3.0, 3.03]])        # an uneven rim: four vertices crowd two spots
+k = len(t)
+def tube(zs, flip=False):
+    V = np.array([[0.09 * np.cos(a), 0.02 * np.sin(a), z] for z in zs for a in t])
+    F = []
+    for i in range(len(zs) - 1):
+        for j in range(k):
+            a, b, c, d = i * k + j, i * k + (j + 1) % k, (i + 1) * k + j, (i + 1) * k + (j + 1) % k
+            F += [(a, b, c), (b, d, c)]
+    F = np.array(F)
+    return V, (F[:, [0, 2, 1]] if flip else F)
+def facts(lay, U, on):
+    L.END_CAP_MESH = on
+    m, U2, nt = L.add_end_caps(lay, U, set(), gd)
+    cap = m.prov == 'endcap'
+    d = np.concatenate([m.F[:, [0, 1]], m.F[:, [1, 2]], m.F[:, [2, 0]]])
+    und = np.sort(d, 1)
+    _, inv, cnt = np.unique(und, axis=0, return_inverse=True, return_counts=True)
+    net = np.bincount(inv.ravel(), weights=np.where(d[:, 0] < d[:, 1], 1., -1.))
+    T = m.V[m.F[cap]]
+    def ang(p, q, r):
+        u, v = q - p, r - p
+        return np.degrees(np.arctan2(np.linalg.norm(np.cross(u, v), axis=1), (u * v).sum(1)))
+    amin = np.minimum(np.minimum(ang(T[:, 0], T[:, 1], T[:, 2]), ang(T[:, 1], T[:, 2], T[:, 0])), ang(T[:, 2], T[:, 0], T[:, 1]))
+    new = np.arange(len(lay.V), len(m.V))
+    return {'notes': nt, 'cap_faces': int(cap.sum()), 'open': int((cnt == 1).sum()), 'not_two': int((cnt != 2).sum()), 'unpaired': int((net != 0).sum()),
+            'roles': sorted(set(m.role[cap].tolist())), 'slivers': int((amin < 5).sum()), 'extra': int(len(new)),
+            'extra_follow_mm': float(np.abs((U2 - m.V)[new] - [0, 0, 0.01]).max() * 1000) if len(new) else 0.,
+            'cap_z': sorted(set(np.round(m.V[np.unique(m.F[cap])][:, 2], 9).tolist())),
+            'tris': sorted(tuple(sorted(tuple(np.round(m.V[v], 7).tolist()) for v in f)) for f in m.F[cap])}
+V, F = tube([0.0, 0.05, 0.1])
+lay = Mesh(V, F, ['primary'] * len(F), [0] * len(F), 'tripo')
+U = V + [0, 0, 0.01]
+out = {'mesh': facts(lay, U, True), 'fan': facts(lay, U, False), 'rim': k}
+V2, F2 = tube([0.0, 0.05, 0.1], flip=True)                          # the same rims, the faces wound the other way (the other side of a border)
+same = facts(Mesh(V2[::-1].copy(), (len(V2) - 1 - F2), ['primary'] * len(F2), [0] * len(F2), 'tripo'), U[::-1].copy(), True)
+out['same_cap'] = same['tris'] == out['mesh']['tris']
+out['flipped_closed'] = [same['open'], same['unpaired']]
+# two square loops that share one vertex: one opening, not one simple loop
+sq = lambda o: [(o[0], o[1]), (o[0] + .1, o[1]), (o[0] + .1, o[1] + .1), (o[0], o[1] + .1)]   # noqa: E731
+P = np.array([(x, y, z) for z in (0., .1) for x, y in sq((0, 0)) + sq((.1, .1))[1:]])
+idx = [[0, 1, 2, 3], [2, 4, 5, 6]]
+Fq = []
+for loop in idx:
+    for i in range(4):
+        a, b = loop[i], loop[(i + 1) % 4]
+        Fq += [(a, b, a + 7), (b, b + 7, a + 7)]
+lay2 = Mesh(P, np.array(Fq), ['primary'] * len(Fq), [0] * len(Fq), 'tripo')
+r = facts(lay2, P.copy(), True)
+out['touching'] = {'notes': r['notes'], 'cap_faces': r['cap_faces']}
+for key in ('mesh', 'fan'):
+    out[key].pop('tris')
+print(json.dumps(out))
+'''
+        out = self.run_py(code)
+        mesh, fan, k = out['mesh'], out['fan'], out['rim']
+        self.assertEqual((fan['notes']['capped'], fan['notes'].get('meshed', 0), fan['cap_faces'], fan['extra']), (2, 0, 2 * k, 2), fan['notes'])
+        self.assertEqual((mesh['notes']['capped'], mesh['notes']['meshed']), (2, 2), mesh['notes'])
+        self.assertIn(mesh['cap_faces'], (2 * (k - 2), 2 * k))                                    # the rim alone, or with its centre
+        self.assertEqual(mesh['extra'], (mesh['cap_faces'] - 2 * (k - 2)) // 2)
+        for r in (mesh, fan):
+            self.assertEqual((r['open'], r['not_two'], r['unpaired'], r['roles']), (0, 0, 0, ['primary']), r)   # closed, consistently wound
+            self.assertEqual(r['cap_z'], [0.0, 0.1])                                              # flat caps in the rims' planes
+            self.assertLess(r['extra_follow_mm'], 1e-9)                                           # an extra point moves with its rim
+        self.assertLess(mesh['slivers'], fan['slivers'], (mesh['slivers'], fan['slivers']))
+        self.assertTrue(out['same_cap'])
+        self.assertEqual(out['flipped_closed'], [0, 0])
+        self.assertEqual((out['touching']['notes']['capped'], out['touching']['notes'].get('meshed', 0)), (2, 0), out['touching'])   # top and bottom: fans
+
+    def test_an_end_cap_at_the_neck_is_skin(self):
+        """layers.add_end_caps, NECK_END_CAP_SKIN (2026-12-11): a garment tube (a high collar) whose top rim lies at a neck ring is closed in skin
+        (both the fan and the meshed cap); its bottom rim, far from the ring, keeps the garment's colour; with the switch off both are garment."""
+        code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+import geodiv as gd
+from shell_slots import Mesh
+t = np.linspace(0, 2 * np.pi, 12, endpoint=False)
+zs = [0.0, 0.2, 0.4]
+V = np.array([[0.06 * np.cos(a), 0.06 * np.sin(a), z] for z in zs for a in t])
+k = len(t)
+F = []
+for i in range(len(zs) - 1):
+    for j in range(k):
+        a, b, c, d = i * k + j, i * k + (j + 1) % k, (i + 1) * k + j, (i + 1) * k + (j + 1) % k
+        F += [(a, b, c), (b, d, c)]
+F = np.array(F)
+lay = Mesh(V, F, ['accent'] * len(F), [0] * len(F), 'tripo')
+neck = {'c': np.array([0., 0., 0.42]), 'r': 0.05, 'a': np.array([0., 0., -1.])}
+out = {}
+for skin in (True, False):
+    for mesh in (True, False):
+        L.NECK_END_CAP_SKIN, L.END_CAP_MESH = skin, mesh
+        m, _, nt = L.add_end_caps(lay, None, set(), gd, necks=[neck])
+        cap = m.prov == 'endcap'
+        z = m.V[m.F[cap]].mean(1)[:, 2]
+        out[f'{skin}_{mesh}'] = {'top': sorted(set(m.role[cap][z > 0.3].tolist())), 'bottom': sorted(set(m.role[cap][z < 0.1].tolist())),
+                                 'neck_skin': nt.get('neck_skin', 0)}
+print(json.dumps(out))
+'''
+        out = self.run_py(code)
+        for mesh in ('True', 'False'):
+            self.assertEqual(out[f'True_{mesh}'], {'top': ['skin'], 'bottom': ['accent'], 'neck_skin': 1}, out)
+            self.assertEqual(out[f'False_{mesh}'], {'top': ['accent'], 'bottom': ['accent'], 'neck_skin': 0}, out)
+
+    STITCH_SETUP = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+import geodiv as gd
+from shell_slots import Mesh
+def tube(zs, r, n=12, caps=False, ph=0.):
+    V = [[r * np.cos(2 * np.pi * j / n + ph), r * np.sin(2 * np.pi * j / n + ph), z] for z in zs for j in range(n)]
+    F = []
+    for i in range(len(zs) - 1):
+        for j in range(n):
+            a, b, c, d = i * n + j, i * n + (j + 1) % n, (i + 1) * n + j, (i + 1) * n + (j + 1) % n
+            F += [(a, b, c), (b, d, c)]
+    if caps:
+        t, b = len(V), len(V) + 1
+        V += [[0, 0, zs[0]], [0, 0, zs[-1]]]
+        F += [(t, (j + 1) % n, j) for j in range(n)] + [(b, (len(zs) - 1) * n + j, (len(zs) - 1) * n + (j + 1) % n) for j in range(n)]
+    return np.array(V, float), np.array(F)
+def edges(F):                                                       # (open edges, edges with more than two faces, two-face edges wound alike)
+    d = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    _, inv, cnt = np.unique(np.sort(d, 1), axis=0, return_inverse=True, return_counts=True)
+    net = np.bincount(inv.ravel(), weights=np.where(d[:, 0] < d[:, 1], 1., -1.))
+    return [int((cnt == 1).sum()), int((cnt > 2).sum()), int(((net != 0) & (cnt == 2)).sum())]
+key = lambda P: {tuple(x) for x in np.round(np.asarray(P) * 1e7).astype(np.int64)}
+bz = np.round(np.linspace(0.5, -0.5, 21), 6)                       # the leg: thigh above z = 0, shin below
+BV, BF = tube(bz, 0.06, caps=True)
+body = gd.bf.Body(BV, BF, (BV[BF].mean(1)[:, 2] < 0).astype(int), ['thigh_stretch.r', 'leg_stretch.r'])
+rings = L.rings_of(body, [1], gd)                                   # the shin's slot: the knee ring, 12 vertices at z = 0
+R = rings[0]
+mz = np.round(np.arange(0.1, -0.5001, -0.02), 6)                    # the module: 16 round, rows 20 mm apart, 2 mm outside the body
+MV, MF = tube(mz, 0.062, n=16, ph=0.1)
+zc = MV[MF].mean(1)[:, 2]
+def module(hem):                                                    # skin above z = hem, a boot (primary) below
+    return Mesh(MV, MF, np.where(zc < hem, 'primary', 'skin'), [1] * len(MF), 'tripo')
+"""
+
+    def test_stitch_strip_joins_the_cut_to_the_ring_vertices(self):
+        """layers.select_layer(cut_mm) + strip_to_rings (stitch 'strip', user 2026-12-11): the skin of a 16-sided leg is cut 30 mm inside the slot
+        (not at the ring, nothing snapped onto it) and a strip of skin triangles (prov 'strip') joins the cut to the knee ring's own 12 vertices:
+        the only vertices the strip adds are the ring's, no vertex of the layer moves, the ring is joined all round with one face per ring edge,
+        the strip is wound like the layer, and it has exactly one triangle per border edge and per ring edge. A boot whose hem is nearer the
+        ring than the cut: no skin is left and the strip runs from the ring to the hem. A border on half the leg only: an open arc, joined to
+        the ring vertices between its ends. A cut whose crossing is within a quarter of an edge of a vertex slides that vertex (no new one)."""
+        code = self.STITCH_SETUP + r"""
+def facts(m, keep=None):
+    lay, seam, nt = L.select_layer(m, [1], rings, body, gd, garment=m.role != 'skin', cut_mm=L.STRIP_BACK_MM)
+    if keep is not None:
+        seam = [h for h in seam if keep(lay.V[h[0]]) and keep(lay.V[h[1]])]
+    out, sn = L.strip_to_rings(lay, seam, rings, gd)
+    c = gd.compact(out)
+    st = c.prov == 'strip'
+    skin = (c.role == 'skin') & ~st
+    return {'sel': nt, 'border': len(seam), 'notes': sn, 'strip_faces': int(st.sum()), 'new_vertices': len(key(c.V) - key(lay.V)),
+            'new_are_ring': key(c.V) - key(lay.V) <= key(R['P']), 'layer_unmoved': bool((out.V[:len(lay.V)] == lay.V).all() and (out.F[:len(lay.F)] == lay.F).all()),
+            'joined': L._joined(c, R), 'ring_use': sorted({sum(u) for u in L._ring_edge_use(c, R) if u is not None}), 'edges': edges(c.F),
+            'skin_zmax': round(float(c.V[c.F[skin]][..., 2].max()), 6) if skin.any() else None, 'roles': sorted(set(c.role[st].tolist())),
+            'strip_z': sorted(set(np.round(c.V[np.unique(c.F[st])][:, 2], 6).tolist()))}
+out = {'far': facts(module(-0.2)), 'near': facts(module(-0.02)), 'arc': facts(module(-0.2), keep=lambda p: p[0] > 0.01)}
+m = module(-0.2)
+m.V = m.V.copy()
+m.V[:, 2] += 0.007                                                  # rows at ..., -0.013, -0.033, ...: the cut (z = -0.03) is 3 mm from a row of 20 mm edges
+out['slid'] = facts(m)
+print(json.dumps(out))
+"""
+        out = self.run_py(code)
+        far, near, arc, slid = out['far'], out['near'], out['arc'], out['slid']
+        self.assertEqual((far['sel']['vertices_added'], far['sel']['cut_slid'], far['border']), (32, 0, 32), far['sel'])   # every crossing a new vertex
+        self.assertEqual((far['strip_faces'], far['new_vertices'], far['new_are_ring'], far['layer_unmoved']), (32 + 12, 12, True, True), far)
+        self.assertEqual((far['joined'], far['ring_use'], far['roles']), ('12/12', [1], ['skin']), far)
+        self.assertEqual(far['edges'], [12 + 16, 0, 0])                                           # open: the ring and the far end of the leg only
+        self.assertEqual((far['skin_zmax'], far['strip_z']), (-0.03, [-0.03, 0.0]))               # the skin starts 30 mm in; the strip spans exactly that
+        self.assertGreater(far['notes']['strip_min_angle_deg'], 10.0)
+        self.assertEqual((near['sel']['vertices_added'], near['border'], near['skin_zmax']), (0, 16, None), near)   # the hem is nearer: no skin kept
+        self.assertEqual((near['strip_faces'], near['new_vertices'], near['joined'], near['strip_z']), (16 + 12, 12, '12/12', [-0.02, 0.0]), near)
+        self.assertEqual((arc['notes']['rings'][0]['arcs'], arc['notes']['rings'][0]['loops']), (1, 0), arc['notes'])
+        self.assertNotEqual(arc['joined'], '12/12')
+        self.assertTrue(arc['new_are_ring'] and arc['layer_unmoved'])
+        self.assertEqual(arc['strip_faces'], arc['border'] + int(arc['joined'].split('/')[0]))   # one triangle per border edge and per ring edge
+        self.assertEqual(arc['edges'][1:], [0, 0])
+        self.assertEqual((slid['sel']['cut_slid'], slid['sel']['vertices_added']), (16, 0), slid['sel'])   # the row slides onto the cut: no new vertex
+        self.assertEqual((slid['joined'], slid['edges'][1:]), ('12/12', [0, 0]))
+
+    def test_stitch_lip_adds_one_row_that_keeps_the_rim_move(self):
+        """layers.add_end_caps(lip=) (stitch 'socket' / 'garment'): each open end of a garment tube gets ONE row of new vertices LIP_THICK_MM
+        towards the axis and LIP_DEPTH_MM into the garment, the rim joined to it in the rim's role (prov 'lip') and the row closed in skin
+        (prov 'lip'); the layer is closed and consistently wound; the row (and a lid centre) has exactly its rim's Amount move. A game body
+        nearer than the lip is thick: the inward move is shortened so the row stays LIP_CLEAR_MM off it. A skin rim, a small opening and the
+        call without `lip` keep the flat end cap (bytes of the old result)."""
+        code = self.STITCH_SETUP + r"""
+V, F = tube([0.0, -0.05, -0.1], 0.08, n=16)
+U = V + [0.01, 0.002, 0.003]
+class Cyl:                                                          # a game body: a cylinder round the z axis
+    def __init__(self, r):
+        self.r = r
+    def measure(self, P):
+        return {'d': np.linalg.norm(np.asarray(P)[:, :2], axis=1) - self.r}
+def facts(role='primary', lip=None, scale=1.):
+    lay = Mesh(V * [scale, scale, 1], F, [role] * len(F), [0] * len(F), 'tripo')
+    m, U2, nt = L.add_end_caps(lay, U * [scale, scale, 1], set(), gd, **({'lip': lip} if lip is not None else {}))
+    fl = nt.pop('_follow', [])
+    new = np.arange(len(V), len(m.V))
+    lp = m.prov == 'lip'
+    rows = [v for v, src, w in fl if len(src) == 1]
+    D = U2 - m.V
+    return {'notes': nt, 'provs': sorted(set(zip(m.role.tolist(), m.prov.tolist()))), 'new': int(len(new)), 'rows': len(rows), 'lip_faces': int(lp.sum()),
+            'edges': edges(m.F), 'row_r': sorted(set(np.round(np.linalg.norm(m.V[rows][:, :2], axis=1), 6).tolist())),
+            'row_z': sorted(set(np.round(m.V[rows][:, 2], 6).tolist())),
+            'delta_err': float(max(np.abs(D[v] - np.asarray(w) @ D[src]).max() for v, src, w in fl)) if fl else None,
+            'row_delta_err': float(np.abs(D[rows] - [0.01 * scale, 0.002 * scale, 0.003]).max()) if rows else None,
+            'follow_all_new': sorted(v for v, _, _ in fl) == new.tolist(),
+            'bytes': [m.V.tobytes().hex()[:64], m.F.tobytes().hex()[:64], len(m.F)]}
+axis = np.array([[0, 0, 0.3], [0, 0, -0.4]])
+out = {'rim': facts(lip={}), 'bone': facts(lip={'axis': axis, 'body': Cyl(0.05)}), 'tight': facts(lip={'axis': axis, 'body': Cyl(0.075)}),
+       'skin': facts(role='skin', lip={}), 'small': facts(lip={}, scale=0.1), 'off': facts(), 'k': 16}
+L2 = L.add_end_caps(Mesh(V, F, ['primary'] * len(F), [0] * len(F), 'tripo'), U, set(), gd)
+out['off_same'] = bool(out['off']['bytes'] == [L2[0].V.tobytes().hex()[:64], L2[0].F.tobytes().hex()[:64], len(L2[0].F)])
+print(json.dumps(out))
+"""
+        out = self.run_py(code)
+        k = out['k']
+        for name in ('rim', 'bone'):
+            r = out[name]
+            self.assertEqual((r['notes']['lips'], r['notes']['lip_faces'], r['rows']), (2, 2 * 2 * k, 2 * k), r['notes'])   # one row per rim
+            self.assertIn(r['new'], (2 * k, 2 * k + 2))                                       # ... and at most the lid's centre
+            self.assertEqual(r['provs'], [['primary', 'lip'], ['primary', 'tripo'], ['skin', 'lip']], r['provs'])
+            self.assertEqual(r['edges'], [0, 0, 0])                                           # closed, consistently wound
+            self.assertEqual((r['row_r'], r['row_z']), ([0.072], [-0.088, -0.012]), r)        # 8 mm in, 12 mm into the garment
+            self.assertLess(r['delta_err'], 1e-12)
+            self.assertLess(r['row_delta_err'], 1e-12)
+            self.assertTrue(r['follow_all_new'])
+        self.assertEqual((out['rim']['notes']['lip_rims'][0]['axis'], out['bone']['notes']['lip_rims'][0]['axis']), ('rim', 'bone'))
+        tight = out['tight']                                                                  # the body 5 mm inside the rim: 3 mm of lip, 2 mm clear
+        self.assertEqual((tight['row_r'], tight['notes']['lip_rims'][0]['shortened'], tight['edges']), ([0.077], k, [0, 0, 0]), tight)
+        for name in ('skin', 'small', 'off'):
+            r = out[name]
+            self.assertEqual((r['lip_faces'], r['notes'].get('lips', 0), r['notes']['capped'], r['edges']), (0, 0, 2, [0, 0, 0]), r)
+        self.assertEqual((out['skin']['notes']['lips_skipped'], out['small']['notes']['lips_skipped']), (['not a garment rim'] * 2, ['a small opening'] * 2))
+        self.assertNotIn('lips_skipped', out['off']['notes'])
+        self.assertTrue(out['off_same'])
+
+    def test_stitch_plug_is_a_static_skirt_past_the_ring(self):
+        """layers.add_plugs (stitch 'socket'): a skin tube joined to the knee ring gets, in place of the ring cap, one row PLUG_DEPTH_MM past
+        the ring (away from the slot) and PLUG_INSET_MM inside it, joined to the ring and closed: skin, prov 'plug', the same at every Amount,
+        the ring edges then have two faces wound against each other (whichever way the layer is wound). With a game body thinner than the ring
+        past it, the row is tucked until it lies PLUG_UNDER_MM inside the body AND no plug face leaves the body (`_plug_fit`: dense samples of
+        every plug face are under the surface); a body so thin past the ring that no plug stays inside keeps the ring cap (fallback 'cap')."""
+        code = self.STITCH_SETUP + r"""
+SV, SF = tube([0.0, -0.05, -0.1], 0.06)
+class Taper:                                                       # the ring (60 mm) on its surface, `r1` thick from `z1` past the ring on
+    def __init__(self, r1, z1):
+        self.r1, self.z1 = r1, z1
+    def measure(self, P):
+        P = np.asarray(P)
+        return {'d': np.linalg.norm(P[:, :2], axis=1) - (0.06 + (self.r1 - 0.06) * np.clip(P[:, 2] / self.z1, 0, 1))}
+G = L._bary_grid(12)
+def facts(flip=False, body_=None):
+    lay = Mesh(SV, SF[:, [0, 2, 1]] if flip else SF, ['skin'] * len(SF), [1] * len(SF), 'tripo')
+    m, U2, nt = L.add_plugs(lay, SV + [0, 0.01, 0], [R], gd, body_)
+    pl = m.prov == 'plug'
+    new = np.arange(len(SV), len(m.V))
+    row = new[(np.abs(m.V[new][:, 2] - 0.03) < 1e-9) & (np.linalg.norm(m.V[new][:, :2], axis=1) > 0.01)]   # (without the end's centre)
+    outside = None
+    if body_ is not None and pl.any():                              # every plug face, sampled: nothing outside the body (the ring itself is on it)
+        outside = float(body_.measure(np.einsum('sk,fkc->fsc', G, m.V[m.F[pl]]).reshape(-1, 3))['d'].max() * 1000)
+    return {'notes': nt, 'plug_faces': int(pl.sum()), 'new': int(len(new)), 'row': int(len(row)), 'roles': sorted(set(m.role[pl].tolist())), 'edges': edges(m.F),
+            'outside_mm': outside, 'cap_faces': int((m.prov == 'cap').sum()),
+            'static_mm': float(np.abs(U2[new] - m.V[new]).max() * 1000), 'old_move_kept': bool((U2[:len(SV)] == SV + [0, 0.01, 0]).all()),
+            'row_r': sorted(set(np.round(np.linalg.norm(m.V[row][:, :2], axis=1), 6).tolist())), 'ring_use': sorted({tuple(u) for u in L._ring_edge_use(m, R)})}
+print(json.dumps({'plain': facts(), 'flipped': facts(True), 'thin': facts(body_=Taper(0.045, 0.03)), 'steep': facts(body_=Taper(0.032, 0.012)),
+                  'pinched': facts(body_=Taper(0.015, 0.003))}))
+"""
+        out = self.run_py(code)
+        for name in ('plain', 'flipped'):
+            r = out[name]
+            self.assertEqual((r['row'], r['roles'], r['static_mm'], r['old_move_kept']), (12, ['skin'], 0.0, True), r)   # one row, static
+            self.assertIn(r['new'], (12, 13))                                                 # ... and at most the end's centre
+            self.assertEqual(r['plug_faces'], 2 * 12 + (12 if r['new'] == 13 else 10))
+            self.assertEqual(r['edges'], [12, 0, 0])                                          # only the tube's far end is open
+            self.assertEqual((r['row_r'], r['ring_use']), ([0.055], [[1, 1]]), r)             # 5 mm inside the ring's radius
+        thin = out['thin']                                                                    # the body 45 mm thick past the ring: the row at least 2 mm inside it
+        self.assertEqual((thin['notes'][0]['tucked'], thin['edges']), (12, [12, 0, 0]), thin)
+        self.assertLess(thin['row_r'][-1], 0.0431)
+        self.assertGreater(thin['row_r'][0], 0.0385)
+        self.assertLessEqual(thin['outside_mm'], 1e-6, thin)                                  # ... and no plug face outside it anywhere
+        steep = out['steep']                                                                  # 32 mm thick from 12 mm past the ring: further in / shorter
+        self.assertEqual((steep['edges'], steep['cap_faces']), ([12, 0, 0], 0), steep)
+        self.assertGreater(steep['plug_faces'], 0)
+        self.assertLessEqual(steep['outside_mm'], 1e-6, steep)
+        self.assertLess(steep['row_r'][-1] if steep['row_r'] else 0.0, 0.0431, steep)
+        pinched = out['pinched']                                                              # 15 mm thick right past the ring: no plug fits, the ring cap
+        self.assertEqual((pinched['plug_faces'], pinched['cap_faces'], pinched['edges'][:2]), (0, 12, [12, 0]), pinched)   # (add_caps' own winding rule)
+        self.assertEqual(pinched['notes'][0]['fallback'], 'cap', pinched['notes'])
+        self.assertIn('leave the game body', pinched['notes'][0]['reason'])
+
+    def test_stitch_strip_merges_short_border_edges_and_avoids_thin_triangles(self):
+        """layers._strip_merge: a border edge of the strip shorter than STRIP_MIN_EDGE_MM is merged away (one end snapped onto the other, existing
+        vertex: no vertex moves but the one that goes, the edge's face goes with it, the border stays one chain of open edges), and so is the
+        shortest edge of a thin skin face at the border (the wedge a cut leaves); an edge between two GARMENT vertices stays. layers._zipper: of all the ways to join two polylines it makes the fewest triangles under
+        STRIP_MIN_ANGLE_DEG (checked against every possible strip of small random cases)."""
+        code = self.STITCH_SETUP + r"""
+import itertools
+def sheet(xs, role):                                                # two rows of vertices (y = 0 the border, y = 0.02), triangles between
+    n = len(xs)
+    V = np.array([[x, 0., 0.] for x in xs] + [[x, 0.02, 0.] for x in xs])
+    F = []
+    for i in range(n - 1):
+        F += [(i, i + 1, n + i), (i + 1, n + i + 1, n + i)]
+    return Mesh(V, np.array(F), [role] * len(F), [1] * len(F), 'tripo'), [(i, i + 1, 0, 2 * i) for i in range(n - 1)]
+def merge(role):
+    lay, seam = sheet([0., 0.02, 0.021, 0.04, 0.06], role)
+    out, seam2, merged = L._strip_merge(lay, seam, gd)
+    ln = [float(np.linalg.norm(out.V[a] - out.V[b])) * 1000 for a, b, _, _ in seam2]
+    ch = [(a, b) for a, b, _, _ in seam2]
+    return {'merged': merged, 'faces': len(out.F), 'unmoved': bool((out.V == lay.V).all()), 'border': len(seam2), 'shortest_mm': round(min(ln), 3),
+            'chain': all(ch[i][1] == ch[i + 1][0] for i in range(len(ch) - 1)), 'edges': edges(gd.compact(out).F),
+            'owners_ok': all({a, b} <= set(out.F[f].tolist()) for a, b, _, f in seam2),
+            'thinnest_deg': float(L._tri_min_angle(out.V[out.F[:, 0]], out.V[out.F[:, 1]], out.V[out.F[:, 2]]).min())}
+def zip_case(seed):
+    rng = np.random.default_rng(seed)
+    n, k = 4, 4
+    C = np.stack([np.sort(rng.uniform(0, 0.1, n + 1)), np.full(n + 1, 0.03) + rng.uniform(-0.01, 0.01, n + 1), np.zeros(n + 1)], 1)
+    Rr = np.stack([np.sort(rng.uniform(0, 0.1, k + 1)), np.zeros(k + 1), np.zeros(k + 1)], 1)
+    C[:, 2] += 1.0; Rr[:, 2] += 1.0                                 # (away from the 'axis': every triangle faces the same way)
+    def thin(steps):
+        T = [(C[i + 1], C[i], Rr[j]) if kind == 'c' else (C[i], Rr[j], Rr[j + 1]) for kind, i, j in steps]
+        q = [float(L._tri_min_angle(a[None], b[None], c[None])[0]) for a, b, c in T]
+        return sum(x < L.STRIP_MIN_ANGLE_DEG for x in q)
+    steps, _ = L._zipper(C, Rr, np.array([0.05, 0., 0.]), np.array([1., 0., 0.]), 1.)
+    best = None
+    for order in set(itertools.permutations('c' * n + 'r' * k)):
+        i = j = 0
+        st = []
+        for ch in order:
+            st.append((ch, i, j))
+            i, j = (i + 1, j) if ch == 'c' else (i, j + 1)
+        best = thin(st) if best is None else min(best, thin(st))
+    return [thin(steps), best, len(steps)]
+print(json.dumps({'skin': merge('skin'), 'garment': merge('primary'), 'zip': [zip_case(s) for s in range(12)]}))
+"""
+        out = self.run_py(code)
+        sk, ga = out['skin'], out['garment']
+        self.assertEqual((sk['merged'], sk['faces'], sk['border'], sk['unmoved'], sk['chain'], sk['owners_ok']), (2, 6, 3, True, True, True), sk)   # the 1 mm border
+        self.assertGreater(sk['thinnest_deg'], 8.0)                                           # edge, then the wedge it left on the row behind it
+        self.assertGreaterEqual(sk['shortest_mm'], 3.0)
+        self.assertEqual(sk['edges'][1:], [0, 0])
+        self.assertEqual((ga['merged'], ga['faces'], ga['border'], ga['shortest_mm']), (0, 8, 4, 1.0), ga)   # the garment's own hem edge stays
+        for got, best, steps in out['zip']:
+            self.assertEqual((got, steps), (best, 8), out['zip'])
+
+    def test_stitch_garment_under_limb_lies_inside_the_garment(self):
+        """layers.under_limb (the 'garment' stitch, user 2026-12-11): the under-limb of a boot thinner than the game leg is the bare shin itself
+        (the same vertices and faces as the game body's slot with its ring cap, nothing new) with every vertex under the boot moved towards the
+        bone line until it is UNDER_CLEAR_MM inside the boot at Amount 0; the knee ring's vertices and the vertices past the boot's ends do not
+        move, and samples of the faces wholly under the boot are inside it too."""
+        code = self.STITCH_SETUP + r"""
+GV, GF = tube(np.round(np.arange(-0.12, -0.3801, -0.02), 6), 0.045, n=16, ph=0.1)       # the boot: 15 mm INSIDE the leg, z -0.12 .. -0.38
+lay = Mesh(GV, GF, ['primary'] * len(GF), [1] * len(GF), 'tripo')
+axis = np.array([[0., 0., 0.], [0., 0., -0.5]])
+bare = gd.game_faces(body, [1])
+bare, _, _ = L.add_caps(bare, None, rings, gd)
+u, nt = L.under_limb(lay, body, gd, [1], axis)
+moved = np.linalg.norm(u.V - bare.V, axis=1)
+z, r = bare.V[:, 2], np.linalg.norm(u.V[:, :2], axis=1)
+used = np.zeros(len(u.V), bool); used[u.F.ravel()] = True
+mid = used & (z < -0.13) & (z > -0.37)
+def boot_r(P):                                                      # the boot's radius in the direction of each point (a 16-gon)
+    a = (np.arctan2(P[:, 1], P[:, 0]) - 0.1) % (2 * np.pi / 16) - np.pi / 16
+    return 0.045 * np.cos(np.pi / 16) / np.cos(a)
+ff = u.F[mid[u.F].all(1)]
+S = np.einsum('sk,fkc->fsc', L._bary_grid(8), u.V[ff]).reshape(-1, 3)
+print(json.dumps({'notes': nt, 'same_faces': bool((u.F == bare.F).all()), 'same_count': len(u.V) == len(bare.V), 'roles': sorted(set(u.role.tolist())),
+                  'ring_move': float(moved[used & (np.abs(z) < 1e-9)].max()), 'outside_move': float(moved[used & ((z > -0.11) | (z < -0.39))].max()),
+                  'mid': int(mid.sum()), 'mid_moved': int((moved[mid] > 1e-6).sum()),
+                  'clear_min_mm': float((boot_r(u.V[mid]) - r[mid]).min() * 1000), 'clear_max_mm': float((boot_r(u.V[mid]) - r[mid]).max() * 1000),
+                  'samples': len(S), 'sample_clear_min_mm': float((boot_r(S) - np.linalg.norm(S[:, :2], axis=1)).min() * 1000)}))
+"""
+        out = self.run_py(code)
+        nt = out['notes']
+        self.assertTrue(out['same_faces'] and out['same_count'], out)                         # the bare limb's own mesh: no new vertex, no new face
+        self.assertEqual(out['roles'], ['skin'])
+        self.assertEqual((out['ring_move'], out['outside_move']), (0.0, 0.0), out)            # the ring and everything past the boot's ends stay
+        self.assertEqual((out['mid'], out['mid_moved'], nt['moved'], nt['left']), (60, 60, 60, 0), out)   # 5 rows of 12 under the boot
+        self.assertGreaterEqual(out['clear_min_mm'], 2.0 - 1e-6, out)                         # 2 mm inside the boot ...
+        self.assertLess(out['clear_max_mm'], 6.0, out)                                        # ... and not much more
+        self.assertGreater(out['samples'], 100)
+        self.assertGreater(out['sample_clear_min_mm'], 0.0, out)                              # the faces between them too
+        self.assertEqual((nt['ring_vertices'], nt['clear_mm']), (12 + 1, 2.0), nt)            # (the ring's 12 and the cap's centre are fixed)
+
+    def test_stitch_pack_memo_reuses_only_identical_layers(self):
+        """layers._memo (a stitch pack, `module_layers(stitch=(...))`): outside a pack every call is made; inside one the result for exactly
+        the same layer and inputs is reused (a deep copy: no arrays shared), and any difference in the layer or the other inputs is a new call."""
+        code = self.STITCH_SETUP + r"""
+lay = module(-0.2)
+calls = []
+def fill(l, k):
+    calls.append(k)
+    return l.V + k, {'k': k}
+out = {}
+L._memo('amount', fill, lay, (1.0,), lay, 1.0); L._memo('amount', fill, lay, (1.0,), lay, 1.0)
+out['outside'] = len(calls)
+L._PACK_MEMO[0] = {}
+a = L._memo('amount', fill, lay, (1.0,), lay, 1.0)
+b = L._memo('amount', fill, lay, (1.0,), lay, 1.0)
+b[0][0, 0] = 99.; b[1]['k'] = -1
+c = L._memo('amount', fill, lay, (1.0,), lay, 1.0)
+out['same'] = [len(calls) - out['outside'], bool((a[0] == c[0]).all()), c[1]['k'], a[0] is c[0]]
+L._memo('amount', fill, lay, (2.0,), lay, 2.0)
+L._memo('inside', fill, lay, (1.0,), lay, 1.0)
+lay2 = module(-0.2); lay2.V = lay2.V.copy(); lay2.V[0, 0] += 1e-9
+L._memo('amount', fill, lay2, (1.0,), lay2, 1.0)
+out['different'] = len(calls) - out['outside']
+L._PACK_MEMO[0] = None
+print(json.dumps(out))
+"""
+        out = self.run_py(code)
+        self.assertEqual(out, {'outside': 2, 'same': [1, True, 1.0, False], 'different': 4}, out)
+
+    def test_stitch_garment_keeps_no_skin_and_pins_nothing(self):
+        """layers.build_layer(stitch='garment'): the layer of a boot is its garment faces only (no generated skin, no ring vertex, no cap, no seam
+        band), its open top is closed by a lip, the record says so (notes.stitch: method, constants, counts) and nothing is pinned at the ring:
+        the vertices of the boot top right under the knee ring move with the Amount fill. The same module welded keeps its skin, joins the ring
+        and holds the vertices at the ring still."""
+        code = self.STITCH_SETUP + r"""
+gz = np.round(np.arange(-0.01, -0.5001, -0.02), 6)                  # the boot: its top 10 mm under the knee ring, 15 mm INSIDE the body
+GV, GF = tube(gz, 0.045, n=16, ph=0.1)
+sz = np.round(np.arange(0.1, -0.0101, -0.02), 6)                    # the thigh's skin down to the boot top, joined to it by a ring of faces
+SV, SF = tube(np.r_[sz, [-0.01]], 0.062, n=16, ph=0.1)
+SV[-16:] = GV[:16]
+m = Mesh(np.r_[GV, SV], np.r_[GF, SF + len(GV)], ['primary'] * len(GF) + ['skin'] * len(SF), [1] * (len(GF) + len(SF)), 'tripo')
+m = gd.compact(m)
+def facts(stitch):
+    lay, U1, rec = L.build_layer(m, [1], body, gd, garment=m.role != 'skin', **({'stitch': stitch} if stitch else {}))
+    fl = rec.pop('_follow', None)
+    top = np.flatnonzero((np.abs(lay.V[:, 2] + 0.01) < 1e-6) & (np.linalg.norm(lay.V[:, :2], axis=1) < 0.046))   # the boot top's own vertices
+    ringv = key(lay.V) & key(R['P'])
+    json.dumps(rec, default=float)                                  # the record is what the slot JSON gets
+    return {'roles': sorted(set(zip(lay.role.tolist(), lay.prov.tolist()))), 'skin_faces': int(((lay.role == 'skin') & (lay.prov != 'lip')).sum()),
+            'ring_vertices': len(ringv), 'rec_ring_vertices': rec['ring_vertices'], 'stitch': rec.get('stitch'), 'follow': fl is not None,
+            'top_move_mm': round(float(np.linalg.norm((U1 - lay.V)[top], axis=1).min() * 1000), 2) if len(top) else None,
+            'max_move_mm': round(float(np.linalg.norm(U1 - lay.V, axis=1).max() * 1000), 2), 'edges': edges(lay.F[lay.prov != 'backing']),
+            'lips': rec['end_caps'].get('lips', 0), 'caps': len(rec['neck_caps']), 'band': sorted(rec['band'])}
+print(json.dumps({'garment': facts('garment'), 'weld': facts(None)}, default=float))
+"""
+        out = self.run_py(code, timeout=600)
+        g, w = out['garment'], out['weld']
+        self.assertEqual((g['skin_faces'], g['ring_vertices'], g['rec_ring_vertices'], g['caps'], g['band']), (0, 0, 0, 0, []), g)
+        self.assertEqual(g['roles'], [['primary', 'lip'], ['primary', 'tripo'], ['skin', 'lip']], g['roles'])
+        self.assertEqual((g['stitch']['method'], g['stitch']['counts']['skin_faces'], g['stitch']['counts']['ring_vertices_pinned'], g['follow']),
+                         ('garment', 0, 0, True), g['stitch'])
+        self.assertEqual(g['stitch']['constants']['lip_depth_mm'], 12.0)
+        self.assertGreaterEqual(g['lips'], 1)
+        self.assertGreater(g['stitch']['counts']['lip_faces'], 0)
+        self.assertEqual(g['edges'][0], 0)                                                    # closed by the lips
+        self.assertGreater(g['top_move_mm'], 10.0)                                            # 15 mm inside the body, 10 mm from the ring: lifted freely
+        self.assertGreater(w['skin_faces'], 0)
+        self.assertEqual((w['ring_vertices'], w['stitch'], w['follow']), (12, None, False), w)
+        self.assertLess(w['top_move_mm'], g['top_move_mm'] / 2)                               # welded: held back near the pinned ring
+
+    def test_the_seam_move_is_spread_over_the_layer(self):
+        """layers.snap_to_rings, SEAM_SPREAD_MM (2026-12-10): a skin tube with 16 vertices round, rows 10 mm apart, cut at a ring of 12: the
+        seam vertices move along the ring onto its vertices. With the two follow rows (the switch off) only the first two rows follow and the third
+        stays; with the spread the move fades smoothly over the reach (every row moves less than the one before, nothing beyond it). Both
+        join the ring all round without a turned face, and a held vertex stays where it is."""
+        code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+import geodiv as gd
+from shell_slots import Mesh
+def tube(zs, r, n, caps=False, turn=0.):
+    V = [[r * np.cos(2 * np.pi * j / n + turn), r * np.sin(2 * np.pi * j / n + turn), z] for z in zs for j in range(n)]
+    F = []
+    for i in range(len(zs) - 1):
+        for j in range(n):
+            a, b, c, d = i * n + j, i * n + (j + 1) % n, (i + 1) * n + j, (i + 1) * n + (j + 1) % n
+            F += [(a, b, c), (b, d, c)]
+    if caps:
+        t, b = len(V), len(V) + 1
+        V += [[0, 0, zs[0]], [0, 0, zs[-1]]]
+        F += [(t, (j + 1) % n, j) for j in range(n)] + [(b, (len(zs) - 1) * n + j, (len(zs) - 1) * n + (j + 1) % n) for j in range(n)]
+    return np.array(V, float), np.array(F)
+BV, BF = tube(np.round(np.linspace(0.5, -0.5, 21), 6), 0.06, 12, caps=True)
+body = gd.bf.Body(BV, BF, (BV[BF].mean(1)[:, 2] < 0).astype(int), ['thigh_stretch.r', 'leg_stretch.r'])
+rings = L.rings_of(body, [0], gd)
+zs = np.round(np.arange(0.2, -0.0401, -0.01), 6)                    # rows every 10 mm; the seam is z = 0
+V, F = tube(zs, 0.06, 16, turn=0.1)
+m = Mesh(V, F, ['skin'] * len(F), (V[F].mean(1)[:, 2] < 0).astype(int), 'tripo')
+lay, seam, notes = L.select_layer(m, [0], rings, body, gd)
+row = np.round(lay.V[:, 2] * 100).astype(int)                        # the row of each vertex, in cm above the seam
+out = {'seam_edges': notes['seam_edges']}
+hold = (row == 2) & (lay.V[:, 0] > 0.055)                            # for the last run: a few vertices of the second row are held
+for tag, mm, hd in (('rows', 0., None), ('spread', 50., None), ('held', 50., hold)):
+    L.SEAM_SPREAD_MM = mm
+    sn, nt = L.snap_to_rings(lay, seam, rings, gd, body, hold=hd)
+    mv = np.linalg.norm(sn.V[:len(lay.V)] - lay.V, axis=1) * 1000
+    out[tag] = {'joined': L._joined(gd.compact(sn), rings[0]), 'folded': nt['faces_folded'], 'max_move_mm': nt['max_move_mm'],
+                'row_mean_mm': [float(mv[row == r].mean()) for r in range(1, 13)], 'seam_rows': sorted(set(row[np.unique(np.array([e[:2] for e in seam]))].tolist())), 'held_mm': float(mv[hd].max()) if hd is not None else None}
+print(json.dumps(out))
+'''
+        out = self.run_py(code)
+        rows, spread = out['rows']['row_mean_mm'], out['spread']['row_mean_mm']
+        for tag in ('rows', 'spread', 'held'):
+            self.assertEqual((out[tag]['joined'], out[tag]['folded']), ('12/12', 0), out[tag])
+            self.assertGreater(out[tag]['max_move_mm'], 5.0)
+        self.assertGreater(rows[1], 0.1)                                                          # the two follow rows ...
+        self.assertEqual(rows[2:], [0.0] * 10)                                                    # ... and nothing after them
+        self.assertTrue(all(a > b for a, b in zip(spread[:4], spread[1:5])), spread)              # fading row by row
+        self.assertGreater(spread[2], 0.1)
+        self.assertGreater(spread[0], rows[0])
+        self.assertEqual(spread[6:], [0.0] * 6)                                                   # nothing beyond the reach (2.5 seam edges: 59 mm)
+        self.assertEqual(out['held']['held_mm'], 0.0)
+
+    def test_the_skin_bridge_joins_a_floating_shoe_to_its_ring(self):
+        """layers.skin_bridge (user 2026-12-10: a blank band of shin under swapped outfit shoes): a shoe layer that is only a garment tube low
+        on the shin (no generated skin, 0/12 knee ring edges) gets the game body's shin faces from the ring down to the shoe's collar, plus one
+        overlap row tucked 4 mm into the body under the collar (and, where the module's own trousers lie inside the body, that much deeper): skin, prov 'skinfill', the same at every Amount, the ring joined 12/12, nothing
+        further down (the layer covers it). A ring the garment crosses all round, a ring already joined and a ring that is no knee / ankle ring
+        are left alone; ring edges the layer already has a face on never get a second one."""
+        code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import layers as L
+import geodiv as gd
+from shell_slots import Mesh
+def tube(zs, r, n=12, caps=False):
+    V = [[r * np.cos(2 * np.pi * j / n), r * np.sin(2 * np.pi * j / n), z] for z in zs for j in range(n)]
+    F = []
+    for i in range(len(zs) - 1):
+        for j in range(n):
+            a, b, c, d = i * n + j, i * n + (j + 1) % n, (i + 1) * n + j, (i + 1) * n + (j + 1) % n
+            F += [(a, b, c), (b, d, c)]
+    if caps:
+        t, b = len(V), len(V) + 1
+        V += [[0, 0, zs[0]], [0, 0, zs[-1]]]
+        F += [(t, (j + 1) % n, j) for j in range(n)] + [(b, (len(zs) - 1) * n + j, (len(zs) - 1) * n + (j + 1) % n) for j in range(n)]
+    return np.array(V, float), np.array(F)
+bz = np.round(np.linspace(0.5, -0.5, 21), 6)                       # the leg: thigh above z = 0, shin below; rows every 50 mm
+BV, BF = tube(bz, 0.06, caps=True)
+body = gd.bf.Body(BV, BF, (BV[BF].mean(1)[:, 2] < 0).astype(int), ['thigh_stretch.r', 'leg_stretch.r'])
+rings = L.rings_of(body, [1], gd)                                   # the shin's slot: the knee ring
+def shoe(z_top, z_bottom=-0.5):
+    V, F = tube(np.round(np.linspace(z_top, z_bottom, 5), 6), 0.07)
+    return Mesh(V, F, ['primary'] * len(F), [1] * len(F), 'tripo')
+def facts(lay, joined='0/12', legs=(1,), U=None, under=None):
+    U = lay.V.copy() if U is None else U
+    out, U2, nt = L.skin_bridge(lay, U, body, [1], rings, [joined], list(legs), gd, under=under)
+    if not nt.get('faces'):
+        return {'notes': nt, 'faces_added': int(len(out.F) - len(lay.F))}
+    sk = out.prov == 'skinfill'
+    vs = np.unique(out.F[sk])
+    rad = np.linalg.norm(out.V[vs][:, :2], axis=1)
+    z = out.V[vs][:, 2]
+    return {'notes': nt, 'faces_added': int(sk.sum()), 'roles': sorted(set(out.role[sk].tolist())), 'parts': sorted(set(out.part[sk].tolist())),
+            'joined': L._joined(out, rings[0]), 'zmin': float(z.min()), 'zmax': float(z.max()),
+            'tucked_z': sorted(set(np.round(z[rad < 0.0599], 6).tolist())), 'tuck_mm': sorted(set(np.round((0.06 - rad[rad < 0.0599]) * 1000, 3).tolist())),
+            'static': float(np.abs(U2[vs] - out.V[vs]).max()), 'old_unchanged': bool((out.F[:len(lay.F)] == lay.F).all() and (out.V[:len(lay.V)] == lay.V).all()),
+            'outward': bool((np.cross(out.V[out.F[sk][:, 1]] - out.V[out.F[sk][:, 0]], out.V[out.F[sk][:, 2]] - out.V[out.F[sk][:, 0]]) * out.V[out.F[sk]].mean(1) * [1, 1, 0]).sum(1).min() > 0)}
+res = {'low_shoe': facts(shoe(-0.31)), 'over_the_ring': facts(shoe(0.1)), 'already_joined': facts(shoe(-0.31), joined='12/12'),
+       'not_a_leg_ring': facts(shoe(-0.31), legs=(7,))}
+TV, TF = tube([-0.02, -0.2], 0.05)                                 # the module's trousers (another layer's), 10 mm inside the game shin
+res['under_trousers'] = facts(shoe(-0.31), under=(TV, TF))
+# a layer that already has skin on half the ring's edges
+SV, SF = tube([0.0, -0.05], 0.06)
+half = np.flatnonzero(SV[SF].mean(1)[:, 0] > 0)
+lay = shoe(-0.31)
+both = Mesh(np.r_[lay.V, SV], np.r_[lay.F, SF[half] + len(lay.V)], np.r_[lay.role, ['skin'] * len(half)], np.r_[lay.part, [1] * len(half)], 'tripo')
+j0 = L._joined(both, rings[0])
+r = facts(both, joined=j0)
+res['half_joined'] = {'before': j0, 'joined': r.get('joined'), 'use': sorted({sum(u) for u in L._ring_edge_use(L.skin_bridge(both, both.V.copy(), body, [1], rings, [j0], [1], gd)[0], rings[0])})}
+print(json.dumps(res))
+'''
+        out = self.run_py(code)
+        low = out['low_shoe']
+        self.assertEqual((low['joined'], low['roles'], low['parts']), ('12/12', ['skin'], [1]), low)
+        self.assertEqual((low['notes']['faces'], low['notes']['overlap_faces']), (6 * 24, 24), low['notes'])   # 0 to -300 mm bare, one row under the collar
+        self.assertEqual((low['zmax'], low['zmin']), (0.0, -0.35))
+        self.assertEqual(low['tucked_z'], [-0.35])                                               # only the row under the shoe is tucked
+        self.assertEqual(len(low['tuck_mm']), 1)
+        self.assertAlmostEqual(low['tuck_mm'][0], 4.0, delta=0.2)                                 # (along the vertex normal of a 12-sided tube)
+        self.assertEqual((low['static'], low['old_unchanged'], low['outward']), (0.0, True, True))
+        under = out['under_trousers']                                                            # rows -50 .. -200 lie under the trousers too
+        self.assertEqual((under['joined'], under['tucked_z']), ('12/12', [-0.35, -0.2, -0.15, -0.1, -0.05]), under)
+        self.assertGreater(min(under['tuck_mm'][:-1] if under['tuck_mm'][-1] < 5 else under['tuck_mm']), 3.5)
+        self.assertGreater(max(under['tuck_mm']), 13.0)                                           # 10 mm of trousers + the 4 mm tuck
+        self.assertLess(max(under['tuck_mm']), 15.5)
+        for key in ('over_the_ring', 'already_joined', 'not_a_leg_ring'):
+            self.assertEqual(out[key]['faces_added'], 0, out[key])
+        self.assertEqual(out['over_the_ring']['notes']['rings']['0']['strip_covered'], out['over_the_ring']['notes']['rings']['0']['strip_faces'])
+        self.assertEqual(out['already_joined']['notes']['rings']['0']['status'], 'joined')
+        self.assertEqual((out['over_the_ring']['notes']['rings']['0']['status'], out['not_a_leg_ring']['notes']['rings']), ('covered', {}))
+        half = out['half_joined']
+        self.assertNotEqual(half['before'], '12/12')
+        self.assertEqual(half['joined'], '12/12', half)
+        self.assertEqual(half['use'], [1], half)                                            # one face on every ring edge, never two
 
     def test_arm_garment_and_the_hand_pick(self):
         """layers.arm_garment on a synthetic arm: a cuff mostly on the right forearm goes with forearm_gen.r, a ring on the left hand with
