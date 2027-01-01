@@ -2231,7 +2231,7 @@ print(json.dumps(out))
             r = out[name]
             self.assertEqual((r['notes']['lips'], r['notes']['lip_faces'], r['rows']), (2, 2 * 2 * k, 2 * k), r['notes'])   # one row per rim
             self.assertIn(r['new'], (2 * k, 2 * k + 2))                                       # ... and at most the lid's centre
-            self.assertEqual(r['provs'], [['primary', 'lip'], ['primary', 'tripo']], r['provs'])
+            self.assertEqual(r['provs'], [['primary', 'lip'], ['primary', 'tripo'], ['skin', 'lip']], r['provs'])
             self.assertEqual(r['edges'], [0, 0, 0])                                           # closed, consistently wound
             self.assertEqual((r['row_r'], r['row_z']), ([0.072], [-0.088, -0.012]), r)        # 8 mm in, 12 mm into the garment
             self.assertLess(r['delta_err'], 1e-12)
