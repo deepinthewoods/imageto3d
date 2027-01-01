@@ -277,7 +277,7 @@ async function showComposite(modal, host, { readOnly }) {
   let viewSeq = 0;
   let race = null;
   const donors = { gloves: 'own', boots: 'own' };   // 'own' | 'bare' | 'set:<name>'
-  const amounts = {};                               // race -> {group: 0..100}, the local copy of the saved Amount
+  const amounts = {};                               // race -> {group: slider value in that group's range}, the local copy of the saved Amount
   const shoePicks = {};                             // race -> {join, source}: the shoe choice made here (saved in the background)
   const fitPicks = { hand_fit: {}, foot_fit: {} };  // key -> race -> true | false: the Fit glove hands / Fit boot feet choice made here (saved in the background)
   const handPicks = {};                             // race -> {join: auto | wrist | elbow, game}: the Hands choice made here (saved in the background)
@@ -551,8 +551,9 @@ async function showComposite(modal, host, { readOnly }) {
   /** The same for the approval map: an outfit sends `shoes` for every race when the server knows the group (also a race without the slider). */
   const sentGroups = r => groupRows(kind(), { shoes: shoesApi(), groups: serverGroups(r), legs: `lower_leg.r` in bareOf(r) }).map(([group]) => group);
   /**
-   * {morphGroups: {group: own}, morphs: {target: weight}} of a layer for one or more extra morph groups (`glove_size`, `boot_tops`,
-   * `knee_size`, `shoe_fit`): each `[group, own]` uses this race's slider when it has one, else `own` (another set's own value, 0..100).
+   * {morphGroups: {group: own}, morphs: {target: weight}} of a layer for one or more extra morph groups (`glove_size`, `hand_shape`,
+   * `boot_tops`, `boot_top_fit`, `knee_size`, `shoe_fit`, `shoe_height`, `toe_point`, `sole_level`, `shoe_pitch`): each `[group, own]` uses
+   * this race's slider when it has one, else `own` (another set's saved value in that group's range).
    */
   const layerMorphs = (r, specs) => {
     const groups = {};

@@ -26,11 +26,9 @@ it are UNVERIFIED until a supervised paid run (see README.md). Offline tests fak
 """
 import argparse
 import json
-import math
 import os
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import time
@@ -45,6 +43,7 @@ for folder in (str(HYPER3D), str(TRIPO), str(HERE)):
         sys.path.insert(0, folder)
 import portable  # noqa: E402
 import rodin_backend as rb  # noqa: E402  (validate_views, inspect_glb, Record, Stop, paid_gate, ...)
+from straighten_glb import rotate_glb_y  # noqa: E402
 from job_state import atomic_json, now  # noqa: E402
 from platform_compat import lock_nonblocking  # noqa: E402
 
@@ -92,71 +91,6 @@ def label_of(text):
         if line.strip():
             return line.strip()
     return ''
-
-
-def _quat_mul(a, b):
-    """Hamilton product of two glTF [x, y, z, w] quaternions."""
-    ax, ay, az, aw = a
-    bx, by, bz, bw = b
-    return [
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    ]
-
-
-def _rotate_vec_y(v, c, s):
-    """Rotate 3D vector [x, y, z] around glTF +Y by angle with cos=c, sin=s."""
-    return [c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]]
-
-
-def rotate_glb_y(data: bytes, degrees: float) -> bytes:
-    """Apply a pure-JSON rotation around glTF +Y (`degrees` = -90 turns a +X-facing Formy3D Tripo H3.1 export to face +Z
-    in glTF = -Y in Blender, matching Tripo Studio and Hyper3D). Composes directly onto the scene's root node(s) so
-    Blender's `transform_apply` bakes it onto the mesh without re-encoding the binary buffer."""
-    if not degrees or abs(degrees) < 1e-9:
-        return data
-    if len(data) < 20 or data[:4] != b'glTF':
-        raise ValueError('not a binary glTF (GLB)')
-    json_len, json_type = struct.unpack('<II', data[12:20])
-    if json_type != 0x4E4F534A:
-        raise ValueError('first GLB chunk is not JSON')
-    gltf = json.loads(data[20:20 + json_len].decode('utf-8'))
-    rest = data[20 + json_len:]
-    rad = math.radians(degrees)
-    c, s = math.cos(rad), math.sin(rad)
-    qy = [0.0, math.sin(rad / 2.0), 0.0, math.cos(rad / 2.0)]
-    # Column-major 4x4 rotation matrix around glTF +Y: Ry = [[c,0,s,0],[0,1,0,0],[-s,0,c,0],[0,0,0,1]]
-    nodes = gltf.get('nodes') or []
-    scenes = gltf.get('scenes') or []
-    scene_idx = gltf.get('scene', 0)
-    roots = list(scenes[scene_idx].get('nodes', [])) if 0 <= scene_idx < len(scenes) else list(range(len(nodes)))
-    for idx in roots:
-        if not (0 <= idx < len(nodes)):
-            continue
-        node = nodes[idx]
-        if 'matrix' in node and len(node['matrix']) == 16:
-            m = node['matrix']
-            out = list(m)
-            for col in range(4):
-                x, y, z = m[col * 4], m[col * 4 + 1], m[col * 4 + 2]
-                out[col * 4] = c * x + s * z
-                out[col * 4 + 1] = y
-                out[col * 4 + 2] = -s * x + c * z
-            node['matrix'] = out
-        else:
-            if 'translation' in node and len(node['translation']) == 3:
-                node['translation'] = _rotate_vec_y(node['translation'], c, s)
-            prev = node.get('rotation', [0.0, 0.0, 0.0, 1.0])
-            node['rotation'] = _quat_mul(qy, prev)
-    chunk = json.dumps(gltf, separators=(',', ':')).encode('utf-8')
-    pad = (-len(chunk)) % 4
-    if pad:
-        chunk += b' ' * pad
-    total = 12 + 8 + len(chunk) + len(rest)
-    header = struct.pack('<III', 0x46546C67, struct.unpack('<I', data[4:8])[0], total)
-    return header + struct.pack('<II', len(chunk), 0x4E4F534A) + chunk + rest
 
 
 def straighten_glb_file(path: Path):
@@ -799,7 +733,7 @@ class PlaywrightFormy3d:
         session = self.ctx.request.get(self.config['site'] + '/api/auth/session').json()
         if not (isinstance(session, dict) and session.get('user')):
             self.screenshot('signed_out')
-            raise Stop('formy3d profile is signed out; sign in via `tools\\formy3d_pipeline\\login.cmd` '
+            raise Stop('formy3d profile is signed out; run `python -X utf8 tools/formy3d_pipeline/formy3d_backend.py login` '
                        '(or sign in to formy3d.com in ordinary Firefox) and run again')
 
     def read_balance(self):

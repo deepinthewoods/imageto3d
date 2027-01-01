@@ -230,10 +230,6 @@ class ReduceManager:
         if fallback and fallback != primary and primary_blocked:
             order.append(fallback)
         order.extend(extras)
-        if fallback and fallback != primary and not primary_blocked and fallback not in order:
-            # Only fall back to `fallback` after extras if primary is merely at cap (not backed off) — actually keep
-            # fallback strictly for when primary is backed off so CPU-HM doesn't mix with weak CPU unless needed.
-            pass
         for rt in order:
             if float(self.runtime_backoff.get(rt) or 0) > now:
                 continue

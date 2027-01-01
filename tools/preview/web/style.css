@@ -20,8 +20,8 @@ h1{font-size:1.35rem;margin:0}
 header p{color:#9ca6b8;margin:.15rem 0 0}
 header p.error{color:#ff8f9a}
 .head-tools{display:flex;align-items:center;gap:.4rem}
-nav{flex:none;display:flex;align-items:center;gap:.4rem;overflow:auto;padding:.7rem 1.5rem;border-bottom:1px solid #2a303b}
-.tab-group{display:flex;gap:.4rem}
+nav{flex:none;display:flex;align-items:center;flex-wrap:wrap;gap:.4rem;overflow:auto;padding:.7rem 1.5rem;border-bottom:1px solid #2a303b}
+.tab-group{display:flex;flex-wrap:wrap;gap:.4rem}
 .tab-sep{flex:none;width:1px;align-self:stretch;background:#3a4352;margin:0 .6rem}
 nav button{white-space:nowrap}
 nav button.active{background:#476793;border-color:#80aaf0}

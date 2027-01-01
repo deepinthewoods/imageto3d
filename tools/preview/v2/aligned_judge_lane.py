@@ -39,7 +39,6 @@ LIMIT = 1
 MAX_ATTEMPTS = 1
 REPO = HERE.parents[2]
 SCRIPT = REPO / 'tools' / 'layers' / 'aligned_judge.py'
-DEFAULT_APP = 'http://127.0.0.1:8765'
 TASK_ENV = {'PYTHONUTF8': '1'}
 NAME = serve.NAME
 _LOCK = threading.Lock()
@@ -134,10 +133,9 @@ def wanted(root, task: dict) -> tuple[bool, str | None]:
     return (False, reason) if reason else (True, None)
 
 
-def task_argv(root: Path, task: dict, app_url: str | None = None) -> list[str]:
+def task_argv(root: Path, task: dict) -> list[str]:
     args = task.get('args') if isinstance(task.get('args'), dict) else {}
     argv = [sys.executable, '-X', 'utf8', '-u', str(SCRIPT), str(task['set_name']), '--root', str(Path(root).resolve())]
-    argv += ['--app', app_url or DEFAULT_APP]
     if args.get('force'):
         argv.append('--force')
     return argv

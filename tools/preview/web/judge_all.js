@@ -29,7 +29,7 @@ export function mountJudgeAll(container) {
     const msg = `Queue automatic visual judging (Gemini 4 Neon Medium) for ${chosen.length} unjudged Aligned set${chosen.length === 1 ? '' : 's'} (${parts.join(', ')})?\n\n`
       + '• Outfits with own shoes run first (enriching the Donor Shoe Catalog), then barefoot outfits (swapped + verified), then armour boots (malformed only flagged).\n'
       + '• Races you already manually edited are never overwritten, and no set is ever approved automatically.';
-    if (!await confirmDialog({ title: `Queue auto judging (${chosen.length})?`, message: msg, ok: 'Queue', okClass: 'primary' })) return;
+    if (!await confirmDialog({ title: `Queue auto judging (${chosen.length})?`, lines: [msg], confirm: 'Queue' })) return;
     busy = true;
     node.disabled = true;
     try {
@@ -52,7 +52,7 @@ export function mountJudgeAll(container) {
   return {
     update(tab, alignedCards) {
       waiting = judgeable(alignedCards);
-      node.hidden = tab !== 'aligned';
+      node.hidden = tab !== 'aligned' || !waiting.length;
       if (tab === 'aligned') {
         node.textContent = waiting.length ? `Queue auto judging (${waiting.length})` : 'Queue auto judging (0)';
         node.disabled = busy || !waiting.length;

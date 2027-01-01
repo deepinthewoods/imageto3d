@@ -21,12 +21,12 @@ export const MORPH_GROUPS = {
   shoe_fit: 'shoe_fit', shoe_height: 'shoe_height', toe_point: 'toe_point', sole_level: 'sole_level', shoe_pitch: 'shoe_pitch',
 };
 /**
- * Slider value (0..100, or -100..100 for signed groups) -> morph weight multiplier of a radial morph group (user 2026-12-06: Boot tops has
+ * Group-specific slider value (0..100, -100..100 for signed groups, or -200..200 for `shoe_pitch`) -> morph weight multiplier of a radial morph group (user 2026-12-06: Boot tops has
  * twice the range, app-side, no layer rebuild: 100 = weight 2 = twice the built flare, 50 = the old 100; user 2026-12-19: Boot top fit also
  * uses gain 2 so 50 = cleared, 100 = twice that). Mirrored by catalog.MORPH_GAIN; ready.json records it as `amount_gain`.
  */
 export const MORPH_GAIN = { glove_size: 1, hand_shape: 1, boot_tops: 2, boot_top_fit: 2, knee_size: 1, shoe_fit: 1, shoe_height: 1, toe_point: 1, sole_level: 1, shoe_pitch: 1 };
-/** The morph weight a radial morph group's slider value drives (`value` 0..100 or -100..100; a group without a gain counts 1). */
+/** The morph weight a radial morph group's group-specific slider value drives (a group without a gain counts 1). */
 export const morphWeight = (group, value) => (value / 100) * (MORPH_GAIN[group] ?? 1);
 /** limb slot stem -> its radial morph group. */
 export const LIMB_MORPH_GROUP = { lower_arm: 'glove_size', lower_leg: 'boot_tops' };

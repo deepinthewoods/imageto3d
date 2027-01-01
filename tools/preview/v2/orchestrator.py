@@ -1278,7 +1278,7 @@ class Orchestrator:
         if task['lane'] == colour_lod_lane.LANE:
             return colour_lod_lane.task_argv(self.root, task)
         if task['lane'] == aligned_judge_lane.LANE:
-            return aligned_judge_lane.task_argv(self.root, task, getattr(self, 'app_url', None))
+            return aligned_judge_lane.task_argv(self.root, task)
         args = task.get('args') or {}
         if task['lane'] == 'bare':
             race = str(args['race'])

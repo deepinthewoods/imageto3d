@@ -113,7 +113,7 @@ Adds these keys:
 | op | args | effect |
 | --- | --- | --- |
 | `service` | `{name, action: start\|stop\|restart}` | restart keeps PAUSE (part A) |
-| `mode` | `{mode: auto\|pause-conversions\|pause\|run}` | |
+| `mode` | `{mode: auto\|pause-conversions\|monsters-only\|pause\|run}` | |
 | `settings` | `{patch}` | 400 with the `SettingsError` problems |
 | `check_tripo` | | |
 | `release` | `{set}` | `convert_list.add_sets` |
@@ -229,7 +229,7 @@ malformed request, 404 for an unknown set / unit):
     service is waiting or running; 409 `services_off` without the flag. Stop / Restart of the supervisor write the conversion hold first (I.1;
     the old PAUSE is also put straight back after the exit). Stop of the convert worker follows I.2 (pending until the worker exits; never killed
     on a timeout).
-  - `mode {mode: auto|pause-conversions|pause|run}` -> `{ok, mode: modes.read_mode}` (auto writes `views-run`).
+  - `mode {mode: auto|pause-conversions|monsters-only|pause|run}` -> `{ok, mode: modes.read_mode}` (auto writes `views-run`; `monsters-only` keeps monster conversions available while pausing character conversions).
   - `settings {patch}` -> `{ok, settings}`; a bad patch is **400 with `problems: [...]`** and writes nothing. New `allowed_hosts` are accepted at once
     (removing one needs a restart); with the flag the services thread ticks at once.
   - `check_tripo` -> HTTP 200 in the `credits.check_tripo` shape: `{ok: true, status: "running", pending: true}` when the check started on its

@@ -714,8 +714,7 @@ def _blend_and_stitch(V_keep, F_keep, role_keep, prov_keep, D_keep, w_keep, cut_
             wts /= wts.sum(1, keepdims=True)
             u = np.clip(1.0 - s[idx_band] / band_m, 0.0, 1.0)
             alpha = u * u * (3.0 - 2.0 * u)
-            # Keep the gap along the cut normal by blending only the lateral/tangential offset on the boundary?
-            # Actually best_q lies at s=0 and p lies at s=gap, so scaling by 0.9*alpha preserves a clean bridge width while smoothing the contour.
+            # Blend 85% of the lateral correction so a small seam clearance remains while the contour softens.
             V_rep[idx_band] += (0.85 * alpha)[:, None] * np.einsum('nk,nkd->nd', wts, bdv[idxs])
             D_rep[idx_band] += alpha[:, None] * np.einsum('nk,nkd->nd', wts, bdd[idxs])
             if w_rep is not None and bdw is not None:

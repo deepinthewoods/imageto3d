@@ -16,15 +16,17 @@ export const isPage = tab => PAGES.includes(tab);
 
 /** counts: tab -> number (placeholders have none). */
 export function renderTabs(active, counts, onSelect) {
-  const group = tabs => h('span', { class: 'tab-group' }, tabs.map(([key, label]) => {
-    const button = h('button', {
-      type: 'button',
-      class: 'tab' + (key === active ? ' active' : ''),
-      onclick: () => onSelect(key),
-      dataset: { tab: key },
-    }, label);
-    if (counts[key] != null) button.append(h('span', { class: 'count', text: String(counts[key]) }));
-    return button;
-  }));
+  const group = tabs => h('span', { class: 'tab-group' }, tabs
+    .filter(([key]) => key !== 'experiment_a' || counts[key] !== 0 || key === active)
+    .map(([key, label]) => {
+      const button = h('button', {
+        type: 'button',
+        class: 'tab' + (key === active ? ' active' : ''),
+        onclick: () => onSelect(key),
+        dataset: { tab: key },
+      }, label);
+      if (counts[key] != null) button.append(h('span', { class: 'count', text: String(counts[key]) }));
+      return button;
+    }));
   $('tabs').replaceChildren(group(GROUPS[0]), h('span', { class: 'tab-sep' }), group(GROUPS[1]));
 }

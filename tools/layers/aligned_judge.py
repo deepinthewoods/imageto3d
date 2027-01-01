@@ -16,7 +16,7 @@ to automate Aligned shoe/boot decisions WITHOUT ever approving any set or overwr
       and flags `needs_manual_review` only when broken (never swaps armour boots).
 
 CLI:
-    python -X utf8 tools/layers/aligned_judge.py <set_name> [--root <repo>] [--app http://127.0.0.1:8765] [--force] [--dry-run]
+    python -X utf8 tools/layers/aligned_judge.py <set_name> [--root <repo>] [--force] [--dry-run]
 """
 from __future__ import annotations
 
@@ -32,8 +32,6 @@ import struct
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -261,7 +259,10 @@ def compose_outfit_mesh(root: Path, set_name: str, uinfo: dict, race: str, join:
     above_entry = (cur.get('slots') or {}).get(above_slot)
     if not isinstance(above_entry, dict) or not above_entry.get('glb'):
         return None
-    parts = [glb_to_blender_mesh(lay_dir / above_entry['glb'], slot_auto_weights(cur, above_slot, is_body=True))]
+    above_glb = lay_dir / above_entry['glb']
+    if not above_glb.is_file():
+        return None
+    parts = [glb_to_blender_mesh(above_glb, slot_auto_weights(cur, above_slot, is_body=True))]
 
     if donor is not None:
         d_lay, d_cur, d_sp = _load_unit_layers(root, donor['set'], donor['job'], race, 'outfit', donor['lod'])
@@ -287,10 +288,18 @@ def compose_full_outfit_mesh(root: Path, set_name: str, uinfo: dict, race: str):
     if cur is None:
         return None
     slots = cur.get('slots') or {}
-    if 'outfit' in slots and isinstance(slots['outfit'], dict) and slots['outfit'].get('glb'):
-        return glb_to_blender_mesh(lay_dir / slots['outfit']['glb'], slot_auto_weights(cur, 'outfit', is_body=True))
-    if 'outfit_above_ankle' in slots:
-        parts = [glb_to_blender_mesh(lay_dir / slots['outfit_above_ankle']['glb'], slot_auto_weights(cur, 'outfit_above_ankle', is_body=True))]
+    full_entry = slots.get('outfit')
+    if isinstance(full_entry, dict) and full_entry.get('glb'):
+        full_glb = lay_dir / full_entry['glb']
+        if not full_glb.is_file():
+            return None
+        return glb_to_blender_mesh(full_glb, slot_auto_weights(cur, 'outfit', is_body=True))
+    above_entry = slots.get('outfit_above_ankle')
+    if isinstance(above_entry, dict) and above_entry.get('glb'):
+        above_glb = lay_dir / above_entry['glb']
+        if not above_glb.is_file():
+            return None
+        parts = [glb_to_blender_mesh(above_glb, slot_auto_weights(cur, 'outfit_above_ankle', is_body=True))]
         for side in ('l', 'r'):
             glb = _limb_glb(lay_dir, cur, sp, f'foot.{side}', stitch='strip')
             if glb is not None:
@@ -640,9 +649,9 @@ def ensure_donor_catalog(root: Path, exclude_set: str | None = None) -> tuple[li
 
 # ---------------------------------------------------------------------------------------------------- Prompts
 
-OWN_SHOE_PROMPT = """You are a 3D game-character QA judge evaluating blinded A/B contact sheets of lower-leg outfit shoe joins.
-Each PNG shows OPTION A (top row) vs OPTION B (bottom row) of the exact same character and outfit from 4 angles: Front, 3/4 Front, Side, Back.
-The two options differ ONLY in where the lower-leg/shoe piece is cut and stitched to the upper outfit (one joins near the ankle, the other near the knee).
+OWN_SHOE_PROMPT = """You are a 3D game-character QA judge evaluating contact sheets of lower-leg outfit shoe joins.
+Each PNG shows OPTION A (top row) and, when available, OPTION B (bottom row) of the exact same character and outfit from 4 angles: Front, 3/4 Front, Side, Back.
+When both options are shown, they differ ONLY in where the lower-leg/shoe piece is cut and stitched to the upper outfit (one joins near the ankle, the other near the knee). When only A is shown, evaluate the single available join.
 
 Use read_file to inspect EVERY PNG listed below:
 {files}
@@ -655,7 +664,7 @@ For each race, return:
 2. "confidence": "high" | "medium" | "low"
 3. "quality": "good" | "minor_issue" | "malformed"
    - Use "good" or "minor_issue" for normal low-poly stylized shoes/boots/sandals that look plausible on the feet.
-   - ONLY use "malformed" if BOTH options have genuinely broken, severely blobby/melted, twisted, floating, missing, or badly misaligned 3D shoe geometry that should be thrown away and replaced with a substitute shoe from another outfit. Do NOT mark normal low-poly chunky shoes as malformed!
+   - Use "malformed" only when the single available option or both available options have genuinely broken, severely blobby/melted, twisted, floating, missing, or badly misaligned 3D shoe geometry. Do NOT mark normal low-poly chunky shoes as malformed!
 4. "reason": one concise sentence explaining the visual choice and shoe quality.
 
 Write ONLY valid JSON (no markdown fences) to `{out_json}` using write_file (Overwrite=true):
@@ -821,19 +830,32 @@ def _render_and_verify_donors(root: Path, set_name: str, units: dict, race_to_do
     preds = _judge_batches(items, DONOR_VERIFY_PROMPT, out_dir, tag, [out_dir])
     out = {}
     for race, info in meta.items():
-        pr = preds.get(race) or {}
-        pick_ab = str(pr.get('pick', 'A')).strip().upper()
-        idx_pick = 1 if (pick_ab == 'B' and len(info['order']) > 1) else 0
+        pr = preds.get(race)
+        if not isinstance(pr, dict):
+            out[race] = {
+                'donor_set': info['donor']['set'],
+                'donor_id': info['donor']['donor_id'],
+                'join': info['order'][0],
+                'verdict': 'needs_manual_review',
+                'reason': 'Missing model prediction; manual review required',
+            }
+            continue
+        pick_ab = str(pr.get('pick', '')).strip().upper()
+        verdict = str(pr.get('verdict', '')).strip().lower()
+        valid_picks = ('A', 'B') if len(info['order']) > 1 else ('A',)
+        if pick_ab not in valid_picks or verdict not in ('ok', 'try_backup', 'needs_manual_review'):
+            verdict = 'needs_manual_review'
+            reason = 'Missing or invalid model prediction; manual review required'
+        else:
+            reason = str(pr.get('reason', ''))[:260]
+        idx_pick = 1 if pick_ab == 'B' else 0
         chosen_join = info['order'][idx_pick]
-        verdict = str(pr.get('verdict', 'ok')).strip().lower()
-        if verdict not in ('ok', 'try_backup', 'needs_manual_review'):
-            verdict = 'ok'
         out[race] = {
             'donor_set': info['donor']['set'],
             'donor_id': info['donor']['donor_id'],
             'join': chosen_join,
             'verdict': verdict,
-            'reason': str(pr.get('reason', ''))[:260],
+            'reason': reason,
         }
     return out
 
@@ -846,6 +868,7 @@ def judge_outfit(root: Path, set_name: str, pv2: dict, out_dir: Path, force: boo
     rng = random.Random(hashlib.sha256(set_name.encode('utf-8')).hexdigest()[:8])
 
     own_races: list[str] = []
+    own_joins: dict[str, list[str]] = {}
     barefoot_races: list[str] = []
     skipped_user: list[str] = []
 
@@ -867,12 +890,12 @@ def judge_outfit(root: Path, set_name: str, pv2: dict, out_dir: Path, force: boo
         ms = (cur.get('metrics') or {}).get('shoes') or {}
         has_ankle = 'outfit_above_ankle' in slots and 'foot.l' in slots and 'foot.r' in slots
         has_knee = 'outfit_above_knee' in slots and 'lower_leg.l' in slots and 'lower_leg.r' in slots
-        if ms.get('barefoot') or not (has_ankle or has_knee):
+        joins = [join for join, available in (('ankle', has_ankle), ('knee', has_knee)) if available]
+        if ms.get('barefoot') or not joins:
             barefoot_races.append(race)
-        elif has_ankle and has_knee:
-            own_races.append(race)
         else:
-            barefoot_races.append(race)
+            own_races.append(race)
+            own_joins[race] = joins
 
     race_results: dict[str, dict] = {}
     shoes_updates: dict[str, dict] = {}
@@ -888,40 +911,54 @@ def judge_outfit(root: Path, set_name: str, pv2: dict, out_dir: Path, force: boo
         ab_map = {}
         for race in own_races:
             uinfo = units[f'{race}/outfit']
-            flip = rng.choice([True, False])
-            order = ['knee', 'ankle'] if flip else ['ankle', 'knee']
+            order = own_joins[race]
+            if len(order) == 2:
+                flip = rng.choice([True, False])
+                order = ['knee', 'ankle'] if flip else ['ankle', 'knee']
             mA = compose_outfit_mesh(root, set_name, uinfo, race, order[0], stitch='strip')
-            mB = compose_outfit_mesh(root, set_name, uinfo, race, order[1], stitch='strip')
-            if mA is None or mB is None:
+            mB = compose_outfit_mesh(root, set_name, uinfo, race, order[1], stitch='strip') if len(order) > 1 else None
+            if mA is None or (len(order) > 1 and mB is None):
                 needs_donor[race] = 'missing own shoe mesh'
                 continue
-            tgt, ortho, dist = _lower_leg_camera([mA, mB], 360, 420)
+            meshes = [mA] + ([mB] if mB is not None else [])
+            tgt, ortho, dist = _lower_leg_camera(meshes, 360, 420)
             row_tiles = []
-            for lbl, (V, F, M) in (('A', mA), ('B', mB)):
+            candidates = [('A', mA)] + ([('B', mB)] if mB is not None else [])
+            for lbl, (V, F, M) in candidates:
                 npz = work / f'{race}_{lbl}.npz'
                 np.savez(npz, v=V.astype(np.float32), f=F.astype(np.int32), mat=M.astype(np.int32))
                 tiles = _make_tiles(tgt, ortho, dist, VIEWS_4, work / f'{race}_{lbl}')
                 jobs.append({'mesh': str(npz), 'tiles': tiles})
                 row_tiles.append([Path(t['out']) for t in tiles])
-            ab_map[race] = {'A': order[0], 'B': order[1], 'row_tiles': row_tiles}
+            ab_map[race] = {'A': order[0], 'B': order[1] if len(order) > 1 else None, 'row_tiles': row_tiles}
 
         if jobs:
             _run_blender(work / 'spec.json', jobs, resolution=(360, 420))
             items = []
             for race, info in sorted(ab_map.items()):
                 png = out_dir / f'own_{race}.png'
-                _stitch_ab_sheet(f'{set_name} / {race}', ['OPTION A', 'OPTION B'], info['row_tiles'], VIEWS_4, png)
+                labels = ['OPTION A', 'OPTION B'] if info['B'] else ['OPTION A']
+                _stitch_ab_sheet(f'{set_name} / {race}', labels, info['row_tiles'], VIEWS_4, png)
                 items.append((race, png))
 
             _write_progress(out_dir, 'judging own shoes', f'{len(items)} races (Neon Medium)')
             preds = _judge_batches(items, OWN_SHOE_PROMPT, out_dir, 'own', [out_dir])
             for race, info in sorted(ab_map.items()):
-                pr = preds.get(race) or {}
-                pick_ab = str(pr.get('pick', 'A')).strip().upper()
+                pr = preds.get(race)
+                if not isinstance(pr, dict):
+                    reason = 'Missing model prediction; manual review required'
+                    needs_review.append({'race': race, 'reason': reason})
+                    race_results[race] = {'action': 'flagged', 'reason': reason}
+                    continue
+                pick_ab = str(pr.get('pick', '')).strip().upper()
+                quality = str(pr.get('quality', '')).strip().lower()
+                valid_picks = ('A', 'B') if info['B'] else ('A',)
+                if pick_ab not in valid_picks or quality not in ('good', 'minor_issue', 'malformed'):
+                    reason = 'Missing or invalid model prediction; manual review required'
+                    needs_review.append({'race': race, 'reason': reason})
+                    race_results[race] = {'action': 'flagged', 'reason': reason}
+                    continue
                 chosen_join = info['B'] if pick_ab == 'B' else info['A']
-                quality = str(pr.get('quality', 'good')).strip().lower()
-                if quality not in ('good', 'minor_issue', 'malformed'):
-                    quality = 'good'
                 conf = str(pr.get('confidence', 'medium')).strip().lower()
                 reason = str(pr.get('reason', ''))[:260]
                 if quality == 'malformed':
@@ -981,14 +1018,22 @@ def judge_outfit(root: Path, set_name: str, pv2: dict, out_dir: Path, force: boo
                 out_json=str(out_dir / 'donor_pick.json'),
             )
             donor_pick_info = _run_agy_json(pick_prompt, [out_dir, catalog_png.parent], out_dir / 'donor_pick.json')
-            prim_id = str(donor_pick_info.get('primary_donor', donors[0]['donor_id'])).strip().upper()
-            back_id = str(donor_pick_info.get('backup_donor', donors[min(1, len(donors) - 1)]['donor_id'])).strip().upper()
+            if not isinstance(donor_pick_info, dict):
+                raise RuntimeError('Donor picker returned no JSON object')
+            donor_ids = {str(c['donor_id']).strip().upper() for c in donors}
+            prim_id = str(donor_pick_info.get('primary_donor') or '').strip().upper()
+            if prim_id not in donor_ids:
+                raise RuntimeError('Donor picker returned no valid primary_donor')
+            back_id = str(donor_pick_info.get('backup_donor') or '').strip().upper()
+            if back_id not in donor_ids or back_id == prim_id:
+                back_id = None
 
-            # Verify primary donor on all needs_donor races
+            # Verify only the model-selected donors; do not substitute an unselected catalog entry.
+            selected_donors = [c for c in donors if c['donor_id'] in {prim_id, back_id}]
             _write_progress(out_dir, 'verifying donor shoes', f'{len(needs_donor)} races ({prim_id})')
             prim_assign = {}
             for race in sorted(needs_donor):
-                c = _pick_donor_for_race(donors, [prim_id, back_id], race)
+                c = _pick_donor_for_race(selected_donors, [prim_id, back_id], race)
                 if c is not None:
                     prim_assign[race] = c
                 else:
@@ -1000,9 +1045,10 @@ def judge_outfit(root: Path, set_name: str, pv2: dict, out_dir: Path, force: boo
             # Retry backup donor for any race Neon flagged 'try_backup'
             retry_assign = {}
             for race, res in v1.items():
-                if res['verdict'] == 'try_backup':
+                if res['verdict'] == 'try_backup' and back_id:
                     used_id = res['donor_id']
-                    alt = _pick_donor_for_race([c for c in donors if c['donor_id'] != used_id], [back_id, prim_id], race)
+                    backup_candidates = [c for c in donors if c['donor_id'] == back_id and c['donor_id'] != used_id]
+                    alt = _pick_donor_for_race(backup_candidates, [back_id], race)
                     if alt is not None:
                         retry_assign[race] = alt
 
@@ -1084,10 +1130,13 @@ def judge_armour(root: Path, set_name: str, pv2: dict, out_dir: Path) -> dict:
     race_results = {}
     needs_review = []
     for race in sorted(meta):
-        pr = preds.get(race) or {}
-        q = str(pr.get('quality', 'good')).strip().lower()
-        if q not in ('good', 'minor_issue', 'malformed'):
-            q = 'good'
+        pr = preds.get(race)
+        if not isinstance(pr, dict) or str(pr.get('quality', '')).strip().lower() not in ('good', 'minor_issue', 'malformed'):
+            reason = 'Missing or invalid model prediction; manual review required'
+            needs_review.append({'race': race, 'reason': reason})
+            race_results[race] = {'action': 'flagged', 'reason': reason}
+            continue
+        q = str(pr['quality']).strip().lower()
         reason = str(pr.get('reason', ''))[:260]
         if q == 'malformed':
             needs_review.append({'race': race, 'reason': reason})
@@ -1108,12 +1157,12 @@ def judge_armour(root: Path, set_name: str, pv2: dict, out_dir: Path) -> dict:
 
 # ---------------------------------------------------------------------------------------------------- Apply & CLI
 
-def _apply_result(root: Path, set_name: str, payload: dict, app_url: str | None) -> dict:
+def _apply_result(root: Path, set_name: str, payload: dict) -> dict:
     import actions
     return actions.apply_aligned_judge(root, set_name, payload)
 
 
-def run_set(root: Path, set_name: str, app_url: str | None = None, force: bool = False, dry_run: bool = False) -> dict:
+def run_set(root: Path, set_name: str, force: bool = False, dry_run: bool = False) -> dict:
     root = Path(root).resolve()
     t0 = time.monotonic()
     pv2_p = root / 'models' / set_name / 'pipeline_v2.json'
@@ -1141,7 +1190,7 @@ def run_set(root: Path, set_name: str, app_url: str | None = None, force: bool =
 
     if not dry_run:
         _write_progress(out_dir, 'applying', f"{len(result['shoes'])} shoe updates, {len(result['needs_manual_review'])} flagged")
-        applied = _apply_result(root, set_name, result, app_url)
+        applied = _apply_result(root, set_name, result)
         result['applied'] = applied
 
     _write_json_atomic(out_dir / 'summary.json', result)
@@ -1153,12 +1202,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('set_name')
     ap.add_argument('--root', default=str(REPO))
-    ap.add_argument('--app', default=None)
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args()
     try:
-        res = run_set(Path(args.root), args.set_name, app_url=args.app, force=args.force, dry_run=args.dry_run)
+        res = run_set(Path(args.root), args.set_name, force=args.force, dry_run=args.dry_run)
         verdict = {
             'status': 'ok',
             'set': args.set_name,

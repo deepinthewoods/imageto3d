@@ -83,7 +83,7 @@ export const api = {
     request('/action', { method: 'POST', json: { id, verb, ...(rev != null ? { rev } : {}), ...(args ? { args } : {}) }, quiet: quiet === true }),
   /** One unit: {id, race, module, lod, rev}; every unit: {id, lod, all: true, rev}; monsters: {id, lod}. */
   lod: body => request('/lod', { method: 'POST', json: body }),
-  /** Set an Amount: {id, race, group: outfit|shoes|body|gloves|boots|shoulders|glove_size|boot_tops|knee_size, value: 0..100 | null, rev}. */
+  /** Set an Amount: {id, race, group: outfit|shoes|body|gloves|boots|shoulders|glove_size|hand_shape|boot_tops|boot_top_fit|knee_size|shoe_fit|shoe_height|toe_point|sole_level|shoe_pitch, value: group-specific range (0..100, -100..100, or -200..200) | null, rev}. */
   amount: body => request('/amount', { method: 'POST', json: body }),
   shoes: body => request('/shoes', { method: 'POST', json: body }),
   /** POST /api/v2/hands {id, race, join: auto | wrist | elbow | null, game, from: own | right | left, rev}: an outfit's Hands box (user 2026-12-03; `from` = Arm ends from, 2026-12-10). */

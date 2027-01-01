@@ -21,7 +21,7 @@ def default_profiles():
     """Candidate ordinary Firefox profiles to check for formy3d.com cookies, in priority order.
 
     If `$FORMY3D_FIREFOX_PROFILE` is set, only that explicit path is returned. On Windows, checks the dedicated
-    un-automated login profile (`~/.local/share/formy3d-login-firefox`, opened by `login.cmd`), then the shared
+    un-automated login profile (`~/.local/share/formy3d-login-firefox`, opened by `formy3d_backend.py login`), then the shared
     workflow Firefox profile (`~/.local/share/hyper3d-workflow-profile`), then Store (MSIX) Firefox profiles,
     then regular `%APPDATA%\\Mozilla\\Firefox\\Profiles\\*` (preferring `*.default-release*`). On Linux, checks
     the login profile first, then the snap Firefox default profile."""

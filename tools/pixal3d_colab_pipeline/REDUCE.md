@@ -86,7 +86,7 @@ max_child_rss_mb}, bytes, sha256, remote_root}.
 | `colab_cpu_min_batch` | 8 | 1-50. With no CPU runtime running or starting, a new one starts only when this many modules wait (pending + uploading + queued); 1 = start for any backlog (the old behaviour) |
 | `colab_cpu_max_wait_min` | 180 | 0-1440. ... or when the oldest waiting module has waited this long; 0 = never force one |
 | `colab_upload_window` | `''` | `HH:MM-HH:MM` local time for the input uploads (~40-50 MB each); empty = any time |
-| `colab_upload_bwlimit` | `''` | rclone `--bwlimit` of those uploads (`500k`, `2M`); empty = none |
+| `colab_upload_bwlimit` | `''` | PC-side rclone `--bwlimit` for input uploads (`500k`, `2M`); empty = none. The runtime worker uses `remote/gdrive_io.py` for Drive REST transfers. |
 | `colab_downloads` | false | shared with the generation results: processed modules wait in Drive while it is off |
 
 `reduce_config.json`: runtime type (`CPU-HM`, 0.26 CU/h), `worker_slots` (`auto` = min(vCPU / `slot_cpus`, RAM GB / `slot_ram_gb`,
@@ -133,7 +133,7 @@ python tools/pixal3d_colab_pipeline/reduce_manager.py --root <scratch> --namespa
 
 On a runtime: `/content/r3d/worker.log`, `/content/r3d/jobs/<rid>/run.log` while a module runs.
 Tests: `python -m pytest tools/pixal3d_colab_pipeline/test_colab_reduce.py` (fake transport, the runner with a fake reduction and colour step,
-and the real worker against a fake rclone).
+and the real worker against a fake rclone-compatible CLI); `test_gdrive_io.py` tests `remote/gdrive_io.py` against its in-memory `_FakeDriveServer`.
 
 ## Shared with the layer builds, and the kernel start (2026-12-04)
 
