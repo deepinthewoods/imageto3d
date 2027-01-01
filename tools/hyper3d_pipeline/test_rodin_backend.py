@@ -234,6 +234,11 @@ class CostTests(unittest.TestCase):
 
 
 class PageStateTests(unittest.TestCase):
+    def new_session(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return rb.SeleniumRodin(CONFIG, temp.name)
+
     def test_auth(self):
         self.assertEqual(rb.classify_auth({'login_link': True, 'logout': False}), 'signed_out')
         self.assertEqual(rb.classify_auth({'no_current_user': True, 'logout': True}), 'signed_out')
@@ -258,7 +263,7 @@ class PageStateTests(unittest.TestCase):
             def navigate(self, driver, url):
                 self.loads.append(url)
 
-        session = rb.SeleniumRodin(CONFIG, tempfile.mkdtemp())
+        session = self.new_session()
         session.wf, session.screenshot = Wf(), lambda label: None
         session.driver = Driver([{}, {'logout': True}])   # the test clock allows one poll per attempt
         with mock.patch('time.sleep'), mock.patch('time.monotonic', side_effect=range(0, 10 ** 6, 20)):
@@ -348,7 +353,7 @@ class PageStateTests(unittest.TestCase):
                                            'permanent': None, 'summary': 'Plan remaining35%'}))
 
     def wallet_session(self, script_result, body='Business\nAdd On\nAPI\nMCP\n35%'):
-        session = rb.SeleniumRodin(CONFIG, tempfile.mkdtemp())
+        session = self.new_session()
 
         class Driver:
             def execute_script(self, js, *args):
@@ -406,6 +411,19 @@ class PageStateTests(unittest.TestCase):
         # an announcement without either button is not touched (its other buttons are never pressed)
         self.assertIsNone(pick({'label': "What's New", 'buttons': [{'text': 'Try it now', 'aria': ''}, {'text': 'Upgrade', 'aria': ''}]}))
         self.assertIsNone(pick({'label': "What's New", 'buttons': [{'text': 'Close and buy', 'aria': 'Close'}]}))
+        # Christmas / promo <dialog open class="h3d-promo"> closes ONLY via Close promotion (or Don't show this again), never Get This offer
+        christmas = {
+            'label': '', 'title': 'Christmas Offer', 'cls': 'h3d-promo',
+            'buttons': [
+                {'text': '', 'aria': 'Close promotion'},
+                {'text': 'Creator', 'aria': ''},
+                {'text': 'Get This offer', 'aria': ''},
+                {'text': 'Don\u2019t show this again', 'aria': ''},
+            ],
+        }
+        self.assertEqual(pick(christmas), 0)
+        self.assertEqual(pick({**christmas, 'buttons': christmas['buttons'][1:]}), 2)
+        self.assertIsNone(pick({**christmas, 'buttons': christmas['buttons'][1:3]}))
         # any other dialog is left alone, also when it has a Close X: only announcements are closed
         for other in ({'label': 'Confirm purchase', 'buttons': [{'text': '', 'aria': 'Close'}, {'text': 'Pay $12', 'aria': ''}]},
                       {'label': '', 'buttons': [{'text': 'Confirm0.5 Credits', 'aria': ''}, {'text': 'Cancel', 'aria': ''}]},
@@ -416,7 +434,7 @@ class PageStateTests(unittest.TestCase):
     def dialog_session(self, pages):
         """A SeleniumRodin whose page shows `pages[0]`, then `pages[1]` after the first click, ... (the last one stays).
         Each page is a list of dialogs; clicks are recorded as (dialog label, button text or aria)."""
-        session = rb.SeleniumRodin(CONFIG, tempfile.mkdtemp())
+        session = self.new_session()
         self.clicked, self.shots, state = [], [], {'page': 0}
         test = self
 
@@ -490,7 +508,7 @@ class PageStateTests(unittest.TestCase):
         self.assertEqual(self.shots, ['announcement_not_dismissed'])
 
     def test_pages_are_cleared_of_announcements_before_they_are_used(self):
-        session = rb.SeleniumRodin(CONFIG, tempfile.mkdtemp())
+        session = self.new_session()
         order = []
         session.wf = mock.Mock(navigate=lambda driver, url: order.append('navigate'))
         session._require_signed_in = lambda: order.append('signed_in')
@@ -515,7 +533,7 @@ class PageStateTests(unittest.TestCase):
     def tab_session(self, tab_shows_on):
         """SeleniumRodin._select_multiview_tab against a fake page: the Multi-view tab is visible from hover number
         `tab_shows_on` (None = never)."""
-        session = rb.SeleniumRodin(CONFIG, tempfile.mkdtemp())
+        session = self.new_session()
         self.shots, self.dismissed, hovers = [], [], []
         visible = mock.Mock(is_displayed=lambda: True)
 
@@ -566,11 +584,90 @@ class PageStateTests(unittest.TestCase):
         self.assertEqual(rb.parse_poly_label('Triangle 500 k'), '500K')
         self.assertIsNone(rb.parse_poly_label('Triangle mesh'))
 
+    def test_parse_effort_label_and_new_tier_slider(self):
+        self.assertEqual(rb.parse_effort_label('Gen-2.5 Thinking Effort — Max', 'Gen-2.5\nMax'), 'Max')
+        self.assertEqual(rb.parse_effort_label('Gen-2.5 Thinking Effort — Medium', 'Gen-2.5\nMed'), 'Medium')
+        self.assertEqual(rb.parse_effort_label('', 'Gen-2.5\nxLow'), 'Extreme-Low')
+        self.assertEqual(rb.parse_effort_label('', 'Gen-2.5\nxHigh'), 'Extreme-High')
+        self.assertIsNone(rb.parse_effort_label('', 'Gen-2.5'))
+
+        # Simulate the new rodin-tier-trigger + #rodin-thinking-effort popover switching Max -> Medium
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        session = rb.SeleniumRodin(CONFIG, temp.name)
+        state = {'effort': 'Max', 'open': False}
+        clicks = []
+
+        class El:
+            def __init__(self, kind, label='', text=''):
+                self.kind, self.label, self.text = kind, label, text
+            def is_displayed(self):
+                return True if self.kind == 'trigger' else state['open']
+            def get_attribute(self, attr):
+                if self.kind == 'trigger' and attr == 'aria-label':
+                    return f'Gen-2.5 Thinking Effort — {state["effort"]}'
+                return self.label if attr == 'aria-label' else ''
+            def click(self):
+                clicks.append(self.kind)
+                if self.kind == 'trigger':
+                    state['open'] = True
+                elif self.kind == 'select_med':
+                    state['effort'] = 'Medium'
+                elif self.kind == 'close':
+                    state['open'] = False
+
+        trigger = El('trigger')
+        select_med = El('select_med', 'Select Medium', 'Med')
+        closer = El('close', 'Close tier selector', '')
+
+        class Driver:
+            def find_elements(self, by, sel):
+                if sel == 'button.rodin-tier-trigger':
+                    trigger.text = f'Gen-2.5\n{rb.EFFORT_SHORT[state["effort"]]}'
+                    return [trigger]
+                if sel == '#rodin-thinking-effort button[aria-label="Select Medium"]':
+                    return [select_med] if state['open'] else []
+                if sel == '#rodin-thinking-effort button[aria-label="Close tier selector"]':
+                    return [closer] if state['open'] else []
+                return []
+
+        session.driver = Driver()
+        session.wf = mock.Mock()
+        session.dismiss_announcements = mock.Mock(return_value=[])
+        with mock.patch('time.sleep'):
+            session._pick_effort('Medium', CONFIG['effort_levels'])
+        self.assertEqual((state['effort'], state['open'], clicks), ('Medium', False, ['trigger', 'select_med', 'close']))
+        # Calling again when already Medium is a no-op (no click)
+        clicks.clear()
+        with mock.patch('time.sleep'):
+            session._pick_effort('Medium', CONFIG['effort_levels'])
+        self.assertEqual(clicks, [])
+
+    def test_click_free_preview_clicks_enclosing_button_when_span_is_inside_button(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        session = rb.SeleniumRodin(CONFIG, temp.name)
+        btn = mock.Mock()
+        span = mock.Mock()
+        span.find_elements.return_value = [btn]
+        gen = mock.Mock()
+        session.driver = mock.Mock()
+        session.wf = mock.Mock(exact=lambda d, text: gen if text == 'GENERATE' else span if text == 'Free Preview' else None)
+        session.dismiss_announcements = mock.Mock(return_value=[])
+        chains = types.ModuleType('selenium.webdriver.common.action_chains')
+        chains.ActionChains = mock.Mock()
+        modules = {'selenium': mock.Mock(), 'selenium.webdriver': mock.Mock(), 'selenium.webdriver.common': mock.Mock(),
+                   'selenium.webdriver.common.action_chains': chains}
+        with mock.patch.dict(sys.modules, modules), mock.patch('time.sleep'):
+            session.click_free_preview()
+        btn.click.assert_called_once()
+        span.click.assert_not_called()
+
     def mesh_session(self, states, exact_card=True):
         """A SeleniumRodin whose browser is replaced by recorded card states (one per read; the last one repeats) and
         recorded actions. `wf.exact` finds a matching label anywhere on the page when `exact_card` (it must never be
         clicked: only the title inside a verified card is)."""
-        session = rb.SeleniumRodin(CONFIG, tempfile.mkdtemp())
+        session = self.new_session()
         self.actions, self.shots, states = [], [], list(states)
 
         class Driver:

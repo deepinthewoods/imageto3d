@@ -351,6 +351,8 @@ def extract_graph(lod: C.Lod, lab: np.ndarray | None = None, module: str | None 
             valid_roles[ROLE_TO_IDX[r]] = True
     valid_roles[0] = True
 
+    cavity = (GP.skirt_cavity_mask(lod, geo) if module == 'outfit' else np.zeros(n, dtype=bool)).astype(np.uint8)
+
     return {
         'x': x,
         'edge_index': edge_index,
@@ -359,4 +361,5 @@ def extract_graph(lod: C.Lod, lab: np.ndarray | None = None, module: str | None 
         'lips_idx': lips_idx.astype(np.int64),
         'valid_roles': valid_roles,
         'area': lod.area.astype(np.float32),
+        'cavity': cavity,
     }

@@ -93,6 +93,77 @@ class TabSession(rb.SeleniumRodin):
         super().__init__(browser.config, out_dir)
         self.browser, self.driver, self.wf, self.handle = browser, browser.driver, browser.wf, handle
         self.downloads = browser.downloads
+        self.kind = None
+
+    def prepare_multiview(self, paths, config):
+        """Monster requests upload through the live homepage uploader (Single image for 1 view, Multi-view for 2-4 views,
+        identical to monsters/aaa/tools/hyper3d_single.py and hyper3d_multiview.py); character requests use SeleniumRodin's path."""
+        if self.kind != 'monster':
+            return super().prepare_multiview(paths, config)
+        self._mine('upload')
+        from selenium.webdriver.common.by import By
+        wf, driver = self.wf, self.driver
+        if not wf.exact(driver, config['model']):
+            raise Stop(f'Select {config["model"]} in the browser before proceeding')
+        self._pick_effort(config['effort'], config.get('effort_levels', ['Extreme-Low', 'Low', 'Medium', 'High', 'Extreme-High']))
+        selector = '.rodin-homepage-upload-wrapper > input[type=file]'
+        strip = '.rodin-homepage-upload-strip > div > div'
+        if not config.get('multi_view'):
+            if len(paths) != 1:
+                raise Stop(f'single-image plan expected one file, got {len(paths)}')
+            tabs = driver.execute_script('const t=document.querySelector(".generation-tabs"); return t && t.getAttribute("style")')
+            if tabs and '--active: 1' in tabs:
+                self.screenshot('multiview_mode_active')
+                raise Stop('The upload card is in Multi-view mode; switch it back to Single image in the browser')
+            inputs = [e for e in driver.find_elements(By.CSS_SELECTOR, selector) if 'png' in (e.get_attribute('accept') or '')]
+            if len(inputs) != 1:
+                self.screenshot('upload_input_missing')
+                raise Stop(f'Expected one homepage image input, found {len(inputs)}')
+            if driver.find_elements(By.CSS_SELECTOR, strip):
+                self.screenshot('upload_strip_not_empty')
+                raise Stop('The upload strip already holds an image; clear it in the browser first')
+            inputs[0].send_keys(str(paths[0][1]))
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and len(driver.find_elements(By.CSS_SELECTOR, strip)) != 1:
+                time.sleep(1)
+            time.sleep(3)
+            cards = driver.find_elements(By.CSS_SELECTOR, strip)
+            if len(cards) != 1:
+                self.screenshot('upload_count_mismatch')
+                raise Stop(f'Expected 1 uploaded thumbnail, found {len(cards)}')
+            return {'thumbnails': 1, 'directions_assigned': False, 'mode': 'single_image', 'input': selector}
+        wanted = list(config['view_order'])
+        if [name for name, _ in paths] != wanted:
+            raise Stop(f'multi-view plan expected {wanted}, got {[name for name, _ in paths]}')
+        if not 2 <= len(paths) <= 4:
+            raise Stop(f'multi-view plan wants 2 to 4 images, got {len(paths)}')
+        self._select_multiview_tab()
+        inputs = [e for e in driver.find_elements(By.CSS_SELECTOR, selector)
+                  if 'png' in (e.get_attribute('accept') or '') and e.get_attribute('multiple') is not None]
+        if len(inputs) != 1:
+            self.screenshot('upload_input_missing')
+            raise Stop(f'Expected one homepage multi-file image input, found {len(inputs)}')
+        if driver.find_elements(By.CSS_SELECTOR, strip):
+            self.screenshot('upload_strip_not_empty')
+            raise Stop('The upload strip already holds an image; clear it in the browser first')
+        inputs[0].send_keys('\n'.join(str(path) for _, path in paths))
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(driver.find_elements(By.CSS_SELECTOR, strip)) != len(paths):
+            time.sleep(1)
+        time.sleep(3)
+        cards = driver.find_elements(By.CSS_SELECTOR, strip)
+        if len(cards) != len(paths):
+            self.screenshot('upload_count_mismatch')
+            raise Stop(f'Expected {len(paths)} uploaded thumbnails, found {len(cards)}')
+        labels = driver.execute_script(
+            'const t=document.querySelector(".generation-tabs"); '
+            'return t ? [...t.querySelectorAll("span")].map(e => e.innerText.trim()) : null')
+        if labels != ['Multi-view']:
+            self.screenshot('multiview_mode_lost')
+            raise Stop(f'The upload card does not show Multi-view alone after the upload (mode labels {labels!r}); '
+                       'in Single image mode several files would become several jobs')
+        return {'thumbnails': len(cards), 'directions_assigned': False, 'mode': 'multi_view',
+                'views': [name for name, _ in paths], 'input': selector}
 
     def __enter__(self):
         raise RuntimeError('a lane tab is opened by LaneBrowser.new_tab, not as a session of its own')
@@ -211,6 +282,7 @@ class Lane:
         self.browser_factory = browser_factory or (lambda: LaneBrowser(self.config, lc.lane_dir(self.root)))
         self.clock, self.sleep = clock, sleep
         self._slots, self._gate = slots, gate
+        self._base_gate_env = os.environ.get(paid_gate.ENV)
         self.browser, self.tabs, self.download_owner = None, [], None
         self.submitting = set()          # the tabs between their workspace upload and their bound model URL (submit_slots at most)
         self.models = {}                 # model id -> rid: every model this lane saw bound to a module (never two modules)
@@ -260,10 +332,73 @@ class Lane:
         value = self._slots() if callable(self._slots) else (self._slots if self._slots else lc.parallel(self.root))
         return max(1, min(lc.MAX_PARALLEL, int(value)))
 
+    def tab_config(self, request):
+        """Per-request Rodin config: unchanged `self.config` for characters; 1-view Single image or 2-4-view Multi-view
+        (no direction labels, allow_mixed_sizes) for monsters."""
+        if request.get('kind') != 'monster':
+            return self.config
+        files = [str(f) for f in (request.get('view_files') or ['front.png'])]
+        cfg = dict(self.config)
+        if len(files) == 1:
+            cfg['view_order'] = [files[0]]
+            cfg['directions'] = {'front.png': 'Front'} if files[0] == 'front.png' else {}
+            cfg['multi_view'] = False
+        else:
+            cfg['view_order'] = list(files)
+            cfg['directions'] = {}
+            cfg['multi_view'] = True
+            cfg['max_images'] = 4
+            cfg['allow_mixed_sizes'] = True
+        return cfg
+
+    def request_gate_env(self, request):
+        """The paid_gate environment dict for `request`: monster requests carry `monsters=True` + their own `gate_cmd` and
+        `override_pause` so `monsters-only` mode and per-task Run now work while characters remain gated."""
+        if request.get('kind') == 'monster':
+            return paid_gate.env_for(self.root, override_pause=bool(request.get('override_pause')),
+                                     cmd=request.get('gate_cmd'), monsters=True)
+        return {paid_gate.ENV: self._base_gate_env} if self._base_gate_env else paid_gate.env_for(self.root)
+
+    def request_gate_reason(self, request):
+        """Why `request` may not open a tab or take a stage action right now, else None."""
+        if self._gate:
+            return self._gate()
+        return paid_gate.closed_reason(self.request_gate_env(request))
+
+    @contextlib.contextmanager
+    def _tab_gate_env(self, request):
+        """Temporarily bind $IMAGETO3D_PAID_GATE to `request`'s gate around rodin_backend._step / _click."""
+        if self._gate is not None:
+            yield
+            return
+        env = self.request_gate_env(request)
+        prev = os.environ.get(paid_gate.ENV)
+        os.environ[paid_gate.ENV] = env[paid_gate.ENV]
+        try:
+            yield
+        finally:
+            if prev is None:
+                os.environ.pop(paid_gate.ENV, None)
+            else:
+                os.environ[paid_gate.ENV] = prev
+
     def gate_reason(self):
-        """Why no tab may be opened and no stage action started now (CONVERT_HOLD, CONVERT_DRAIN, a pause), else None. The same
-        gate the paid clicks check again at click time (paid_gate, $IMAGETO3D_PAID_GATE; main() always sets one)."""
-        return self._gate() if self._gate else paid_gate.closed_reason()
+        """Why no tab may be opened and no stage action started now (CONVERT_HOLD, CONVERT_DRAIN, a pause), else None. When
+        requests exist (including monster requests in `monsters-only` mode), the lane stays open as long as at least one
+        request or open tab has an open gate; individual gated requests are skipped in fill() and step_tabs()."""
+        if self._gate:
+            return self._gate()
+        reqs = [t.request for t in self.tabs] + lc.pending(self.root)
+        if not reqs:
+            return paid_gate.closed_reason()
+        first_closed = None
+        for req in reqs:
+            reason = self.request_gate_reason(req)
+            if not reason:
+                return None
+            if first_closed is None:
+                first_closed = reason
+        return first_closed
 
     def write_status(self, state='running'):
         """status.json: written when something changed, and every STATUS_EVERY_S seconds as the heartbeat."""
@@ -340,7 +475,8 @@ class Lane:
         if free <= 0:
             return
         active, at = {t.rid for t in self.tabs}, self.clock()
-        queue = [r for r in lc.pending(self.root) if r['rid'] not in active and self.retry.get(r['rid'], 0) <= at]
+        queue = [r for r in lc.pending(self.root) if r['rid'] not in active and self.retry.get(r['rid'], 0) <= at
+                 and not self.request_gate_reason(r)]
         if not queue:
             return
         if self.browser is not None and not self.browser.alive():      # e.g. the window was closed by hand
@@ -373,7 +509,8 @@ class Lane:
         tab = Tab(request)
         self.crumb(f'opening a tab for {tab.rid}')
         views = request.get('views')
-        if not views or not Path(views).is_dir():
+        is_monster = request.get('kind') == 'monster'
+        if (not is_monster or not (tab.out / rb.RECORD).exists()) and (not views or not Path(views).is_dir()):
             # the job folder was moved away (trashed, unapproved, by hand) while its module was queued: nothing is opened,
             # nothing is created; a job that comes back is queued again by convert_job.py
             with contextlib.suppress(OSError):
@@ -382,10 +519,11 @@ class Lane:
             return None
         try:
             tab.out.mkdir(parents=True, exist_ok=True)
-            # convert_job.py's module lock first: a module in a tab is "being converted" for everything that asks
-            if not lc.claim_module_lock(tab.out):
-                raise Stop(f'the module lock is held by pid {lc.module_lock_holder(tab.out)} (a convert_job.py works on it)')
-            tab.stack.callback(lc.release_module_lock, tab.out)
+            if not is_monster:
+                # convert_job.py's module lock first: a module in a tab is "being converted" for everything that asks
+                if not lc.claim_module_lock(tab.out):
+                    raise Stop(f'the module lock is held by pid {lc.module_lock_holder(tab.out)} (a convert_job.py works on it)')
+                tab.stack.callback(lc.release_module_lock, tab.out)
             tab.stack.enter_context(rb.output_lock(tab.out))     # this module's .record.lock, held until the tab closes
         except (Stop, OSError) as exc:
             tab.stack.close()
@@ -401,7 +539,7 @@ class Lane:
         for tab in list(self.tabs):
             if tab not in self.tabs or self.clock() < tab.due:
                 continue
-            if self.gate and not tab.hold:
+            if not tab.hold and (self.gate or self.request_gate_reason(tab.request)):
                 continue        # gate closed: only a step that must not be cut off goes on
             self.step(tab)
 
@@ -528,6 +666,8 @@ class Lane:
         """The tab's browser tab, opened on first use (a module that needs no page, e.g. already exported, never opens one)."""
         if tab.session is None:
             tab.session = self.browser.new_tab(tab.out)
+            if isinstance(tab.session, TabSession):
+                tab.session.kind = tab.request.get('kind')
         return tab.session
 
     def flow(self, tab):
@@ -573,7 +713,7 @@ class Lane:
     def submit_flow(self, tab):
         """rodin_backend._submit_held, with the waits yielded. Ends with the record `submitted` (bound to its model); every other
         outcome raises (Stop: the tab failed; Requeue: nothing was clicked, try again later)."""
-        config, out = self.config, tab.out
+        config, out = self.tab_config(tab.request), tab.out
         tab.phase = 'submit: upload'
         plan = rb.validate_views(tab.request['views'], config)
         # prior item 14: the snapshot folder stays held open (not renameable; Windows) through the writes, the upload and the click
@@ -619,7 +759,7 @@ class Lane:
                 rb.not_submitted(record, f'{type(exc).__name__} before the click: {str(exc).splitlines()[0][:200] if str(exc) else ""}')
             if not balance:
                 rb.not_submitted(record, f'the wallet still showed {balance!r} credits after {rb.BALANCE_WAIT_S} s')
-            reason = self.gate_reason()
+            reason = self.request_gate_reason(tab.request)
             if reason:      # no new submission while the gate is closed: nothing was clicked, the record proves it
                 aside = rb._set_aside(record, f'the conversion gate closed before the Free Preview click ({reason})')
                 raise Requeue(f'the gate closed before the Free Preview click; record moved to {aside.name}')
@@ -654,7 +794,7 @@ class Lane:
 
     def collect_flow(self, tab):
         """rodin_backend._collect_locked, with the waits yielded."""
-        config, out, request = self.config, tab.out, tab.request
+        config, out, request = self.tab_config(tab.request), tab.out, tab.request
         allow_paid, accept_preview = bool(request.get('allow_paid')), bool(request.get('accept_preview'))
         record = rb.load_record(out, 'collect')
         data = record.data
@@ -690,32 +830,33 @@ class Lane:
                            f'has advanced)')
             tab.phase = f'collect: {stage}'
             try:
-                if stage == 'geometry_preview':
-                    # the raw option is selected before the cost is read: the price belongs to that choice
-                    before = rb._step(record, session, config, 'geometry', expected, allow_paid, accept_preview,
-                                      prepare=lambda: record.save('mesh_mode_selected',
-                                                                  geometry_options_seen=session.select_mesh_mode(config)))
-                    record.save('symmetric_selector', symmetric_selector=session.symmetric_value())
-                    before['symmetric_selector'] = record.data['symmetric_selector']   # an observation, kept on a withdrawal
-                    rb._click(record, session, 'geometry', before)
-                elif stage == 'material_ready':
-                    effort = session.material_effort()
-                    record.save('material_options_seen', material_options=effort)
-                    want = config.get('material_effort')
-                    if want and (want not in effort['head'] or 'Extreme' in effort['head']):
-                        raise Stop(f'Material effort reads {effort["head"]!r}, expected {want!r}')
-                    if effort['eight_k_on']:
-                        raise Stop('8K is switched on; refusing (not in the configured material options)')
-                    if config.get('de_light', True):
-                        session.set_delight()
-                    before = rb._step(record, session, config, 'material_generate', expected, allow_paid)
-                    rb._click(record, session, 'material_generate', before)
-                elif stage == 'material_preview':
-                    before = rb._step(record, session, config, 'material_confirm', expected, allow_paid)
-                    rb._click(record, session, 'material_confirm', before)
-                elif stage == 'export_ready':
+                if stage == 'export_ready':
                     yield from self.export_flow(tab, session, record)
                     return
+                with self._tab_gate_env(tab.request):
+                    if stage == 'geometry_preview':
+                        # the raw option is selected before the cost is read: the price belongs to that choice
+                        before = rb._step(record, session, config, 'geometry', expected, allow_paid, accept_preview,
+                                          prepare=lambda: record.save('mesh_mode_selected',
+                                                                      geometry_options_seen=session.select_mesh_mode(config)))
+                        record.save('symmetric_selector', symmetric_selector=session.symmetric_value())
+                        before['symmetric_selector'] = record.data['symmetric_selector']   # an observation, kept on a withdrawal
+                        rb._click(record, session, 'geometry', before)
+                    elif stage == 'material_ready':
+                        effort = session.material_effort()
+                        record.save('material_options_seen', material_options=effort)
+                        want = config.get('material_effort')
+                        if want and (want not in effort['head'] or 'Extreme' in effort['head']):
+                            raise Stop(f'Material effort reads {effort["head"]!r}, expected {want!r}')
+                        if effort['eight_k_on']:
+                            raise Stop('8K is switched on; refusing (not in the configured material options)')
+                        if config.get('de_light', True):
+                            session.set_delight()
+                        before = rb._step(record, session, config, 'material_generate', expected, allow_paid)
+                        rb._click(record, session, 'material_generate', before)
+                    elif stage == 'material_preview':
+                        before = rb._step(record, session, config, 'material_confirm', expected, allow_paid)
+                        rb._click(record, session, 'material_confirm', before)
             except GateClosed as exc:
                 # nothing was clicked and no intent is left (_step raised before it, _click withdrew it): the same stage again
                 tab.note = f'gate closed at {stage}: {exc}'
@@ -733,7 +874,7 @@ class Lane:
             stage = session.poll_stage()
             if tab.settle and (stage != tab.settle[0] or self.clock() >= tab.settle[1]):
                 tab.settle, tab.hold = None, False
-            if stage in stages and not self.gate:
+            if stage in stages and not self.gate and not self.request_gate_reason(tab.request):
                 session.screenshot(stage)
                 tab.settle, tab.hold = None, False
                 return stage

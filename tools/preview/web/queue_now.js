@@ -163,6 +163,7 @@ export function nowStatus(data, now = new Date()) {
     }
     if (modeKey === 'pause') out.push({ tone: 'warn', text: 'Everything is paused (mode: Pause everything)' });
     else if (modeKey === 'pause-conversions') out.push({ tone: 'warn', text: 'Conversions are paused (mode: Pause conversions); images keep running' });
+    else if (modeKey === 'monsters-only') out.push({ tone: 'info', text: 'Only monster conversions run (mode: Monsters only); character conversions are paused, images keep running' });
     else if (modeKey === 'views-run' && mode.away === false) out.push({ tone: 'warn', text: 'Conversions wait while you are at the PC (images keep running)' });
     if (mode.supervisor_running === false) out.push({ tone: 'error', text: mode.warning || 'The supervisor is not running: the mode has no effect on conversions' });
   }

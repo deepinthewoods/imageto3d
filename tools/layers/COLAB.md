@@ -42,7 +42,7 @@ unit and cached in Drive).
    (READY last) and the code snapshot once per hash; scales CPU runtimes `l3dc-<n>`; requeues the claims of lost runtimes; downloads
    `result.tgz` (sha256 checked) into the job folder; cleans Drive; writes `colab_layers_status.json` (CU per build included).
 4. A **worker** on each runtime (`remote/layers_worker.py` = the reduction worker `reduce_worker.py` with its bootstrap, fetch and job replaced:
-   rclone + a venv with numpy 2.2.5 / scipy 1.15.3 / Pillow, no Blender) claims jobs in N slots, extracts the job's code snapshot to
+   the bundled `remote/gdrive_io.py` Drive REST client + a venv with numpy 2.2.5 / scipy 1.15.3 / Pillow, no Blender) claims jobs in N slots, extracts the job's code snapshot to
    `/content/l3d/code/<hash>/imageto3d/`, puts the inputs into a private module folder `/content/l3d/jobs/<lid>/m/<set>/<job>/<race>/<module>/`
    (the last four path parts are the build's identity) and runs `layers_runner.py` = `tools/layers/build.py module <dir> --lod .. --out .. --cpu
    [--expect-source-sha256] [--mirror] [--arm-align]` from the snapshot (`--arm-align hand`, user 2026-12-10: the hand-aligned variant build of an
@@ -139,7 +139,7 @@ The Queue tab shows `Colab <running>/<limit> (<location>)` beside the workers, `
 |---|---|---|
 | `layer_location` | `local` | `colab` / `auto` send layer builds to Colab (above) |
 | `colab_layer_instances` | 4 | 1-32: cap on concurrent CPU runtimes `l3dc-*` (8 builds each) |
-| `colab_upload_bwlimit` | `''` | shared with the reduction stage: rclone `--bwlimit` of the uploads |
+| `colab_upload_bwlimit` | `''` | shared with the reduction stage: PC-side rclone `--bwlimit` of uploads; runtime Drive transfers use `remote/gdrive_io.py` |
 
 Not used here: `colab_upload_window` (a task is `running` while it waits; inputs are 0.2 MB) and `colab_downloads` (a result is ~0.5-0.9 MB and its
 task waits for it; the switch stays for the big generation / reduction results).
@@ -189,7 +189,7 @@ scratch.
 | download (result.tgz) | 0.88 MB | 0.46 MB |
 
 * **Throughput.** 8 slots give about 3.4 builds a minute per runtime (~205 an hour); this PC does 24 an hour at one build at a time and about 96
-  with four. Runtime start: allocated in 8 s, the worker up after 39 s, the first build claimed about 50 s later (rclone + venv + pip).
+  with four. Runtime start in the 2026-12-04 measurement: allocated in 8 s, the worker up after 39 s, the first build claimed about 50 s later (then rclone + venv + pip).
 * **Transfer.** Per build 0.2-0.6 MB up (60 queued units sampled: median 0.18 MB, mean 0.22, max 0.69) and 0.5-0.9 MB down, plus the code snapshot
   once per code change (1.6 MB) and rclone's API traffic (about seven short rclone calls per build from this PC). 520 builds: roughly 0.5 GB.
   Each upload / download takes 10-12 s whatever its size (three rclone calls), and about 10 uploads a minute get through however many run in
@@ -247,4 +247,5 @@ On a runtime: `/content/l3d/worker.log`, `/content/l3d/jobs/<lid>/run.log` while
 | `tools/preview/v2/orchestrator.py` | `_start_queued` (dispatch), `colab_pool`, `task_where`, `colab_step`, `colab_argv` |
 
 Tests: `python -m pytest tools/pixal3d_colab_pipeline/test_colab_layers.py tools/preview/v2/test_layers_colab.py` (fake transport, the real worker
-against a fake rclone, the client with test_build's stub layer code, the orchestrator with the fake builder).
+against a fake rclone-compatible CLI, the client with test_build's stub layer code, the orchestrator with the fake builder); `test_gdrive_io.py`
+exercises `remote/gdrive_io.py` against its in-memory `_FakeDriveServer`.

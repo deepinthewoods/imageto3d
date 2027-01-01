@@ -167,7 +167,7 @@ def train_gnn_on_colab(*, dataset_path: Path, out_model: Path,
         ds_raw = torch.load(dataset_path, map_location='cpu', weights_only=False)
         ds_slim = []
         for g in ds_raw:
-            ds_slim.append({
+            row_g = {
                 'set': g['set'], 'module': g['module'],
                 'x': g['x'].astype('float16'),
                 'edge_index': g['edge_index'].astype('int32'),
@@ -175,7 +175,10 @@ def train_gnn_on_colab(*, dataset_path: Path, out_model: Path,
                 'cur_idx': g['cur_idx'].astype('uint8'),
                 'valid_roles': g['valid_roles'],
                 'y': g['y'].astype('uint8'),
-            })
+            }
+            if 'cavity' in g:
+                row_g['cavity'] = g['cavity'].astype('uint8')
+            ds_slim.append(row_g)
         ds_slim_pt = tmp / 'dataset_slim.pt'
         torch.save(ds_slim, ds_slim_pt)
         ds_gz = tmp / 'dataset_slim.pt.gz'
@@ -194,13 +197,9 @@ def train_gnn_on_colab(*, dataset_path: Path, out_model: Path,
             'python3 -c "import torch; assert torch.cuda.is_available()" || pip install -q torch\n'
         )
         unpack_ds_py = (
-            'import gzip, shutil, torch, numpy as np\n'
-            'with gzip.open("dataset_slim.pt.gz", "rb") as f, open("dataset_slim.pt", "wb") as o: shutil.copyfileobj(f, o)\n'
-            'ds = torch.load("dataset_slim.pt", map_location="cpu", weights_only=False)\n'
-            'for g in ds:\n'
-            '    g["x"] = g["x"].astype(np.float32); g["edge_index"] = g["edge_index"].astype(np.int64)\n'
-            '    g["edge_attr"] = g["edge_attr"].astype(np.float32); g["cur_idx"] = g["cur_idx"].astype(np.int64); g["y"] = g["y"].astype(np.int64)\n'
-            'torch.save(ds, "dataset.pt")\n'
+            'import gzip, shutil\n'
+            'with gzip.open("dataset_slim.pt.gz", "rb") as f, open("dataset.pt", "wb") as o: shutil.copyfileobj(f, o)\n'
+            'print("Unpacked compact float16/int32 dataset.pt", flush=True)\n'
         )
         remote_script = (
             _rclone_bootstrap_sh(t)

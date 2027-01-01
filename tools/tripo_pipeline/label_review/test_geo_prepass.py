@@ -192,6 +192,79 @@ class GeoPrepassTest(unittest.TestCase):
         self.assertGreater(rims[0]['angle_deg'], 70.0)
         self.assertGreater(rims[0]['axis_dot'], 0.8)
 
+    def test_skirt_over_left_foot_allowed_while_flush_left_foot_blocked(self):
+        # 0=skirt garment on leg, 1=skirt hem overhanging foot.l (d_ex=+0.08), 2=flush bare foot.l (d_ex=-0.04), 3=hand.l
+        lod = _FakeLod(
+            roles=['base', 'primary'],
+            orig=['primary', 'base', 'base', 'base'],
+            source=['texture', 'prior', 'prior', 'prior'],
+            body_part=['leg_stretch.l', 'foot.l', 'foot.l', 'hand.l'],
+            s_deg=[5.0, 5.0, 5.0],
+        )
+        geo = {
+            'base_aligned': True,
+            'raw_rgb_role': np.array(['primary', 'primary', 'primary', 'primary'], dtype=object),
+            'raw_rgb_weight': np.array([0.9, 0.9, 0.9, 0.9], dtype=np.float32),
+            'd_base': np.array([0.12, 0.14, 0.01, 0.12], dtype=np.float32),
+            'd_base_excess': np.array([0.07, 0.08, -0.04, 0.07], dtype=np.float32),
+            'base_ndot': np.array([0.8, -0.1, 0.92, 0.8], dtype=np.float32),
+            'back_ray_garment': np.array([False, True, False, False]),
+            'back_ray_role': np.array(['none', 'primary', 'none', 'none'], dtype=object),
+        }
+        self.assertTrue(GP.is_skirt_over_left_foot(1, geo))
+        self.assertFalse(GP.is_skirt_over_left_foot(2, geo))
+        res = GP.propose_fixes(lod, lod.orig, geo, module='outfit')
+        self.assertEqual(res['by_rule']['release_prior_rgb'], [1])
+        self.assertEqual(str(res['labels'][1]), 'primary')
+        self.assertEqual(str(res['labels'][2]), 'base')
+        self.assertEqual(str(res['labels'][3]), 'base')
+
+    def test_skirt_cavity_mask_and_structured_skirt_patches(self):
+        # 0=flush bare leg, 1=under-skirt cavity (backed, ndot=-0.3), 2=floating skirt outer hem, 3=floating skirt outer hem
+        lod = _FakeLod(
+            roles=['base', 'primary', 'secondary'],
+            orig=['base', 'base', 'base', 'base'],
+            source=['texture', 'neighbours', 'neighbours', 'neighbours'],
+            body_part=['leg_stretch.r', 'thigh_stretch.l', 'leg_stretch.l', 'leg_stretch.l'],
+            s_deg=[-35.0, 10.0, 5.0],
+        )
+        # Set Y heights cleanly within [0.03..0.58] of total height [0..1]
+        lod.v = np.array([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]] + [[0.0, 0.3, 0.0]] * (lod.n * 3 - 2), dtype=np.float64)
+        lod.centroid = np.array([[0.0, 0.25, 0.0], [0.0, 0.35, 0.0], [0.0, 0.22, 0.0], [0.0, 0.20, 0.0]], dtype=np.float64)
+        lod.normal = np.array([[0.0, 0.0, 1.0], [0.0, -0.7, 0.7], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        geo = {
+            'base_aligned': True,
+            'raw_rgb_role': np.array(['base', 'base', 'base', 'base'], dtype=object),
+            'raw_rgb_weight': np.array([0.9, 0.7, 0.6, 0.6], dtype=np.float32),
+            'd_base': np.array([0.005, 0.03, 0.06, 0.07], dtype=np.float32),
+            'd_base_excess': np.array([-0.03, 0.01, 0.03, 0.04], dtype=np.float32),
+            'base_ndot': np.array([0.95, -0.30, 0.80, 0.85], dtype=np.float32),
+            'back_ray_garment': np.array([False, True, False, False]),
+            'back_ray_role': np.array(['none', 'primary', 'none', 'none'], dtype=object),
+        }
+        cav = GP.skirt_cavity_mask(lod, geo)
+        self.assertFalse(bool(cav[0]))
+        self.assertTrue(bool(cav[1]))
+        self.assertFalse(bool(cav[2]))
+
+        probs = np.array([
+            [0.95, 0.03, 0.02],
+            [0.10, 0.80, 0.10],
+            [0.08, 0.82, 0.10],
+            [0.06, 0.84, 0.10],
+        ], dtype=np.float32)
+        p_scores = 1.0 - probs[:, 0]
+        patches, covered = AT._structured_patches(
+            lod, lod.orig, geo, 'outfit', None, set(), p_scores,
+            probs=probs, roles_vocab=['base', 'primary', 'secondary'],
+        )
+        tags = {pt['source_tag']: pt['faces'] for pt in patches}
+        self.assertIn('SKIRT_CAVITY', tags)
+        self.assertEqual(tags['SKIRT_CAVITY'], [1])
+        self.assertIn('OFFBODY_SKIRT', tags)
+        self.assertEqual(tags['OFFBODY_SKIRT'], [2, 3])
+        self.assertNotIn(0, covered)
+
 
 if __name__ == '__main__':
     unittest.main()

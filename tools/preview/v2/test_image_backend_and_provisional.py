@@ -71,8 +71,38 @@ class ImageBackendSettingsAndBatchTests(unittest.TestCase):
         self.assertEqual(settings.DEFAULTS['image_backend'], 'codex')
         self.assertEqual(settings.validate({'image_backend': 'gemini'}), {'image_backend': 'gemini'})
         self.assertEqual(settings.validate({'image_backend': 'codex'}), {'image_backend': 'codex'})
+        self.assertEqual(settings.validate({'image_backend': 'both'}), {'image_backend': 'both'})
         with self.assertRaises(settings.SettingsError):
             settings.validate({'image_backend': 'midjourney'})
+
+    def test_pick_backend_both_balancing_and_failover(self):
+        p0 = {'codex': 0.0, 'gemini': 0.0}
+        # Alternates on equal running counts
+        rc = {'codex': 0, 'gemini': 0}
+        b1, nt = vb.pick_backend('both', rc, p0, now=100.0, next_turn=0)
+        rc[b1] += 1
+        b2, nt = vb.pick_backend('both', rc, p0, now=100.0, next_turn=nt)
+        rc[b2] += 1
+        b3, nt = vb.pick_backend('both', rc, p0, now=100.0, next_turn=nt)
+        rc[b3] += 1
+        b4_alt, nt = vb.pick_backend('both', rc, p0, now=100.0, next_turn=nt)
+        self.assertEqual((b1, b2, b3, b4_alt), ('codex', 'gemini', 'codex', 'gemini'))
+        # Balances toward fewer active jobs
+        b4, _ = vb.pick_backend('both', {'codex': 3, 'gemini': 1}, p0, now=100.0, next_turn=0)
+        self.assertEqual(b4, 'gemini')
+        b5, _ = vb.pick_backend('both', {'codex': 1, 'gemini': 3}, p0, now=100.0, next_turn=1)
+        self.assertEqual(b5, 'codex')
+        # Seamless failover when one backend is rate-limited
+        b6, _ = vb.pick_backend('both', {'codex': 4, 'gemini': 0}, {'codex': 0.0, 'gemini': 200.0}, now=100.0)
+        self.assertEqual(b6, 'codex')
+        b7, _ = vb.pick_backend('both', {'codex': 0, 'gemini': 4}, {'codex': 200.0, 'gemini': 0.0}, now=100.0)
+        self.assertEqual(b7, 'gemini')
+        # Returns None only when both are paused
+        b8, _ = vb.pick_backend('both', {'codex': 0, 'gemini': 0}, {'codex': 200.0, 'gemini': 200.0}, now=100.0)
+        self.assertIsNone(b8)
+        # Single-backend modes respect their own pause only
+        self.assertEqual(vb.pick_backend('codex', {'codex': 0, 'gemini': 0}, {'codex': 0.0, 'gemini': 200.0}, now=100.0)[0], 'codex')
+        self.assertIsNone(vb.pick_backend('gemini', {'codex': 0, 'gemini': 0}, {'codex': 0.0, 'gemini': 200.0}, now=100.0)[0])
 
     def test_view_batch_reads_image_backend_and_handles_gemini_limits(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1,8 +1,7 @@
 {
   "schema_version": 1,
-  "_comment": "Settings for rodin_backend.py. Items marked (live) were seen in the signed-in UI on 2026-10-22, (code) were read from the Rodin web client's JavaScript bundle (string literals/logic), (unverified) were neither; see probe/20261022T-signed-in/FINDINGS.md.",
-  "venv_python": "/home/niz/.cache/codex-firefox-playwright/venv/bin/python",
-  "venv_python_windows": "C:/Users/niall/.cache/hyper3d-venv/Scripts/python.exe",
+  "venv_python": "~/.cache/codex-firefox-playwright/venv/bin/python",
+  "venv_python_windows": "%USERPROFILE%/.cache/hyper3d-venv/Scripts/python.exe",
   "jobs_root": "tools/hyper3d_pipeline/jobs",
   "runs_root": "tools/hyper3d_pipeline/runs",
   "workspace_url": "https://hyper3d.ai/workspace/rodin",
@@ -13,7 +12,8 @@
     "Low",
     "Medium",
     "High",
-    "Extreme-High"
+    "Extreme-High",
+    "Max"
   ],
   "multi_view": true,
   "max_images": null,
@@ -58,6 +58,7 @@
     "gen2.5_generate_extreme_low_low_medium": "Free Preview (live)",
     "gen2.5_generate_high": 0.5,
     "gen2.5_generate_extreme_high": 1,
+    "gen2.5_generate_max": "0.5 Credits limited-time preview (normally 1; live 2026-12-26)",
     "gen1.5_generate": "Free Preview (live), no effort control",
     "geometry_confirm_triangle_or_quad": 0.5,
     "geometry_confirm_smart_low_poly": 2,

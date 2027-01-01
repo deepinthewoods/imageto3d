@@ -689,6 +689,91 @@ def _add_view_choices(root, out: dict, job: dict, race: str, module: str, images
     out.update(choices, views_omitted=omitted or None)
 
 
+VIEW_FILE_RE = re.compile(r'\b(front_three_quarter|back_three_quarter|front|back)\.png\b')
+
+
+def held_named_views(reason: str | None) -> list[str]:
+    """View names (`VIEWS` order) explicitly named as `<view>.png` in a supervisor hold reason (framing / colour drift / missing / invalid)."""
+    if not reason:
+        return []
+    found = set(VIEW_FILE_RE.findall(str(reason)))
+    return [v for v in VIEWS if v in found]
+
+
+def is_task_failed_hold(reason: str | None) -> bool:
+    """True when `held_reason` consists solely of `views task failed:` / `fronts task failed:` holds (no framing / colour / image hold).
+    Once the failed task is retried (state `pending`), the supervisor clears this hold on its next tick; `held_unit_plan` must never
+    treat that stale hold as an unnamed view-quality hold and wipe existing good views."""
+    if not reason:
+        return False
+    parts = [part.strip() for part in str(reason).split(';') if part.strip()]
+    return bool(parts) and all(part.startswith(('views task failed:', 'fronts task failed:')) for part in parts)
+
+
+def held_unit_plan(p: dict | None) -> dict | None:
+    """Action plan for a supervisor-held unit in `processing_views/` whose views task is not `failed` (nor running/launching).
+    Returns `{'named': [...], 'aside': [...], 'reset_task': bool}` when regenerating flagged (or all, if none named) views will do work,
+    else None. `views_only`, `convert_list`, `excluded`, `owner` and `held_conversions` holds are never touched."""
+    if not p or p.get('held_kind') != 'supervisor':
+        return None
+    if is_task_failed_hold(p.get('held_reason')):
+        return None
+    st = p.get('views_state')
+    if st in TASK_BUSY or p.get('views_blocked'):
+        return None
+    va = p.get('view_actions')
+    if not isinstance(va, dict):       # not in VIEW_STAGES (or already reduced / before claim)
+        return None
+    named = held_named_views(p.get('held_reason'))
+    targets = named if named else list(VIEWS)
+    aside = [v for v in targets if v in va and (va[v] or {}).get('regenerate')]
+    missing = [v for v in targets if v not in va]
+    has_task = bool(p.get('views_task'))
+    reset_task = bool(has_task and (aside or (missing and st != 'pending')))
+    if not aside and not reset_task:
+        return None
+    return {'named': named, 'aside': aside, 'reset_task': reset_task}
+
+
+def approved_bulk_summary(units: list[dict]) -> dict | None:
+    """Counts of actionable failed and supervisor-held items of an Approved character set (for the Approved tab's header buttons
+    "Regenerate all failed" and "Regenerate all held", user request 2026-12-26). Views-only holds are strictly excluded from held."""
+    live = [u for u in units if u['status'] != 'dropped' and u['status'] not in ('reduced', 'pin_missing') and u.get('progress')]
+    if not live:
+        return None
+    fail_tasks: set[str] = set()
+    fail_jobs: set[str] = set()
+    held_retry_tasks: set[str] = set()
+    held_regen_units = 0
+    held_regen_views = 0
+    for u in live:
+        p = u['progress']
+        if p.get('views_state') == 'failed' and p.get('views_task'):
+            fail_tasks.add(p['views_task'])
+        elif p.get('fronts_state') == 'failed' and p.get('fronts_task'):
+            fail_tasks.add(p['fronts_task'])
+        if (p.get('convert_fails') or 0) >= CONVERT_MAX_TRIES:
+            fail_jobs.add(str(u.get('folder') or u.get('job') or f'{u["race"]}/{u["module"]}'))
+        if p.get('held_kind') == 'supervisor':
+            if p.get('views_state') == 'failed' and p.get('views_task'):
+                held_retry_tasks.add(p['views_task'])
+            elif p.get('fronts_state') == 'failed' and p.get('fronts_task'):
+                held_retry_tasks.add(p['fronts_task'])
+            else:
+                plan = held_unit_plan(p)
+                if plan:
+                    held_regen_units += 1
+                    held_regen_views += len(plan['aside'])
+    failed_total = len(fail_tasks) + len(fail_jobs)
+    held_total = len(held_retry_tasks) + held_regen_units
+    if not failed_total and not held_total:
+        return None
+    return {
+        'failed': {'tasks': len(fail_tasks), 'convert_jobs': len(fail_jobs), 'total': failed_total},
+        'held': {'retry_tasks': len(held_retry_tasks), 'regen_units': held_regen_units, 'regen_views': held_regen_views, 'total': held_total},
+    }
+
+
 def unit_views_complete(unit: dict) -> bool:
     """The unit's four views (or the ones its module converts with) are all made and nothing flags them: no views total is not complete."""
     p = unit.get('progress') or {}

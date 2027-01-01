@@ -36,7 +36,7 @@ class FakeSession:
     """Stands in for PlaywrightFormy3d."""
     log = []
 
-    def __init__(self, out, cost=167, balance=1000, outcome=None, generation=None, intent_check=None, glb=True):
+    def __init__(self, out, cost=100, balance=1000, outcome=None, generation=None, intent_check=None, glb=True):
         self.out, self.cost, self.balance = Path(out), cost, balance
         self.outcome = outcome if outcome is not None else {'code': 0, 'request_id': 'req', 'generation_uuid': UUID,
                                                             'queue_position': 0, 'request_summary': {'pbr': False}}
@@ -48,6 +48,10 @@ class FakeSession:
 
     def __exit__(self, *exc):
         pass
+
+    def set_output_dir(self, out_dir):
+        self.out = Path(out_dir)
+        self.out.mkdir(parents=True, exist_ok=True)
 
     def screenshot(self, label):
         self.calls.append(('screenshot', label))
@@ -83,6 +87,9 @@ class FakeSession:
 
     def find_generation(self, generation_uuid):
         return self.generation
+
+    def list_generations(self):
+        return [self.generation] if isinstance(self.generation, dict) else list(self.generation or [])
 
     def download_glb(self, url, generation_uuid):
         self.calls.append(('download_glb', url))
@@ -155,12 +162,14 @@ class HelperTests(unittest.TestCase):
 
     def test_check_request(self):
         good = {'model': 'fal/tripo3d/h3.1/multiview-to-3d', 'pbr': False, 'quad': False, 'texture': True,
-                'texture_quality': 'hd', 'geometry_quality': 'detailed', 'image': 'data:image/png;base64,AA',
+                'texture_quality': 'hd', 'geometry_quality': 'standard', 'image': 'data:image/png;base64,AA',
                 'left_image': 'data:image/png;base64,AA'}
         self.assertEqual(fb.check_request(good, CONFIG), [])
+        self.assertEqual(fb.check_request({**good, 'texture_quality': 'detailed'}, CONFIG), [])
+        self.assertTrue(fb.check_request({**good, 'texture_quality': 'standard'}, CONFIG))
         self.assertTrue(fb.check_request({**good, 'pbr': True}, CONFIG))
         self.assertTrue(fb.check_request({**good, 'quad': True}, CONFIG))
-        self.assertTrue(fb.check_request({**good, 'geometry_quality': 'standard'}, CONFIG))
+        self.assertTrue(fb.check_request({**good, 'geometry_quality': 'detailed'}, CONFIG))
         self.assertTrue(fb.check_request({**good, 'model': 'tripo3d/v2.5/image-to-3d'}, CONFIG))
         self.assertTrue(fb.check_request({**good, 'texture': False}, CONFIG))
         self.assertTrue(fb.check_request({'model': 'fal/tripo3d/h3.1/image-to-3d', 'pbr': False}, CONFIG))
@@ -173,9 +182,27 @@ class HelperTests(unittest.TestCase):
 
     def test_config_choices(self):
         self.assertEqual((CONFIG['texture'], CONFIG['geometry_quality'], CONFIG['pbr'], CONFIG['quad']),
-                         ('HD', 'Detailed', False, False))
-        self.assertEqual(CONFIG['expected_costs']['generate'], 167)
+                         ('HD', 'Standard', False, False))
+        self.assertEqual(CONFIG['expected_costs']['generate'], 100)
         self.assertLessEqual(CONFIG['expected_costs']['generate'], CONFIG['budget_credits'])
+        self.assertEqual(CONFIG.get('export_yaw_deg'), -90)
+        self.assertTrue(CONFIG.get('auto_straighten_yaw'))
+
+    def test_rotate_glb_y_sets_minus_90_quaternion_and_passes_inspect(self):
+        with tempfile.TemporaryDirectory() as temp:
+            src = Path(temp) / 'raw.glb'
+            dst = Path(temp) / 'rot.glb'
+            make_glb(src)
+            dst.write_bytes(fb.rotate_glb_y(src.read_bytes(), -90))
+            report = fb.rb.inspect_glb(dst)
+            self.assertEqual(report['problems'], [])
+            import struct
+            raw = dst.read_bytes()
+            jlen = struct.unpack('<I', raw[12:16])[0]
+            gltf = json.loads(raw[20:20 + jlen])
+            rot = gltf['nodes'][0]['rotation']
+            self.assertAlmostEqual(rot[1], -0.70710678, places=5)
+            self.assertAlmostEqual(rot[3], 0.70710678, places=5)
 
 
 class SubmitTests(unittest.TestCase):
@@ -193,7 +220,7 @@ class SubmitTests(unittest.TestCase):
     def test_dry_run_never_clicks(self):
         record, session = self.run_submit(dry_run=True)
         self.assertEqual(record['status'], 'dry_run')
-        self.assertEqual(record['displayed_cost_credits'], 167)
+        self.assertEqual(record['displayed_cost_credits'], 100)
         self.assertNotIn(('click_generate',), session.calls)
         self.assertIn(('screenshot', 'before_submit'), session.calls)
         self.assertEqual(record['backend'], 'formy3d')
@@ -216,7 +243,7 @@ class SubmitTests(unittest.TestCase):
         self.assertFalse((self.out / 'studio_submission.json').exists())
 
     def test_cost_must_match(self):
-        for shown in (100, 168, None):
+        for shown in (167, 101, None):
             session = FakeSession(self.out, cost=shown)
             with self.assertRaises(fb.Stop):
                 self.run_submit(session=session, allow_paid=True)
@@ -224,7 +251,7 @@ class SubmitTests(unittest.TestCase):
             self.assertFalse((self.out / 'studio_submission.json').exists())
 
     def test_expect_cost_override(self):
-        record, _ = self.run_submit(session=FakeSession(self.out, cost=100), allow_paid=True, expect_cost=100)
+        record, _ = self.run_submit(session=FakeSession(self.out, cost=167), allow_paid=True, expect_cost=167)
         self.assertEqual(record['status'], 'submitted')
 
     def test_budget_and_balance(self):
@@ -246,7 +273,7 @@ class SubmitTests(unittest.TestCase):
                          ('submitted', UUID, UUID, 'req'))
         saved = json.loads(record_path.read_text())
         self.assertEqual((saved['backend'], saved['status'], saved['credits_committed'], saved['pending_action']),
-                         ('formy3d', 'submitted', 167, None))
+                         ('formy3d', 'submitted', 100, None))
         self.assertEqual(session.calls.count(('click_generate',)), 1)
 
     def test_existing_record_is_never_resubmitted(self):
@@ -286,7 +313,7 @@ class CollectTests(unittest.TestCase):
         views = make_views(Path(self.temp.name) / 'v')
         fb.submit(views, self.out, config=CONFIG, session_factory=lambda: FakeSession(self.out), allow_paid=True)
         self.done = {'uuid': UUID, 'status': 'completed', 'model': 'tripo3d/h3.1/multiview-to-3d',
-                     'credits_consumed': '167', 'result_urls': json.dumps([GLB_URL, 'https://x/p_preview.png'])}
+                     'credits_consumed': '100', 'result_urls': json.dumps([GLB_URL, 'https://x/p_preview.png'])}
 
     def test_collect_exports_glb(self):
         session = FakeSession(self.out, generation=self.done)
@@ -310,7 +337,7 @@ class CollectTests(unittest.TestCase):
     def test_cost_mismatch_is_noted(self):
         session = FakeSession(self.out, generation={**self.done, 'credits_consumed': '134'})
         record = fb.collect(self.out, config=CONFIG, session_factory=lambda: session)
-        self.assertEqual(record['cost_mismatch'], {'displayed': 167, 'consumed': '134'})
+        self.assertEqual(record['cost_mismatch'], {'displayed': 100, 'consumed': '134'})
 
     def test_bad_glb_needs_review(self):
         session = FakeSession(self.out, generation=self.done, glb=False)
@@ -354,7 +381,7 @@ class PreviewTests(unittest.TestCase):
             out = Path(temp) / 'o'
             session = FakeSession(out)
             info = fb.preview(out, views_dir=views, config=CONFIG, session_factory=lambda: session)
-            self.assertEqual((info['balance'], info['displayed_cost_credits']), (1000, 167))
+            self.assertEqual((info['balance'], info['displayed_cost_credits']), (1000, 100))
             self.assertNotIn(('click_generate',), session.calls)
             self.assertFalse((out / 'studio_submission.json').exists())
             self.assertTrue((out / 'preview.json').is_file())
@@ -384,19 +411,70 @@ class CookieTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             formy3d_cookies.firefox_cookies(Path('/nonexistent/profile'))
 
+    def test_firefox_cookies_any_finds_first_profile_with_cookies(self):
+        with tempfile.TemporaryDirectory() as temp:
+            empty_prof = Path(temp) / 'empty'
+            empty_prof.mkdir()
+            good_prof = Path(temp) / 'good'
+            good_prof.mkdir()
+            db = sqlite3.connect(good_prof / 'cookies.sqlite')
+            db.execute('create table moz_cookies (name text, value text, host text, path text, expiry integer, '
+                       'isSecure integer, isHttpOnly integer, sameSite integer)')
+            db.execute('insert into moz_cookies values (?,?,?,?,?,?,?,?)',
+                       ('session', 'val', 'formy3d.com', '/', int(time.time()) + 1000, 1, 1, 0))
+            db.commit()
+            db.close()
+            with mock.patch.object(formy3d_cookies, 'default_profiles', return_value=[Path(temp) / 'missing', empty_prof, good_prof]), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('FORMY3D_FIREFOX_PROFILE', None)
+                cookies = formy3d_cookies.firefox_cookies_any()
+                self.assertEqual(formy3d_cookies.cookie_names(cookies), ['session'])
+
+    def test_submit_respects_closed_paid_gate_without_leaving_record(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            views = make_views(root / 'v')
+            out = root / 'out'
+            (root / '.codex_jobs' / '_batch').mkdir(parents=True)
+            (root / '.codex_jobs' / '_batch' / 'PAUSE').write_text(json.dumps({'reason': 'test pause', 'scope': ['conversions']}), encoding='utf-8')
+            session = FakeSession(out)
+            with mock.patch.dict(os.environ, fb.paid_gate.env_for(root)):
+                with self.assertRaises(fb.GateClosed):
+                    fb.submit(views, out, config=CONFIG, session_factory=lambda: session, allow_paid=True)
+            self.assertNotIn(('click_generate',), session.calls)
+            self.assertFalse((out / 'studio_submission.json').exists())
+
 
 class DispatchTests(unittest.TestCase):
     def test_commands(self):
         out, views = Path('/o'), Path('/v')
+        expected_py = convert_job.portable.venv_python_dir('/venv')
         with mock.patch.dict(os.environ, {'FORMY3D_VENV': '/venv'}):
             cmd = convert_job.submit_command('formy3d', views, out, True, {'allow_paid': True})
-            self.assertEqual((cmd[0], cmd[2:]), ('/venv/bin/python', ['submit', '/v', '/o', '--dry-run', '--allow-paid']))
-            self.assertTrue(cmd[1].endswith('formy3d_pipeline/formy3d_backend.py'))
-            self.assertEqual(convert_job.submit_command('formy3d', views, out)[2:], ['submit', '/v', '/o'])
-            self.assertEqual(convert_job.collect_command('formy3d', out, {'allow_paid': True})[2:], ['collect', '/o'])
+            self.assertEqual((cmd[0], cmd[2:]), (expected_py, ['submit', str(views), str(out), '--dry-run', '--allow-paid']))
+            self.assertTrue(Path(cmd[1]).as_posix().endswith('formy3d_pipeline/formy3d_backend.py'))
+            self.assertEqual(convert_job.submit_command('formy3d', views, out)[2:], ['submit', str(views), str(out)])
+            self.assertEqual(convert_job.collect_command('formy3d', out, {'allow_paid': True})[2:], ['collect', str(out)])
         self.assertEqual(convert_job.submit_command('tripo', views, out),
-                         ['node', str(convert_job.TOOLS / 'studio.mjs'), 'submit', '/v', '/o'])
+                         ['node', str(convert_job.TOOLS / 'studio.mjs'), 'submit', str(views), str(out)])
         self.assertIn('formy3d', convert_job.BACKENDS)
+
+    def test_formy_python_uses_profile_relative_windows_path(self):
+        """A shared config must not pin one Windows account's interpreter path."""
+        with mock.patch.object(convert_job.portable, 'WINDOWS', True), mock.patch.dict(os.environ, {'USERPROFILE': 'C:/Users/test-user'}, clear=True):
+            self.assertEqual(convert_job.formy3d_python(), 'C:/Users/test-user/.cache/hyper3d-venv/Scripts/python.exe')
+
+    def test_formy_python_uses_home_relative_linux_path(self):
+        """A shared config must not pin one Linux account's interpreter path."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            expected = home / '.cache' / 'codex-firefox-playwright' / 'venv' / 'bin' / 'python'
+            env = {'HOME': str(home), 'USERPROFILE': str(home), 'FORMY3D_VENV': ''}
+            with mock.patch.object(convert_job.portable, 'WINDOWS', False), mock.patch.dict(os.environ, env, clear=True):
+                self.assertTrue(
+                    Path(convert_job.formy3d_python()) == expected,
+                    'The Formy3D interpreter config did not follow the current user home.',
+                )
 
     def run_main(self, argv_extra, interior_share=0.0, submit_code=0):
         temp = tempfile.TemporaryDirectory()
@@ -459,6 +537,131 @@ class DispatchTests(unittest.TestCase):
         _, record, code = self.run_main([], submit_code=3)
         self.assertIn('formy3d submit stopped', str(code))
         self.assertNotIn('state', record)
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def _make_items(self, n=4):
+        items = []
+        for i in range(n):
+            v = make_views(self.root / f'views_{i}')
+            o = self.root / f'out_{i}'
+            items.append({'key': f'race_{i}/outfit', 'views_dir': str(v), 'out_dir': str(o)})
+        return items
+
+    def test_batch_keeps_parallel_slots_filled_and_exports_all(self):
+        items = self._make_items(4)
+        uuids = [f'cb0e93e1-b2a8-474e-a5ce-24ab4b08f38{i}' for i in range(4)]
+
+        class BatchFakeSession(FakeSession):
+            def __init__(self, out):
+                super().__init__(out)
+                self.sub_idx = 0
+                self.active = []
+                self.max_in_flight = 0
+                self.polls = 0
+
+            def click_generate(self, config):
+                u = uuids[self.sub_idx]
+                self.sub_idx += 1
+                self.active.append(u)
+                self.max_in_flight = max(self.max_in_flight, len(self.active))
+                self.calls.append(('click_generate', u))
+                return {'code': 0, 'request_id': f'r{self.sub_idx}', 'generation_uuid': u, 'queue_position': 0}
+
+            def list_generations(self):
+                self.polls += 1
+                # Complete oldest active item each poll
+                done = self.active.pop(0) if self.active else None
+                out = []
+                if done:
+                    out.append({'uuid': done, 'status': 'completed', 'model': 'tripo3d/h3.1/multiview-to-3d',
+                                'credits_consumed': '100', 'result_urls': json.dumps([GLB_URL])})
+                for u in self.active:
+                    out.append({'uuid': u, 'status': 'processing'})
+                return out
+
+        session = BatchFakeSession(self.root / 's')
+        cfg = {**CONFIG, 'poll_interval_s': 0.0}
+        res = fb.batch(items, parallel=2, allow_paid=True, config=cfg, session_factory=lambda: session)
+        self.assertEqual(len(res['exported']), 4)
+        self.assertEqual(res['failed'], [])
+        self.assertEqual(res['pending'], [])
+        self.assertEqual(session.max_in_flight, 2)
+        for item in items:
+            rec = json.loads((Path(item['out_dir']) / 'studio_submission.json').read_text())
+            self.assertEqual(rec['status'], 'exported')
+            self.assertTrue(Path(rec['exports']['GLB']['path']).is_file())
+
+    def test_batch_gate_closed_midway_finishes_inflight_and_skips_new_submits(self):
+        items = self._make_items(3)
+        uuids = [f'cb0e93e1-b2a8-474e-a5ce-24ab4b08f39{i}' for i in range(3)]
+        (self.root / '.codex_jobs' / '_batch').mkdir(parents=True)
+        pause = self.root / '.codex_jobs' / '_batch' / 'PAUSE'
+
+        class GateClosingSession(FakeSession):
+            def __init__(self, out):
+                super().__init__(out)
+                self.sub_idx = 0
+                self.submitted = []
+
+            def click_generate(self, config):
+                u = uuids[self.sub_idx]
+                self.sub_idx += 1
+                self.submitted.append(u)
+                # Close the paid gate right after submit #1!
+                pause.write_text(json.dumps({'reason': 'user returned', 'scope': ['conversions']}), encoding='utf-8')
+                return {'code': 0, 'request_id': 'r1', 'generation_uuid': u, 'queue_position': 0}
+
+            def list_generations(self):
+                return [{'uuid': u, 'status': 'completed', 'model': 'tripo3d/h3.1/multiview-to-3d',
+                         'credits_consumed': '100', 'result_urls': json.dumps([GLB_URL])} for u in self.submitted]
+
+        session = GateClosingSession(self.root / 's')
+        cfg = {**CONFIG, 'poll_interval_s': 0.0}
+        with mock.patch.dict(os.environ, fb.paid_gate.env_for(self.root)):
+            res = fb.batch(items, parallel=3, allow_paid=True, config=cfg, session_factory=lambda: session)
+        self.assertEqual(len(res['exported']), 1)      # #1 finished cleanly!
+        self.assertEqual(len(res['pending']), 2)       # #2 and #3 never submitted!
+        self.assertTrue(res['gate_closed'])
+        self.assertFalse((Path(items[1]['out_dir']) / 'studio_submission.json').exists())
+
+    def test_batch_caps_parallel_on_explicit_server_refusal_with_zero_charge(self):
+        items = self._make_items(3)
+        uuids = [f'cb0e93e1-b2a8-474e-a5ce-24ab4b08f3a{i}' for i in range(3)]
+
+        class CapSession(FakeSession):
+            def __init__(self, out):
+                super().__init__(out, balance=1000)
+                self.sub_idx = 0
+                self.active = []
+                self.refused_once = False
+
+            def click_generate(self, config):
+                if len(self.active) >= 1 and not self.refused_once:
+                    self.refused_once = True
+                    return {'code': 429, 'message': 'concurrent limit reached', 'generation_uuid': None}
+                u = uuids[self.sub_idx]
+                self.sub_idx += 1
+                self.balance -= 100
+                self.active.append(u)
+                return {'code': 0, 'request_id': f'r{self.sub_idx}', 'generation_uuid': u, 'queue_position': 0}
+
+            def list_generations(self):
+                done = self.active.pop(0) if self.active else None
+                return ([{'uuid': done, 'status': 'completed', 'model': 'tripo3d/h3.1/multiview-to-3d',
+                          'credits_consumed': '100', 'result_urls': json.dumps([GLB_URL])}] if done else [])
+
+        session = CapSession(self.root / 's')
+        cfg = {**CONFIG, 'poll_interval_s': 0.0}
+        res = fb.batch(items, parallel=3, allow_paid=True, config=cfg, session_factory=lambda: session)
+        self.assertEqual(res['effective_parallel'], 1)
+        self.assertEqual(len(res['exported']), 3)
+        self.assertEqual(res['failed'], [])
 
 
 if __name__ == '__main__':

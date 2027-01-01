@@ -43,7 +43,8 @@ done
 # Model and effort are pinned here (user, 2026-11-13) so image jobs do not inherit
 # the global ~/.codex/config.toml default (gpt-6-astra at xhigh burned the usage
 # allowance). Override per run with CODEX_MODEL / CODEX_EFFORT.
-timeout "${CODEX_TIMEOUT:-3600}" codex exec --skip-git-repo-check \
+# --ephemeral: avoid persistent logs that mostly duplicate image inputs.
+timeout "${CODEX_TIMEOUT:-3600}" codex exec --ephemeral --skip-git-repo-check \
   -m "${CODEX_MODEL:-gpt-6.1-sol}" -c "model_reasoning_effort=\"${CODEX_EFFORT:-medium}\"" \
   -s danger-full-access -C "$(hostpath "$ROOT")" -o "$(hostpath "$logdir/result.md")" "${imgs[@]}" \
   -- "$(cat "$logdir/prompt.md")" < /dev/null > "$logdir/log.txt" 2>&1

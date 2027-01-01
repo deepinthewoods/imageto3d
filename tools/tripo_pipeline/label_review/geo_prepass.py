@@ -44,6 +44,11 @@ import palette as PAL  # noqa: E402
 
 
 ANCHOR_PARTS = {'head.x', 'hand.l', 'foot.l'}
+SKIRT_CAVITY_PARTS = {
+    'thigh_stretch.l', 'thigh_stretch.r',
+    'leg_stretch.l', 'leg_stretch.r',
+    'root.x', 'skirt', 'foot.l', 'foot.r',
+}
 LIMB_PARTS = (
     'arm_stretch.l', 'arm_stretch.r',
     'forearm_stretch.l', 'forearm_stretch.r',
@@ -420,6 +425,45 @@ def compute_base_geometry(lod: C.Lod, *, lab: np.ndarray | None = None, race: st
     }
 
 
+def is_skirt_over_left_foot(fi: int, geo: dict) -> bool:
+    """True when a face assigned to `foot.l` sits cleanly outside the left foot's per-race
+    clearance envelope (a floor-length skirt hem / inner skirt wall draping over the foot)
+    rather than on the foot or shoe surface itself."""
+    if not geo.get('base_aligned'):
+        return False
+    d_ex = float(geo['d_base_excess'][fi])
+    if d_ex > 0.005:
+        return True
+    if bool(geo['back_ray_garment'][fi]) and float(geo['base_ndot'][fi]) < 0.35 and d_ex > -0.025:
+        return True
+    return False
+
+
+def skirt_cavity_mask(lod: C.Lod, geo: dict) -> np.ndarray:
+    """Boolean mask (N,) of lower-body faces lying inside a covered under-skirt / inner-skirt /
+    covered-crotch cavity (backed by an outer garment shell facing inward/oblique, or facing
+    strongly downward beneath an overhanging skirt). Foot faces require standing outside the
+    foot clearance envelope or being backed by an overhanging skirt rather than a shoe sole."""
+    n = lod.n
+    if n == 0 or not geo.get('base_aligned'):
+        return np.zeros(n, dtype=bool)
+    bp = np.array([str(x) for x in lod.body_part], dtype=object)
+    in_part = np.isin(bp, list(SKIRT_CAVITY_PARTS))
+    y = lod.centroid[:, 1]
+    y_lo = float(lod.v[:, 1].min())
+    y_hi = float(lod.v[:, 1].max())
+    h_norm = (y - y_lo) / max(y_hi - y_lo, 1e-6)
+    in_height = (h_norm >= 0.03) & (h_norm <= 0.58)
+    back_g = np.asarray(geo['back_ray_garment'], dtype=bool)
+    ndot = np.asarray(geo['base_ndot'], dtype=np.float32)
+    d_ex = np.asarray(geo['d_base_excess'], dtype=np.float32)
+    ny = lod.normal[:, 1]
+    is_cavity = (back_g & (ndot < 0.30)) | ((ny < -0.50) & (back_g | (d_ex > 0.005)))
+    is_foot = (bp == 'foot.l') | (bp == 'foot.r')
+    foot_ok = (~is_foot) | (d_ex > 0.005) | (back_g & (ndot < 0.35) & (d_ex > -0.025))
+    return in_part & in_height & is_cavity & foot_ok
+
+
 def _signed_adj(lod: C.Lod):
     adj = [[] for _ in range(lod.n)]
     for (a, b), s, ln in zip(lod.P, lod.S, lod.L):
@@ -455,10 +499,13 @@ def propose_fixes(lod: C.Lod, lab: np.ndarray, geo: dict, *, module: str,
     back_g = geo['back_ray_garment']
     back_r = geo['back_ray_role']
 
-    # Never paint anchors as garment; on right_gauntlet_boot never paint left side or torso
+    # Never paint anchors as garment (except floor-length skirt hems hanging over `foot.l` on outfits);
+    # on right_gauntlet_boot never paint left side or torso.
     def garment_forbidden(fi: int) -> bool:
         p = bp[fi]
         if p in ANCHOR_PARTS:
+            if p == 'foot.l' and module == 'outfit' and is_skirt_over_left_foot(fi, geo):
+                return False
             return True
         if module == 'right_gauntlet_boot':
             if p.endswith('.l') or p in ('head.x', 'neck.x', 'spine_01.x', 'root.x'):
@@ -468,20 +515,48 @@ def propose_fixes(lod: C.Lod, lab: np.ndarray, geo: dict, *, module: str,
     by_rule: dict[str, list[int]] = {'release_prior_rgb': [], 'veto_offbody_skin': [], 'inside_surface_flood': []}
 
     # --- Rule 1: release_prior_rgb ----------------------------------------------------------------
-    # Faces forced to `base` by `prior` (e.g. shorts in leg_stretch, tall gauntlet cuffs in arm_stretch.r)
+    # Faces forced to `base` by `prior` (e.g. shorts in leg_stretch, tall gauntlet cuffs in arm_stretch.r,
+    # tall standing collars in head.x, and floor-length skirt hems/undersides draping over `foot.l`)
     # whose raw texture RGB clearly classifies as an active garment role and connect to existing garment.
     if enable_release_prior:
         cand = np.zeros(lod.n, dtype=bool)
+        foot_skirt_cand = np.zeros(lod.n, dtype=bool)
+        foot_rim_cand = np.zeros(lod.n, dtype=bool)
+        head_collar_cand = np.zeros(lod.n, dtype=bool)
+        ny_arr = lod.normal[:, 1]
         for i in range(lod.n):
-            if i in locked or out[i] != 'base' or garment_forbidden(i):
+            if i in locked or out[i] != 'base':
                 continue
             if src[i] == 'prior' and rgb_r[i] in allowed_garment and rgb_w[i] >= 0.45:
-                cand[i] = True
-        if cand.any():
+                if not garment_forbidden(i):
+                    cand[i] = True
+                elif bp[i] == 'foot.l' and module == 'outfit':
+                    if float(ny_arr[i]) < -0.35 and float(ndot[i]) < 0.55 and float(d_ex[i]) > -0.065:
+                        # Downward-facing skirt-hem underside lip over left foot (never flush bare foot top)
+                        foot_rim_cand[i] = True
+                    elif rgb_w[i] >= 0.50 and float(d_ex[i]) > -0.015 and float(ndot[i]) < 0.70:
+                        # Smoothly connected draping skirt hem near foot clearance edge (never flush bare foot skin)
+                        foot_skirt_cand[i] = True
+                elif bp[i] == 'head.x' and rgb_w[i] >= 0.65:
+                    # Tall standing collar rising beside jaw/chin with unmistakably strong garment RGB
+                    head_collar_cand[i] = True
+        if cand.any() or foot_skirt_cand.any() or foot_rim_cand.any() or head_collar_cand.any():
             q = deque()
             in_q = set()
             for i in np.flatnonzero(cand):
                 if any(out[nb] != 'base' for nb, _, _ in adj[i]):
+                    q.append(int(i))
+                    in_q.add(int(i))
+            for i in np.flatnonzero(foot_skirt_cand):
+                if any(out[nb] != 'base' and s > -28.0 for nb, s, _ in adj[i]):
+                    q.append(int(i))
+                    in_q.add(int(i))
+            for i in np.flatnonzero(foot_rim_cand):
+                if any(out[nb] != 'base' and s > -115.0 for nb, s, _ in adj[i]):
+                    q.append(int(i))
+                    in_q.add(int(i))
+            for i in np.flatnonzero(head_collar_cand):
+                if any(out[nb] != 'base' and s > -40.0 for nb, s, _ in adj[i]):
                     q.append(int(i))
                     in_q.add(int(i))
             while q:
@@ -490,10 +565,16 @@ def propose_fixes(lod: C.Lod, lab: np.ndarray, geo: dict, *, module: str,
                     continue
                 out[u] = str(rgb_r[u])
                 by_rule['release_prior_rgb'].append(u)
-                for nb, _, _ in adj[u]:
-                    if cand[nb] and nb not in in_q and out[nb] == 'base':
-                        q.append(nb)
-                        in_q.add(nb)
+                for nb, s, _ in adj[u]:
+                    if nb not in in_q and out[nb] == 'base':
+                        if (
+                            cand[nb]
+                            or (foot_skirt_cand[nb] and s > -28.0)
+                            or (foot_rim_cand[nb] and s > -115.0)
+                            or (head_collar_cand[nb] and s > -40.0)
+                        ):
+                            q.append(nb)
+                            in_q.add(nb)
 
     # --- Rule 2: veto_offbody_skin ----------------------------------------------------------------
     # Faces made garment ONLY by `off_body` or `riser` whose raw texture RGB clearly reads bare skin (`base`),
@@ -783,8 +864,11 @@ def find_enclosed_red_islands(lod: C.Lod, lab: np.ndarray, geo: dict, *, module:
         if float(lod.area[comp].sum()) / tot_area > max_area_frac:
             continue
         parts = {bp[i] for i in comp}
-        if parts & ANCHOR_PARTS:
+        if parts & (ANCHOR_PARTS - {'foot.l'}):
             continue
+        if 'foot.l' in parts:
+            if module != 'outfit' or not all(is_skirt_over_left_foot(i, geo) for i in comp if bp[i] == 'foot.l'):
+                continue
         if open_sandals and 'foot.r' in parts:
             continue
         if module == 'right_gauntlet_boot' and any(p.endswith('.l') or p in ('neck.x', 'spine_01.x', 'root.x') for p in parts):

@@ -642,6 +642,24 @@ def submit_command(backend, views, out, dry_run=False, options=None):
     return ['node', str(TOOLS / 'studio.mjs'), 'submit', str(views), str(out)]   # tripo (the only backend left)
 
 
+def formy3d_parallel_setting(root=None):
+    """Queue setting `formy3d_parallel` (1..10, default 1) from `.codex_jobs/_app/settings.json`."""
+    try:
+        data = json.loads((Path(root or ROOT) / '.codex_jobs' / '_app' / 'settings.json').read_text(encoding='utf-8-sig'))
+        val = data.get('formy3d_parallel', 1)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return max(1, min(10, val))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return 1
+
+
+def batch_command(spec_path, parallel, options=None):
+    options = options or {}
+    return [formy3d_python(), str(FORMY3D / 'formy3d_backend.py'), 'batch', str(spec_path),
+            '--parallel', str(int(parallel))] + (['--allow-paid'] if options.get('allow_paid') else [])
+
+
 def collect_command(backend, out, options=None):
     if backend not in BACKENDS:
         raise SystemExit(f'unknown backend {backend!r} (known: {BACKENDS})')
@@ -753,6 +771,40 @@ def module_omitted_views(job, race, module, entry=None):
     return omitted
 
 
+def straighten_source_glb(source: Path, key: str):
+    """Losslessly un-yaw a tilted source.glb (>3 deg, <=35 deg mirror-plane yaw) before reduction / Colab handover.
+    Atomic replacement breaks any hard link to the raw backend download only when a rotation is applied; never raises."""
+    try:
+        if not source.is_file() or source.stat().st_size < 4096:
+            return None
+    except OSError:
+        return None
+    info = None
+    try:
+        import straighten_glb
+        if straighten_glb.HAVE_NUMERIC:
+            info = straighten_glb.straighten_file(source)
+    except Exception:  # noqa: BLE001
+        info = None
+    if info is None:
+        script = TOOLS / 'straighten_glb.py'
+        if script.is_file():
+            try:
+                py = segment_first_python()
+                flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if sys.platform == 'win32' else 0
+                r = subprocess.run([py, '-X', 'utf8', str(script), str(source), '--in-place', '--json'],
+                                   capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                   timeout=60, creationflags=flags)
+                if r.returncode == 0 and r.stdout.strip():
+                    info = json.loads(r.stdout.strip().splitlines()[-1])
+            except Exception:  # noqa: BLE001
+                info = None
+    if isinstance(info, dict) and info.get('applied'):
+        print(f'== {key}: auto-straightened source.glb yaw by {info["rotate_deg"]:+.2f} deg '
+              f'(was {info["yaw_deg"]:+.2f} deg; {info.get("seconds", 0)}s)', flush=True)
+    return info
+
+
 def collect_and_reduce(key, out, backend='tripo', options=None, separable=False, piece_colours=False, omit_views=(), wearable_method=None,
                        knee_cops=False, feature_labels=None, remote=None):
     """Collect a submitted module from Studio (if needed), then reduce it; returns (state, manifest). `remote`: the processing spec for the
@@ -797,6 +849,8 @@ def collect_and_reduce(key, out, backend='tripo', options=None, separable=False,
         except OSError:
             shutil.copy2(state['exports']['GLB']['path'], source)
     manifest = out / 'reduced' / 'manifest.json'
+    if not manifest.exists():
+        straighten_source_glb(source, key)
     if not manifest.exists() and remote is not None:
         colab_reduce_handover(key, out, dict(remote, reduce={'separable': bool(separable), 'piece_colours': bool(piece_colours),
                                                              'omit_views': list(omit_views or ()), 'wearable_method': wearable_method,
@@ -1298,6 +1352,161 @@ def pixal3d_regenerate_reason(info):
     return None
 
 
+def _module_reduce_meta(job, record, entry, argv, requested_split, wearable_method, cli_feature_labels):
+    """Per-module reduction & Colab handover metadata matching the main loop."""
+    race, module = entry['race_gender'], entry['module']
+    key = f'{race}/{module}'
+    separable = '--separable' in argv[1:] or job_is_separable(job, race, module)
+    piece_colours = '--piece-colours' in argv[1:] or job_is_piece_colours(job, race, module)
+    knee_cops = ('--knee-cops' in argv[1:] and module == 'body_armor') or job_is_knee_cops(job, race, module)
+    omit_views = module_omitted_views(job, race, module, entry)
+    feature_labels, _ = feature_hooks.resolve_spec(record['set'], module, record, cli_feature_labels)
+    method, why = choose_split_method(requested_split, module, piece_colours, separable)
+    no_align = align_disabled_reason(argv[1:])
+    remote = {'key': key, 'set': record['set'], 'job_id': record['job_id'], 'race': race, 'module': module,
+              'backend': 'formy3d', 'split': {'method': method, 'why': why}, 'feature_labels': feature_labels,
+              'no_align': no_align, 'colour_lod': {'enabled': colour_lod_disabled_reason(argv[1:]) is None,
+                                                   'levels': colour_lod_config()[1]},
+              'reduce': {'separable': bool(separable), 'piece_colours': bool(piece_colours),
+                         'omit_views': list(omit_views or ()), 'wearable_method': wearable_method,
+                         'knee_cops': bool(knee_cops), 'feature_labels': feature_labels}}
+    return remote
+
+
+def run_formy3d_batch(job, record, record_path, locks, argv, options, max_submits, parallel,
+                      requested_split, wearable_method, cli_feature_labels):
+    """Pipelined multi-module Formy3D batch submit + poll + streaming Colab CPU handover.
+
+    Runs before the per-module loop when `backend == 'formy3d'` and `parallel > 1`. Claims locks for all eligible
+    unsubmitted / already-submitted Formy3D modules of this job, runs one `formy3d_backend.py batch` session,
+    hands each exported GLB straight to Colab CPU (when `reduce_location == colab_cpu`) as soon as it finishes,
+    and releases every lock cleanly before returning to the main loop.
+    """
+    if parallel <= 1:
+        return
+    candidates = []
+    planned_new = 0
+    for entry in record['modules']:
+        race, module = entry['race_gender'], entry['module']
+        key = f'{race}/{module}'
+        out = ROOT / 'models' / record['set'] / record['job_id'] / race / module
+        if (out / 'reduced' / 'manifest.json').exists() and key in record.get('module_conversion', {}):
+            continue
+        # Skip modules already handed to Colab CPU
+        try:
+            cr = json.loads((out / 'colab_reduce.json').read_text(encoding='utf-8-sig'))
+            if isinstance(cr, dict) and cr.get('state') in ('staged', 'uploading', 'queued', 'processing', 'processed', 'downloading'):
+                continue
+        except (OSError, ValueError):
+            pass
+        sub_path = out / 'studio_submission.json'
+        submitted = False
+        if sub_path.exists():
+            try:
+                st = json.loads(sub_path.read_text(encoding='utf-8-sig'))
+            except (OSError, ValueError):
+                continue
+            if st.get('backend', 'tripo') != 'formy3d':
+                continue
+            if st.get('status') == 'exported' and 'GLB' in (st.get('exports') or {}):
+                continue
+            if st.get('status') != 'submitted' or not st.get('generation_uuid'):
+                continue
+            submitted = True
+        else:
+            if 0 <= max_submits <= planned_new:
+                continue
+            planned_new += 1
+        candidates.append({'key': key, 'race': race, 'module': module, 'entry': entry,
+                           'views_dir': job / race / module, 'out_dir': out,
+                           'lock': locks / f'{race}__{module}.lock', 'submitted': submitted})
+    if len(candidates) < 2:
+        return
+
+    if any(not c['submitted'] for c in candidates):
+        wait_for_gate('formy3d batch', f'a Formy3D batch ({len(candidates)} modules, parallel={parallel})')
+
+    claimed = []
+    try:
+        for cand in candidates:
+            if not claim_module(cand['lock']):
+                continue
+            if module_converted(read_record(record_path), cand['key'], cand['out_dir']):
+                cand['lock'].unlink(missing_ok=True)
+                continue
+            claimed.append(cand)
+        if len(claimed) < 2:
+            return
+
+        by_key = {c['key']: c for c in claimed}
+        spec_fd, spec_name = tempfile.mkstemp(prefix='formy3d_batch_', suffix='.json')
+        spec_path = Path(spec_name)
+        try:
+            os.close(spec_fd)
+            spec_path.write_text(json.dumps({
+                'parallel': parallel,
+                'modules': [{'key': c['key'], 'views_dir': str(c['views_dir']), 'out_dir': str(c['out_dir'])} for c in claimed],
+            }, indent=2), encoding='utf-8')
+            cmd = batch_command(spec_path, parallel, options)
+            child_env = dict(os.environ, **gate_env())
+            flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if sys.platform == 'win32' else 0
+            print(f'== formy3d batch: {len(claimed)} module(s), up to {parallel} in flight', flush=True)
+            proc = subprocess.Popen(cmd, cwd=ROOT, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding='utf-8', errors='replace', bufsize=1, creationflags=flags)
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip('\r\n')
+                print(line, flush=True)
+                if line.startswith('BATCH_EXPORTED '):
+                    try:
+                        ev = json.loads(line[len('BATCH_EXPORTED '):])
+                        cand = by_key.get(ev.get('key'))
+                    except ValueError:
+                        cand = None
+                    if cand is None:
+                        continue
+                    out = cand['out_dir']
+                    sub_path = out / 'studio_submission.json'
+                    try:
+                        st = json.loads(sub_path.read_text(encoding='utf-8-sig'))
+                        glb_path = (st.get('exports') or {}).get('GLB', {}).get('path')
+                        source = out / 'source.glb'
+                        if glb_path and not source.exists():
+                            try:
+                                os.link(glb_path, source)
+                            except OSError:
+                                shutil.copy2(glb_path, source)
+                        if not (out / 'reduced' / 'manifest.json').exists():
+                            straighten_source_glb(source, cand['key'])
+                            rb = _reduce_backend()
+                            if rb.location(ROOT) == 'colab_cpu':
+                                remote = _module_reduce_meta(job, record, cand['entry'], argv,
+                                                             requested_split, wearable_method, cli_feature_labels)
+                                try:
+                                    colab_reduce_handover(cand['key'], out, remote)
+                                except ColabNotReady:
+                                    cand['lock'].unlink(missing_ok=True)
+                                    cand['lock_released'] = True
+                    except Exception as exc:  # noqa: BLE001  main loop still handles this module cleanly
+                        print(f'== {cand["key"]}: streaming post-export handover deferred to main loop ({exc})', flush=True)
+            rc = proc.wait()
+            if rc == GATE_CLOSED and drain_requested():
+                for c in claimed:
+                    if not c.get('lock_released'):
+                        c['lock'].unlink(missing_ok=True)
+                        c['lock_released'] = True
+                leave_for_drain('formy3d batch', 'a Formy3D batch', 'CONVERT_DRAIN')
+        finally:
+            spec_path.unlink(missing_ok=True)
+    finally:
+        for c in claimed:
+            if not c.get('lock_released'):
+                try:
+                    c['lock'].unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
 def main(argv):
     if not argv or argv[0].startswith('-'):
         raise SystemExit(__doc__)
@@ -1348,6 +1557,12 @@ def main(argv):
     _RUN.update(job=job_name, record=None if dry_run else record_path, lock=None)
     record.setdefault('module_conversion', {})
     locks = ROOT / 'models' / record['set'] / record['job_id'] / '.module_locks'
+    if backend == 'formy3d' and not dry_run:
+        cli_fp = option_value(argv[1:], '--formy3d-parallel')
+        formy_parallel = max(1, min(10, int(cli_fp))) if cli_fp is not None else formy3d_parallel_setting(ROOT)
+        if formy_parallel > 1:
+            run_formy3d_batch(job, record, record_path, locks, argv, options, max_submits, formy_parallel,
+                              requested_split, wearable_method, cli_feature_labels)
     summary, errors, elsewhere, waiting = {}, [], [], []
     for entry in record['modules']:
         race, module = entry['race_gender'], entry['module']
@@ -1430,9 +1645,16 @@ def main(argv):
             else:
                 if not dry_run:
                     wait_for_gate(key, f'a new {module_backend} submission')
-                if module_backend in ('formy3d', 'pixal3d', COLAB_BACKEND):
+                if module_backend == 'formy3d':
+                    run = run_paid_child(submit_command(module_backend, job / race / module, out, dry_run, options),
+                                         key, 'a new formy3d submission',
+                                         paid=bool(options.get('allow_paid') and not dry_run), cwd=ROOT, env=env)
+                    if run.returncode != 0:  # a guard stop (--allow-paid/price/sign-in) leaves the module resumable
+                        raise SystemExit(f'{key}: {module_backend} submit stopped (exit {run.returncode}); '
+                                         f'fix what it printed and re-run')
+                elif module_backend in ('pixal3d', COLAB_BACKEND):
                     run = subprocess.run(submit_command(module_backend, job / race / module, out, dry_run, options), cwd=ROOT, env=env)
-                    if run.returncode != 0:  # a guard stop (--allow-paid/price/sign-in; pixal3d: bad inputs) leaves the module resumable
+                    if run.returncode != 0:  # a guard stop (pixal3d: bad inputs) leaves the module resumable
                         raise SystemExit(f'{key}: {module_backend} submit stopped (exit {run.returncode}); '
                                          f'fix what it printed and re-run')
                 else:   # hyper3d: the free preview (not gated in the child); the gate is passed on all the same

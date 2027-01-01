@@ -73,6 +73,35 @@ POST_PATHS = ('/api/v2/action', '/api/v2/lod', '/api/v2/thumbnail', '/api/v2/amo
 COMPUTE_POSTS = ('/api/v2/cut_mesh', '/api/v2/lod_trial')   # POSTs that only compute an answer or write scratch trials under experiments/: answered by a read-only server too
 SERVICES_OFF = 'service management is off (start the server with --manage-services)'
 CREDITS_TTL = 20.0               # seconds a credits snapshot (Hyper3D submission scan) is reused by GET /api/v2/queue
+GZIP_MIN_BYTES = 1024            # static / GLB responses larger than this are gzipped when the client sends Accept-Encoding: gzip
+GZIP_CACHE_MAX_ENTRIES = 256
+GZIP_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_GZIP_CACHE: dict[tuple[str, str], bytes] = {}
+_GZIP_CACHE_BYTES = [0]
+_GZIP_LOCK = threading.Lock()
+
+
+def _is_compressible(content_type: str) -> bool:
+    ct = (content_type or '').split(';', 1)[0].strip().lower()
+    return ct.startswith('text/') or ct in ('application/javascript', 'application/json', 'image/svg+xml', 'model/gltf-binary')
+
+
+def _gzip_cached(raw: bytes, cache_key: tuple[str, str] | None = None) -> bytes:
+    if cache_key is not None:
+        with _GZIP_LOCK:
+            hit = _GZIP_CACHE.get(cache_key)
+        if hit is not None:
+            return hit
+    compressed = gzip.compress(raw, 6)
+    if cache_key is not None and len(compressed) <= 8 * 1024 * 1024:
+        with _GZIP_LOCK:
+            if len(_GZIP_CACHE) >= GZIP_CACHE_MAX_ENTRIES or _GZIP_CACHE_BYTES[0] + len(compressed) > GZIP_CACHE_MAX_BYTES:
+                _GZIP_CACHE.clear()
+                _GZIP_CACHE_BYTES[0] = 0
+            if cache_key not in _GZIP_CACHE:
+                _GZIP_CACHE[cache_key] = compressed
+                _GZIP_CACHE_BYTES[0] += len(compressed)
+    return compressed
 
 
 # GET /api/v2/layers (user 2026-12-02: switching races in the Aligned dialog took ~5 s per race): catalog.layers_for_race reads the whole
@@ -302,6 +331,7 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
             raw = json.dumps(data).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Vary', 'Accept-Encoding')
             if 'gzip' in (self.headers.get('Accept-Encoding') or '').lower() and len(raw) > 4096:
                 body = gzip.compress(raw, 6)
                 self.send_header('Content-Encoding', 'gzip')
@@ -312,17 +342,32 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
             self.end_headers()
             self.wfile.write(body)
 
-        def send_bytes(self, raw: bytes, content_type: str, cache: str | None = None, etag: str | None = None) -> None:
+        def _send_raw(self, body: bytes, content_type: str, cache: str | None = None, etag: str | None = None,
+                      gzipped: bool = False, vary: bool = False) -> None:
             self.send_response(200)
             self.send_header('Content-Type', content_type)
-            self.send_header('Content-Length', str(len(raw)))
+            if gzipped:
+                self.send_header('Content-Encoding', 'gzip')
+            if vary:
+                self.send_header('Vary', 'Accept-Encoding')
+            self.send_header('Content-Length', str(len(body)))
             self.send_header('X-Content-Type-Options', 'nosniff')
             if cache:
                 self.send_header('Cache-Control', cache)
             if etag:
                 self.send_header('ETag', etag)
             self.end_headers()
-            self.wfile.write(raw)
+            self.wfile.write(body)
+
+        def send_bytes(self, raw: bytes, content_type: str, cache: str | None = None, etag: str | None = None,
+                       cache_key: tuple[str, str] | None = None) -> None:
+            compressible = _is_compressible(content_type)
+            accepts_gzip = 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+            if compressible and accepts_gzip and len(raw) > GZIP_MIN_BYTES:
+                body = _gzip_cached(raw, cache_key)
+                self._send_raw(body, content_type, cache, etag, gzipped=True, vary=True)
+            else:
+                self._send_raw(raw, content_type, cache, etag, gzipped=False, vary=compressible)
 
         def fail(self, status: int, message: str, **extra) -> None:
             self.send_json(status, {'ok': False, 'error': message} | extra)
@@ -331,6 +376,9 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
             if file is None:
                 self.send_error(status)
                 return
+            ct = content_type or ('model/gltf-binary' if file.suffix.lower() == '.glb' else mimetypes.guess_type(file.name)[0] or 'application/octet-stream')
+            compressible = _is_compressible(ct)
+            accepts_gzip = 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
             etag = None
             if revalidate:      # ETag from mtime + size: the browser asks again every time and gets a 304 while the file is unchanged
                 try:
@@ -343,14 +391,22 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                     self.send_response(304)
                     self.send_header('ETag', etag)
                     self.send_header('Cache-Control', cache or 'no-cache')
+                    if compressible:
+                        self.send_header('Vary', 'Accept-Encoding')
                     self.end_headers()
                     return
+                if compressible and accepts_gzip:
+                    with _GZIP_LOCK:
+                        cached_gz = _GZIP_CACHE.get((str(file), etag))
+                    if cached_gz is not None:
+                        self._send_raw(cached_gz, ct, cache, etag, gzipped=True, vary=True)
+                        return
             try:
                 data = file.read_bytes()
             except OSError:
                 self.send_error(404)
                 return
-            self.send_bytes(data, content_type or mimetypes.guess_type(file.name)[0] or 'application/octet-stream', cache, etag)
+            self.send_bytes(data, ct, cache, etag, cache_key=(str(file), etag) if etag else None)
 
         # ------------------------------------------------------------------------------------------------- host / origin
         def host_ok(self) -> bool:
@@ -399,7 +455,16 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                 self.send_json(200, orchestrator.queue_state(root, bool(ctx.get('orchestrator'))) | queue_extras(root, ctx))
             elif path == '/api/v2/item':
                 try:
-                    self.send_json(200, catalog.item(root, (query.get('id') or [''])[0]))
+                    item_id = (query.get('id') or [''])[0]
+                    if (query.get('backup') or [''])[0].lower() in ('1', 'true', 'yes'):
+                        self.send_json(200, catalog.item_backup(root, item_id))
+                    else:
+                        if (query.get('refresh') or [''])[0].lower() in ('1', 'true', 'yes'):
+                            if item_id.startswith('set:'):
+                                catalog.invalidate_sets(root, [serve.safe_name(item_id.removeprefix('set:'))])
+                            else:
+                                catalog.invalidate()
+                        self.send_json(200, catalog.item(root, item_id))
                 except catalog.NotFound as exc:
                     self.fail(404, str(exc))
                 except (ValueError, OSError) as exc:
@@ -451,11 +516,16 @@ def make_handler(root: Path, token: str, web: Path = WEB, ctx: dict | None = Non
                     self.send_file(file, status, 'private, max-age=3600')
             elif path.startswith(serve.monsters.FILE_PREFIX):
                 file, status = mfiles_lookup(root, path)
-                self.send_file(file, status)
+                if file is not None and file.suffix.lower() == '.glb':
+                    self.send_file(file, status, 'private, no-cache', revalidate=True)
+                else:
+                    self.send_file(file, status, 'private, max-age=3600', revalidate=True)
             else:
                 file, _status = static_lookup(web, path)                    # static: everything unusable is a plain 404
-                self.send_file(file, 404, 'no-cache', None if file is None else
-                               STATIC_TYPES[file.suffix.lower()] + ('; charset=utf-8' if file.suffix.lower() in ('.js', '.mjs', '.css', '.html') else ''))
+                static_cache = 'public, max-age=86400' if path.startswith('/vendor/') else 'no-cache'
+                self.send_file(file, 404, static_cache, None if file is None else
+                               STATIC_TYPES[file.suffix.lower()] + ('; charset=utf-8' if file.suffix.lower() in ('.js', '.mjs', '.css', '.html') else ''),
+                               revalidate=True)
 
         # ----------------------------------------------------------------------------------------------------- POST
         def authorised(self) -> bool:
@@ -552,7 +622,8 @@ class Server(ThreadingHTTPServer):
 
 def create_server(root: Path = DEFAULT_ROOT, host: str = '127.0.0.1', port: int = 0, token: str | None = None, web: Path = WEB,
                   extra_hosts: list[str] | None = None, read_only: bool | None = None, run_orchestrator: bool = False,
-                  manage_services: bool = False, services_interval: float = orchestrator.SERVICE_INTERVAL) -> Server:
+                  manage_services: bool = False, services_interval: float = orchestrator.SERVICE_INTERVAL,
+                  background_reconcile: bool = False) -> Server:
     """`extra_hosts` = additional accepted Host names (None = discover the tailnet name and settings.json; [] = loopback only).
     `read_only` None = take the single-writer lock and serve read-only when another server holds it; True = never write.
     `run_orchestrator` starts the layer-build orchestrator thread, only in the server that holds the writer lock (and its own
@@ -583,7 +654,7 @@ def create_server(root: Path = DEFAULT_ROOT, host: str = '127.0.0.1', port: int 
             # app_url: the label review lane's tasks write their label edits through THIS server (its port)
             runner = orchestrator.Orchestrator(root, monster_ready=getattr(manager, 'hold_asserted', None),
                                                app_url=f'http://127.0.0.1:{server.server_port}')
-            if runner.start():
+            if runner.start(background_reconcile=background_reconcile):
                 server.orchestrator = runner
                 ctx['orchestrator'] = True
             else:
@@ -608,7 +679,7 @@ def main() -> None:
                         help='adopt / start / stop / restart the pipeline services (supervisor, view runner, convert worker); default off')
     args = parser.parse_args()
     server = create_server(args.root.resolve(), port=args.port, read_only=True if args.read_only else None, run_orchestrator=not args.no_orchestrator,
-                           manage_services=args.manage_services)
+                           manage_services=args.manage_services, background_reconcile=True)
     url = f'http://127.0.0.1:{server.server_port}/'
     print(url, '(read-only)' if server.ctx['read_only'] else '', '(orchestrator)' if server.ctx.get('orchestrator') else '',
           '(services managed)' if server.ctx.get('services') else '', flush=True)

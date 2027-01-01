@@ -15,6 +15,7 @@ libmeshoptimizer.so, <venv>/bin/python); the Windows branches exist since 2026-1
 - venv_python_candidates(): interpreters with numpy + scipy for the plain-python steps.
 """
 import contextlib
+import ntpath
 import os
 import shutil
 import subprocess
@@ -212,9 +213,13 @@ def venv_python_dir(venv):
 
 
 def backend_python(configured, windows=None):
-    """Interpreter named by a backend config.json: on Windows `windows` (its `venv_python_windows`) wins when set; an absolute
-    interpreter path (or a name on PATH) is used as is, a venv directory resolves to its bin/python / Scripts/python.exe."""
+    """Interpreter named by a backend config.json: on Windows `windows` (its `venv_python_windows`) wins when set.
+
+    Environment variables expand in config paths so one portable config can name a user's venv without publishing their home path.
+    A venv directory resolves to its bin/python / Scripts/python.exe.
+    """
     configured = windows if (WINDOWS and windows) else configured
+    configured = ntpath.expandvars(str(configured)) if WINDOWS else os.path.expandvars(os.path.expanduser(str(configured)))
     path = Path(configured)
     if path.is_dir():
         return venv_python_dir(path)

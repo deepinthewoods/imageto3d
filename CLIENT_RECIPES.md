@@ -49,8 +49,7 @@ since `back_three_quarter` depends on `back`.
 ## After a job
 
 1. Check `exit_code` and `result.md`; if the log tail shows a usage/rate limit,
-   tell the user rather than retrying in a loop. A killed job can be continued with
-   `codex exec resume <session id from log.txt> "continue ..."`.
+   tell the user rather than retrying in a loop. A killed job cannot be resumed: jobs run with `--ephemeral`, so start it again under a new job name.
 2. For views (never concept art, which is one-shot and unchecked): run `python3 tools/check_framing.py <base.png> <images...>` first; any `FRAMING`/`POSE` flag means regenerate (see `PROMPTING_GUIDE.md`). Then inspect every image yourself (Read the PNGs; verify size/mode with
    `python3 -c "from PIL import Image; ..."` or `identify`) against the review list
    in `PIPELINE_GUIDE.md`. Run `workflow.py check` where it applies.

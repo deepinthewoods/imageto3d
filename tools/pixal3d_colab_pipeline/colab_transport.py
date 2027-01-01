@@ -169,6 +169,28 @@ class Transport:
             raise TransportError(f'rclone config show {name} failed (exit {code}); is the remote configured?')
         return out[out.index(f'[{name}]'):].strip() + '\n'
 
+    def drive_creds_json(self):
+        """Extract `{client_id, client_secret, refresh_token}` from the local rclone remote config for pure-Python Drive v3 workers."""
+        import configparser  # noqa: PLC0415
+        text = self.rclone_conf()
+        cp = configparser.ConfigParser()
+        cp.read_string(text)
+        name = self.config.get('rclone_remote')
+        sec = cp[name] if name and name in cp else (cp[cp.sections()[0]] if cp.sections() else None)
+        if sec is None or 'token' not in sec:
+            return None
+        try:
+            tok = json.loads(sec['token'])
+        except ValueError:
+            return None
+        if not tok.get('refresh_token') or not sec.get('client_id') or not sec.get('client_secret'):
+            return None
+        return json.dumps({
+            'client_id': sec['client_id'],
+            'client_secret': sec['client_secret'],
+            'refresh_token': tok['refresh_token'],
+        })
+
     # ------------------------------------------------------------------ colab
     def _colab(self, args, timeout, data=None):
         code, out, err = run([self.colab_exe, *args], timeout, data)
@@ -176,10 +198,17 @@ class Transport:
 
     def colab_new(self, name, gpu, timeout=420):
         """('ok' | 'capacity' | 'limit' | 'error', text); `limit` = the account has too many runtimes (HTTP 412)."""
-        # `gpu` is a GPU type, or a CPU runtime: CPU (standard, 2 vCPU) / CPU-HM (`--high-mem`, 8 vCPU, 50 GB)
-        shape = {'CPU': [], 'CPU-HM': ['--high-mem']}.get(gpu)
+        # `gpu` is a GPU type (`L4`, `T4`, `T4-HM`, `A100`, ...), or a CPU runtime: CPU (standard, 2 vCPU) / CPU-HM (`--high-mem`, 8 vCPU, 50 GB)
+        if gpu == 'CPU':
+            shape = []
+        elif gpu == 'CPU-HM':
+            shape = ['--high-mem']
+        elif isinstance(gpu, str) and gpu.endswith('-HM'):
+            shape = ['--gpu', gpu[:-3], '--high-mem']
+        else:
+            shape = ['--gpu', gpu]
         try:
-            code, text = self._colab(['new', '-s', name, *(shape if shape is not None else ['--gpu', gpu])], timeout)
+            code, text = self._colab(['new', '-s', name, *shape], timeout)
         except TransportError as error:
             return 'error', str(error)
         low = text.lower()

@@ -36,7 +36,8 @@ cfg = json.loads(ctl.read_text()) if ctl.exists() else {}
 spec = importlib.util.spec_from_file_location('layer_mirror', opt('--mirror-py'))
 lm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lm)
-lod, side, snap, variant = opt('--lod'), opt('--side'), float(opt('--snap')), opt('--source-variant')
+lod, side, legs, arms, snap, variant = opt('--lod'), opt('--side'), opt('--legs'), opt('--arms'), float(opt('--snap')), opt('--source-variant')
+choice = lm.normalise(side, snap, legs=legs, arms=arms)
 runs = ctl.parent / 'mirror-runs'
 runs.write_text(str(int(runs.read_text()) + 1 if runs.exists() else 1))
 time.sleep(float(cfg.get('mirror_sleep', 0)))
@@ -44,16 +45,15 @@ if cfg.get('mirror') == 'fail':
     print(json.dumps({'status': 'failed', 'error': 'fake mirror failure'}))
     sys.exit(1)
 src = json.loads((root / ('current_' + lm.source_tag(lod, variant) + '.json')).read_text())
-fp = lm.fingerprint(src, side, snap)
-build_id = lm.tag(lod, side, variant) + '-' + fp[:12]
+fp = lm.fingerprint(src, choice)
+build_id = lm.tag(lod, choice, variant) + '-' + fp[:12]
 if not (root / build_id).exists():
     shutil.copytree(root / src['build_id'], root / build_id)
 slots = {k: v | {'glb': build_id + '/' + k + '.glb', 'json': build_id + '/' + k + '.json'} for k, v in src['slots'].items()}
-rec = src | {'build_id': build_id, 'fingerprint': fp, 'slots': slots,
-             'aligned_mirror': {'side': side, 'snap': lm.normalise(side, snap)['snap'], 'source_build_id': src['build_id'],
-                                'source_fingerprint': src['fingerprint'], 'source_tag': lm.source_tag(lod, variant)}}
+am = dict(choice) | {'source_build_id': src['build_id'], 'source_fingerprint': src['fingerprint'], 'source_tag': lm.source_tag(lod, variant)}
+rec = src | {'build_id': build_id, 'fingerprint': fp, 'slots': slots, 'aligned_mirror': am}
 (root / build_id / 'build.json').write_text(json.dumps(rec))
-(root / lm.pointer_name(lod, side, variant)).write_text(json.dumps(rec))
+(root / lm.pointer_name(lod, choice, variant)).write_text(json.dumps(rec))
 print(json.dumps({'status': 'ok', 'build_id': build_id}))
 '''
 
@@ -333,7 +333,41 @@ class AlignedMirrorTests(Phase3Case):
         lm = builds.lmir()
         self.assertEqual(lm.pointer_name('0p2', 'left'), 'current_0p2__mleft.json')
         self.assertEqual(lm.pointer_name('0p2', 'right', builds.HAND), 'current_0p2__hand__mright.json')
+        self.assertEqual(lm.pointer_name('0p2', {'legs': 'right', 'snap': 1.0}), 'current_0p2__mlr.json')
+        self.assertEqual(lm.pointer_name('0p2', {'arms': 'left', 'snap': 1.0}), 'current_0p2__mal.json')
+        self.assertEqual(lm.pointer_name('0p2', {'legs': 'right', 'arms': 'left', 'snap': 1.0}), 'current_0p2__mlr_mal.json')
         self.assertNotIn('tools/layers/layer_mirror.py', builds.lb().CODE_DEPS)                 # never part of a layer build's fingerprint
+
+    def test_partial_legs_and_arms_symmetry(self):
+        self.outfit()
+        # Legs-only right
+        status, body = self.mirror_post(side='none', legs='right', snap=1.5)
+        self.assertEqual(status, 200, body)
+        self.wait()
+        item = self.item()
+        rec = item['builds'][self.KEY]
+        self.assertTrue(rec['build_id'].startswith('0p2__mlr-'), rec['build_id'])
+        self.assertEqual(item['aligned_mirror']['human_male']['choice'], {'legs': 'right', 'snap': 1.5})
+        self.assertTrue(item['aligned_mirror']['human_male']['shown'])
+        # Legs right + Arms left
+        status, body = self.mirror_post(side='none', legs='right', arms='left', snap=1.0)
+        self.assertEqual(status, 200, body)
+        self.wait()
+        item = self.item()
+        rec = item['builds'][self.KEY]
+        self.assertTrue(rec['build_id'].startswith('0p2__mlr_mal-'), rec['build_id'])
+        self.assertEqual(item['aligned_mirror']['human_male']['choice'], {'legs': 'right', 'arms': 'left', 'snap': 1.0})
+        # Approve freezes the partial choice into ready.json
+        args, rev = self.aligned_args()
+        shown = {'human_male': {'legs': 'right', 'arms': 'left', 'snap': 1.0}, 'dwarf_male': None}
+        status, body = self.act('set:s', 'approve', rev=rev, args=args | {'mirror': shown})
+        self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
+        ready = json.loads((self.root / 'models/s/ready.json').read_text())
+        self.assertEqual(ready['races']['human_male']['mirror'], {'legs': 'right', 'arms': 'left', 'snap': 1.0, 'build_id': rec['build_id']})
+        # Validation rejects invalid partial combinations
+        self.assertIsNotNone(decisions.validate({'schema': 1, 'aligned_mirror': {'human_male': {'side': 'left', 'legs': 'right', 'snap': 1.0}}}))
+        self.assertIsNotNone(decisions.validate({'schema': 1, 'aligned_mirror': {'human_male': {'snap': 1.0}}}))
+        self.assertIsNone(decisions.validate({'schema': 1, 'aligned_mirror': {'human_male': {'arms': 'left', 'snap': 1.0}}}))
 
 
 if __name__ == '__main__':

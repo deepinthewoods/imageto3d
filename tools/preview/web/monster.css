@@ -57,5 +57,5 @@
 .q-monsters{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;font-size:.85rem;color:#c9d1dd;margin:.3rem 0}
 
 @media(max-width:900px){.mc-layout{flex-direction:column}.mc-details{flex:0 0 auto;max-height:45%;border-left:0;border-top:1px solid #374252}.mv-views{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.approve-slot{display:inline-flex;align-items:center;gap:.5rem}
+.approve-slot{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem;white-space:normal;flex:0 1 auto;min-width:0}
 .approve-slot:empty{display:none}

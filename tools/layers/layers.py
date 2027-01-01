@@ -231,15 +231,12 @@ def select_layer(m, slot, rings, body, gd, field_body=None, garment=None, reach_
     rv = rb[fbody.F[tri][np.arange(nV), np.argmax(w, axis=1)]]
     on = (np.abs(sv) < SEAM_SNAP_MM / 1000) if reach_mm is None else ((sv > -SEAM_SNAP_MM / 1000) & (sv < reach_mm / 1000))
     if HEM_SPLIT:
-        # a vertex of the layer's OWN garment on the slot's side of the seam is never ON it (2026-12-05, user report: a see-through gap all
-        # round the knee between a body armour's hem and the boot top, scale_mail_15 halfling_female). A hem / boot top / cuff that ends within
-        # SEAM_SNAP_MM of the ring made its vertices count as on the seam; the skin faces hanging from it across the ring then had only
-        # on-seam and outside corners and were DROPPED whole, and nothing moves a garment edge onto the ring: the layer ended at the hem
-        # with an end cap, short of the ring. Now those faces have a corner inside and are split at the ring like any other. Only the
-        # garment the layer keeps: skin that ends at garment another layer takes (open there) is still moved onto the ring.
+        # a vertex of the layer's OWN garment is never ON a skin seam (2026-12-05, scale_mail_15 halfling_female; extended 2026-12-12 to
+        # sv <= 0 as well, colonial_warm_outfit_07 dwarf_male: BODY_BAND width 1.0 placed its inner ring right on the sock top, snapping 3
+        # garment vertices 35-52 mm onto the ring and creating a deep crease). Skin faces crossing the seam are split on the edge instead.
         gv = np.zeros(nV, bool)
         gv[m.F[garm & keepG].ravel()] = True
-        on &= ~(gv & (sv > 0))
+        on &= ~gv
     MV, sc, snap_notes = m.V, sv, {}
     if cut_mm is not None:                                            # the strip stitch: the cut lies cut_mm inside the slot, its own snap
         MV, on, sc, slid, stay = _strip_snap(m, sv - cut_mm / 1000, garm)
@@ -316,7 +313,7 @@ def select_layer(m, slot, rings, body, gd, field_body=None, garment=None, reach_
     und = np.sort(d, 1)
     _, inv, cnt = np.unique(und[:, 0] * nVV + und[:, 1], return_inverse=True, return_counts=True)
     inc = cnt[inv]                                                    # faces on each halfedge's (undirected) edge: open = exactly one
-    seam, far, mixed = [], 0, 0
+    seam, rejected, far, mixed = [], [], 0, 0
     if cut_mm is None:
         cand_h = np.flatnonzero(~garm[src[hf]] & on_a[d[:, 0]] & on_a[d[:, 1]] & (inc == 1))
         band_extra = 0.
@@ -324,6 +321,23 @@ def select_layer(m, slot, rings, body, gd, field_body=None, garment=None, reach_
         act = np.r_[sc, np.zeros(nVV - nV)]                           # (0 on the cut; a garment vertex kept in place has its own small value)
         near = (act <= STRIP_SNAP_MAX_MM / 1000 + 1e-9) & (act >= (STRIP_MIN_MM - cut_mm) / 1000)
         cand_h = np.flatnonzero(near[d[:, 0]] & near[d[:, 1]] & (inc == 1))
+        # A garment-face border edge is only a skin seam if in the source mesh it actually bordered a skin face (e.g. a boot cuff ending near
+        # a bare knee/ankle); never stretch a fake skin transition strip across a trouser-to-trouser or boot-to-trouser cut (user 2026-12-20).
+        if len(cand_h) and garm[src[hf[cand_h]]].any():
+            sf = m.F[~garm]
+            if len(sf):
+                se = np.sort(np.concatenate([sf[:, [0, 1]], sf[:, [1, 2]], sf[:, [2, 0]]]), axis=1)
+                skin_e = set((se[:, 0].astype(np.int64) * nV + se[:, 1].astype(np.int64)).tolist())
+                keep_c = np.array([
+                    (not garm[src[hf[h]]]) or (
+                        d[h, 0] < nV and d[h, 1] < nV and
+                        (min(int(d[h, 0]), int(d[h, 1])) * nV + max(int(d[h, 0]), int(d[h, 1]))) in skin_e
+                    )
+                    for h in cand_h
+                ], bool)
+                cand_h = cand_h[keep_c]
+            else:
+                cand_h = cand_h[~garm[src[hf[cand_h]]]]
         band_extra = (cut_mm + STRIP_SNAP_MAX_MM) / 1000
     for h in cand_h:
         a_, b_ = int(d[h, 0]), int(d[h, 1])
@@ -343,8 +357,49 @@ def select_layer(m, slot, rings, body, gd, field_body=None, garment=None, reach_
                 ok = False
         if not ok:
             far += 1
+            rejected.append((a_, b_, k, int(hf[h])))
             continue
         seam.append((a_, b_, k, int(hf[h])))
+    # Coherently offset limb loop rescue (user 2026-12-19, e.g. african_ceremonial_17 human_female right ankle shifted 47 mm back):
+    # when part of a ring's seam passed and rejected edges are connected to it along the same loop, check them against the ring re-centred
+    # onto that connected loop's centroid so the back half of an offset ankle/wrist is not dropped.
+    if rejected:
+        for k in sorted({e[2] for e in rejected}):
+            acc_k = [e for e in seam if e[2] == k]
+            rej_k = [e for e in rejected if e[2] == k]
+            if not acc_k:
+                continue
+            adj = {}
+            for a_, b_, _, _ in acc_k + rej_k:
+                adj.setdefault(a_, set()).add(b_)
+                adj.setdefault(b_, set()).add(a_)
+            reach = set()
+            stack = [v for e in acc_k for v in (e[0], e[1])]
+            while stack:
+                u_ = stack.pop()
+                if u_ in reach:
+                    continue
+                reach.add(u_)
+                stack.extend(adj.get(u_, ()) - reach)
+            conn_rej = [e for e in rej_k if e[0] in reach or e[1] in reach]
+            if not conn_rej:
+                continue
+            R = rings[k]
+            c_loop = V[sorted(reach)].mean(0)
+            if float(np.linalg.norm(c_loop - R['c'])) > 2.5 * R['r'] + 0.06:
+                continue
+            P_off = R['P'] - R['c'] + c_loop
+            A, B = P_off, np.roll(P_off, -1, 0)
+            lim = SEAM_BAND * R['r'] + .03 + band_extra
+            for e in conn_rej:
+                ok = True
+                for v in (e[0], e[1]):
+                    t_ = np.clip(((V[v] - A) * (B - A)).sum(1) / np.maximum(((B - A) ** 2).sum(1), 1e-18), 0, 1)
+                    if np.linalg.norm(A + t_[:, None] * (B - A) - V[v], axis=1).min() > lim:
+                        ok = False
+                if ok:
+                    seam.append(e)
+                    far -= 1
     used = np.unique(F)
     idx = np.full(nVV, -1)
     idx[used] = np.arange(len(used))
@@ -373,6 +428,8 @@ def _arc_of(X, P):
 
 SEAM_ORDERED = False         # True: a vertex that would step back against its run merges into the previous one (made 23 cm moves where a
                              # skin tongue crosses the seam and its edge runs out and back); False: plain nearest ring vertex
+SEAM_RECENTRE_RATIO = 0.45   # if a wrapping (>210 deg) seam loop's centroid is offset > this * ring radius from the game ring, re-centre
+                             # onto R['c'] before mapping around the ring so an offset ankle/wrist does not collapse onto one side (user 2026-12-19)
 
 
 def _ordered(jr, K):
@@ -465,7 +522,30 @@ def snap_to_rings(lay, seam, rings, gd, body=None, hold=None):
             continue
         K = len(R['P'])
         verts = np.unique(np.array(hs).ravel())
-        s_all, cum, L = _arc_of(V0[verts], R['P'])
+        X_raw = V0[verts]
+        s_all, cum, L = _arc_of(X_raw, R['P'])
+        # Only re-centre onto R['c'] when raw snapping collapses a CLOSED, limb-sized wrapping (>210 deg) offset loop onto <= half the ring vertices
+        # (e.g. african_ceremonial_17 human_female right ankle: 3/6 -> 6/6) AND re-centring strictly increases distinct ring vertices hit.
+        if len(verts) >= 4 and len(hs) >= len(verts) and K >= 4 and R['r'] > 1e-6:
+            j_raw = np.round(np.interp(s_all % L, np.r_[cum, L], np.r_[np.arange(K), K])).astype(int) % K
+            n_raw = len(set(j_raw.tolist()))
+            if n_raw <= K // 2:
+                c_v = X_raw.mean(0)
+                off = float(np.linalg.norm(c_v - R['c']))
+                rad_v = float(np.linalg.norm(X_raw - c_v, axis=1).mean())
+                if off > SEAM_RECENTRE_RATIO * R['r'] and rad_v >= 0.45 * R['r']:
+                    Q = R['P'] - R['c']
+                    eigvecs = np.linalg.eigh(np.cov(Q.T))[1]
+                    e1, e2 = eigvecs[:, 1], eigvecs[:, 2]
+                    rel = X_raw - c_v
+                    ang = np.sort(np.arctan2(rel @ e2, rel @ e1))
+                    gaps = np.diff(np.r_[ang, ang[0] + 2 * np.pi])
+                    if float(gaps.max()) < np.radians(150.0):
+                        s_rec, cum_r, L_r = _arc_of(X_raw - c_v + R['c'], R['P'])
+                        j_rec = np.round(np.interp(s_rec % L_r, np.r_[cum_r, L_r], np.r_[np.arange(K), K])).astype(int) % K
+                        if len(set(j_rec.tolist())) > n_raw:
+                            s_all, cum, L = s_rec, cum_r, L_r
+                            nk['recentred_mm'] = round(off * 1000, 1)
         s_of = dict(zip(verts.tolist(), s_all.tolist()))
         nxt = {}
         prv = {}
@@ -495,9 +575,15 @@ def snap_to_rings(lay, seam, rings, gd, body=None, hold=None):
     disp[moved] = V[target[moved]] - V0[moved]
     E = np.unique(np.sort(np.concatenate([lay.F[:, [0, 1]], lay.F[:, [1, 2]], lay.F[:, [2, 0]]]), axis=1), axis=0)
     done = target >= 0
+    # kept garment vertices (not cut-crossing seam vertices) stay put: ROW_FRACS, FOLD_RELAX and FOLD_COLLAPSE must not drag or collapse
+    # a garment hem / sock top inward onto a skin ring (colonial_warm_outfit_07 dwarf_male: dragged a sock rim 45 mm inward, deep crease)
+    garm_v = np.zeros(nV, bool)
+    if len(lay.F):
+        garm_v[lay.F[lay.role != gd.SKIN].ravel()] = True
+    hold_follow = hold | (garm_v & ~done)
     spread = None
     if SEAM_SPREAD_MM > 0 and len(moved):
-        spread = _spread_move(V0, E, disp, done, hold)
+        spread = _spread_move(V0, E, disp, done, hold_follow)
     # next rows: existing vertices follow part of their moved neighbours' displacement
     for frac in (ROW_FRACS if spread is None else ()):
         acc = np.zeros_like(V0)
@@ -506,7 +592,7 @@ def snap_to_rings(lay, seam, rings, gd, body=None, hold=None):
             sel = done[x] & ~done[y]
             np.add.at(acc, y[sel], disp[x[sel]])
             np.add.at(cnt, y[sel], 1)
-        row = (cnt > 0) & ~done & ~hold
+        row = (cnt > 0) & ~done & ~hold_follow
         disp[row] = frac * acc[row] / cnt[row, None]
         done = done | row
     V[:nV] = V0 + disp
@@ -617,6 +703,7 @@ def snap_to_rings(lay, seam, rings, gd, body=None, hold=None):
         # ring edge itself, exactly the neighbour's (dropping it put the vertex in the middle of the open edge: a T-junction, pinhole cracks)
     fixed = np.zeros(len(V), bool)
     fixed[nV:] = True                                                 # ring vertices never move
+    fixed[:nV] |= hold_follow                                         # nor do held / garment vertices (never relaxed or collapsed onto the ring)
     fixed[list(fixed_line)] = True                                    # nor do vertices put on a ring line
     # folds: LIVE faces turned over against their parent; relax their free vertices towards their neighbours, keeping the best state
     folded_first = None
@@ -1006,7 +1093,14 @@ def add_end_caps(lay, U1, seam_keys, gd, necks=(), lip=None):
                         Uq = np.array(U[int(row[0]):int(row[0]) + nl])
                         U.extend(W @ Uq)
                     follow += [(int(ids[nl + i]), row.copy(), W[i].copy()) for i in range(len(W))]
-                    F += [(int(ids[t3[0]]), int(ids[t3[2]]), int(ids[t3[1]])) for t3 in T]
+                    mid_q = (Q + np.roll(Q, -1, 0)) / 2
+                    Pm_q = np.r_[Q, W @ Q]
+                    for t3 in T:
+                        F.append((int(ids[t3[0]]), int(ids[t3[2]]), int(ids[t3[1]])))
+                        on_q = [ii for ii in range(3) if t3[ii] < nl and t3[(ii + 1) % 3] == (t3[ii] + 1) % nl]
+                        jj = int(t3[on_q[0]]) if on_q else int(np.linalg.norm(mid_q - Pm_q[t3].mean(0), axis=1).argmin())
+                        role.append(gd.SKIN)
+                        part.append(lay.part[hr[jj] // 3])
                     nlid = len(T)
                 else:
                     cq = len(V)
@@ -1015,10 +1109,11 @@ def add_end_caps(lay, U1, seam_keys, gd, necks=(), lip=None):
                     if U is not None:
                         U.append(wq @ np.array(U[int(row[0]):int(row[0]) + nl]))
                     follow.append((cq, row.copy(), wq))
-                    F += [(int(row[(i + 1) % nl]), int(row[i]), cq) for i in range(nl)]
+                    for i in range(nl):
+                        F.append((int(row[(i + 1) % nl]), int(row[i]), cq))
+                        role.append(gd.SKIN)
+                        part.append(lay.part[hr[i] // 3])
                     nlid = nl
-                role += [gd.SKIN] * nlid
-                part += [lay.part[hr[0] // 3]] * nlid
                 prov += ['lip'] * (len(F) - nf)
                 notes['capped'] += 1
                 notes['lips'] = notes.get('lips', 0) + 1
@@ -2112,50 +2207,67 @@ def _tri_min_angle(A, B, C):
     return np.minimum(np.minimum(ang(A, B, C), ang(B, C, A)), ang(C, A, B))
 
 
-def _zipper(C, R, c, a, orient=1.):
-    """The strip of triangles between the polyline C (the layer's border, in the direction of its halfedges) and the polyline R (ring vertices, the
-    same way round): a list of ('c', i, j) = triangle (C[i + 1], C[i], R[j]) and ('r', i, j) = triangle (C[i], R[j], R[j + 1]), every step
-    advancing one side, chosen by dynamic programming so that the smallest corner angle of the strip is as large as possible (ties: the larger sum
-    of the triangles' smallest angles). A triangle facing the other way than the layer does (`c`, `a`: the ring's centre and axis; `orient` = +1
-    for a layer wound outwards from the axis, -1 inwards; its normal more than about 100 degrees off that radial direction at its centre) counts
-    as worse than any angle, so the strip does not fold over itself. First of all the strip has as few triangles under STRIP_MIN_ANGLE_DEG as it can
-    (a triangle facing the wrong way counts as a thousand of them): a thin triangle is only made where every way of joining the two polylines has
-    one. Returns (steps, the strip's smallest corner angle)."""
+def _zipper_dp(C, R, c, a, orient=1.):
+    """Dynamic programme for `_zipper`: chooses a monotonic strip of triangles between C[0..n] and R[0..k] minimizing
+    (back_facing_count, sum_cross_edge_len_sq, sum_area, -min_corner_angle).
+    Minimizing squared cross-edge length (with area and angle tie-breaks) connects each vertex to its geometrically corresponding
+    neighbour on the other loop and picks the shorter diagonal of every quad, instead of twisting across the limb to chase wider
+    triangle angles (colonial_warm_outfit_07 dwarf_male: old min-angle-only DP made 228 mm chords cutting across the knee).
+    Returns (steps, min_angle_deg, cost)."""
     n, k = len(C) - 1, len(R) - 1
 
-    def quality(A, B, D):
-        q = _tri_min_angle(A, B, D)
+    def stats(A, B, D):
         nn = np.cross(B - A, D - A)
+        area2 = np.linalg.norm(nn, axis=-1)
         x = (A + B + D) / 3 - c
         rad = x - (x @ a)[..., None] * a
-        back = orient * (nn * rad).sum(-1) < -0.2 * np.linalg.norm(nn, axis=-1) * np.linalg.norm(rad, axis=-1)
-        return np.where(back, q - 1000., q)
-    qc = quality(C[1:, None], C[:-1, None], R[None, :]) if n else np.zeros((0, k + 1))       # (n, k + 1): advance the border at ring j
-    qr = quality(C[:, None], R[None, :-1], R[None, 1:]) if k else np.zeros((n + 1, 0))       # (n + 1, k): advance the ring at border i
+        back = orient * (nn * rad).sum(-1) < -0.2 * area2 * np.linalg.norm(rad, axis=-1)
+        q = _tri_min_angle(A, B, D)
+        return back, area2 * 0.5, q
+    if n:
+        bc, ac, qc = stats(C[1:, None], C[:-1, None], R[None, :])       # (n, k + 1): advance the border at ring j
+        ec = ((C[1:, None] - R[None, :]) ** 2).sum(-1)                  # squared length of new cross-edge (C[i + 1], R[j])
+    else:
+        bc = ac = qc = ec = np.zeros((0, k + 1))
+    if k:
+        br, ar, qr = stats(C[:, None], R[None, :-1], R[None, 1:])       # (n + 1, k): advance the ring at border i
+        er = ((C[:, None] - R[None, 1:]) ** 2).sum(-1)                  # squared length of new cross-edge (C[i], R[j + 1])
+    else:
+        br = ar = qr = er = np.zeros((n + 1, 0))
     best = [[None] * (k + 1) for _ in range(n + 1)]
     back = [[None] * (k + 1) for _ in range(n + 1)]
-    best[0][0] = (0, 1e9, 0.)                                       # (- thin triangles, the smallest angle, the sum of the angles)
+    best[0][0] = (0, 0., 0., -1e9)                                      # (back-facing count, sum cross-edge^2, sum area, -min angle)
 
-    def more(b, q):
-        return (b[0] - (1000 if q < -500 else int(q < STRIP_MIN_ANGLE_DEG)), min(b[1], q), b[2] + q)
+    def more(b, is_back, esq, area, ang):
+        return (b[0] + int(is_back), b[1] + esq, b[2] + area, max(b[3], -ang))
     for i in range(n + 1):
         for j in range(k + 1):
             if i == 0 and j == 0:
                 continue
             opts = []
             if i > 0 and best[i - 1][j] is not None:
-                opts.append((more(best[i - 1][j], float(qc[i - 1, j])), ('c', i - 1, j)))
+                opts.append((more(best[i - 1][j], bool(bc[i - 1, j]), float(ec[i - 1, j]), float(ac[i - 1, j]), float(qc[i - 1, j])), ('c', i - 1, j)))
             if j > 0 and best[i][j - 1] is not None:
-                opts.append((more(best[i][j - 1], float(qr[i, j - 1])), ('r', i, j - 1)))
+                opts.append((more(best[i][j - 1], bool(br[i, j - 1]), float(er[i, j - 1]), float(ar[i, j - 1]), float(qr[i, j - 1])), ('r', i, j - 1)))
             if opts:
-                best[i][j], back[i][j] = max(opts, key=lambda o: o[0])
+                best[i][j], back[i][j] = min(opts, key=lambda o: o[0])
     out = []
     i, j = n, k
     while (i, j) != (0, 0):
         step = back[i][j]
         out.append(step)
         i, j = (step[1], step[2])
-    return out[::-1], float(best[n][k][1])
+    cost = best[n][k]
+    return out[::-1], float(-cost[3]), cost
+
+
+def _zipper(C, R, c, a, orient=1.):
+    """The strip of triangles between the polyline C (the layer's border, in the direction of its halfedges) and the polyline R (ring vertices, the
+    same way round): a list of ('c', i, j) = triangle (C[i + 1], C[i], R[j]) and ('r', i, j) = triangle (C[i], R[j], R[j + 1]), every step
+    advancing one side, chosen by dynamic programming (`_zipper_dp`) to avoid back-facing triangles and minimize total squared cross-edge length
+    (with surface area and smallest corner angle as tie-breaks). Returns (steps, the strip's smallest corner angle)."""
+    steps, q, _ = _zipper_dp(C, R, c, a, orient)
+    return steps, q
 
 
 def _strip_merge(lay, seam, gd):
@@ -2325,11 +2437,21 @@ def strip_to_rings(lay, seam, rings, gd, body=None):
                 continue
             step = 1 if turn >= 0 else -1
             if closed:
-                D = np.linalg.norm(V0[ch][:, None] - R['P'][None], axis=2)
-                i0, j0 = np.unravel_index(int(D.argmin()), D.shape)   # start where the border is nearest the ring
+                D = np.linalg.norm(VQ[ch][:, None] - R['P'][None], axis=2)
+                i0 = int(D.min(1).argmin())                            # fix the border vertex nearest the ring, then try every ring start j0
                 ch = np.r_[ch[i0:], ch[:i0]]
                 cs = np.r_[ch, ch[:1]]
-                rs = [(j0 + step * t) % K for t in range(K + 1)]
+                of = lay.F[[owner[int(v)] for v in cs[:-1]]]          # the layer's own faces along this border: which way they face
+                x = V0[of].mean(1) - R['c']
+                orient = 1. if (np.cross(V0[of[:, 1]] - V0[of[:, 0]], V0[of[:, 2]] - V0[of[:, 0]]) * (x - np.outer(x @ R['a'], R['a']))).sum() >= 0 else -1.
+                Cp = VQ[cs]
+                best_loop = None
+                for j0 in range(K):
+                    rs_try = [(j0 + step * t) % K for t in range(K + 1)]
+                    steps_try, q_try, cost_try = _zipper_dp(Cp, R['P'][rs_try], R['c'], R['a'], orient)
+                    if best_loop is None or cost_try < best_loop[0]:
+                        best_loop = (cost_try, rs_try, steps_try, q_try)
+                _, rs, steps, q = best_loop
             else:
                 cs = ch
                 pos = np.r_[s[0], s[0] + np.cumsum(ds)]               # unwrapped arc positions of the border's vertices
@@ -2340,11 +2462,11 @@ def strip_to_rings(lay, seam, rings, gd, body=None):
                 ca = np.array([x for x, _ in cand])
                 ia, ib = int(np.abs(ca - pos[0]).argmin()), int(np.abs(ca - pos[-1]).argmin())
                 rs = [cand[t][1] for t in range(ia, ib + step, step)] if (ib - ia) * step >= 0 else [cand[ia][1]]
-            Cp, Rp = VQ[cs], R['P'][rs]
-            of = lay.F[[owner[int(v)] for v in cs[:-1]]]              # the layer's own faces along this border: which way they face
-            x = V0[of].mean(1) - R['c']
-            orient = 1. if (np.cross(V0[of[:, 1]] - V0[of[:, 0]], V0[of[:, 2]] - V0[of[:, 0]]) * (x - np.outer(x @ R['a'], R['a']))).sum() >= 0 else -1.
-            steps, q = _zipper(Cp, Rp, R['c'], R['a'], orient)
+                Cp, Rp = VQ[cs], R['P'][rs]
+                of = lay.F[[owner[int(v)] for v in cs[:-1]]]          # the layer's own faces along this border: which way they face
+                x = V0[of].mean(1) - R['c']
+                orient = 1. if (np.cross(V0[of[:, 1]] - V0[of[:, 0]], V0[of[:, 2]] - V0[of[:, 0]]) * (x - np.outer(x @ R['a'], R['a']))).sum() >= 0 else -1.
+                steps, q = _zipper(Cp, Rp, R['c'], R['a'], orient)
             worst = q if worst is None else min(worst, q)
             for kind, i, j in steps:
                 if kind == 'c':
@@ -3132,6 +3254,9 @@ def slots(body, gd, tidy=True):
     # lower_arm.r/.l at the elbow join), like the bare feet are Barefoot at the ankle join
     for s in 'lr':
         S[f'hand.{s}'] = P(f'hand.{s}')
+    # the bare shins (user 2026-12-14, toggleable bare shins under donor knee-join shoes: shin only, no foot, contract 5)
+    for s in 'lr':
+        S[f'shin.{s}'] = P(f'leg_stretch.{s}')
     return {k: v for k, v in S.items() if v}
 
 
@@ -3319,10 +3444,12 @@ def join_garment(m, body, gd, join):
     left = ~below & (per_piece(in_l) >= JOIN_WHOLE * tot)
     on_foot_share = per_piece(on_foot) / max(foot_garm, 1e-18)
     fused = ~below & ~left & shod & (on_foot_share >= FOOT_FUSED)
-    right = below & shod & (on_foot_share >= FOOT_SEED)                # the footwear's seeds: the garment on the foot
+    right = below & shod & ((on_foot_share >= FOOT_SEED) | (per_piece(on_foot) >= JOIN_WHOLE * tot))   # footwear seeds (+ small disconnected straps wholly on foot.r)
     pl = np.maximum(lab, 0)
     side[garm & right[pl]] = 1
     side[garm & in_r & fused[pl]] = 1
+    fused_l = garm & in_l & fused[pl]                                  # the left half of a fused piece (trousers + boots in one colour) goes too
+    side[fused_l] = 2
     a, b = np.r_[pairs[:, 0], pairs[:, 1]], np.r_[pairs[:, 1], pairs[:, 0]]
     other = lab[a] != lab[b]
     a, b = a[other], b[other]                                         # garment faces of different pieces sharing an edge, both ways
@@ -3355,7 +3482,102 @@ def join_garment(m, body, gd, join):
         side[garm & trim[pl]] = 1
     notes.update({'shod': shod, 'right': int(right.sum()), 'below_not_footwear': int((below & ~right & ~trim).sum()), 'left_dropped': int(left.sum()), 'divided': int(fused.sum()), 'trim': int(trim.sum()),
                   'shoe_cm2': round(float(area[side == 1].sum()) * 1e4, 1), 'left_dropped_cm2': round(float(area[side == 2].sum()) * 1e4, 1)})
+    if fused_l.any():
+        notes['left_fused_dropped'] = int(fused_l.sum())
     return side, notes
+
+
+LEFT_HEM_MIN_DROP_MM = 15.0     # left hem must hang at least this much lower than right hem to trigger plane-slice
+LEFT_HEM_NEAR_SHOE_MM = 60.0    # only trigger when the left overhang reaches within this distance above the right shoe top
+LEFT_HEM_MAX_ABOVE_SHOE_MM = 80.0   # never slice higher than this above the right shoe top (protects knee-high diagonal coats/tunics)
+LEFT_HEM_SNAP_MM = 4.0          # cut_at_plane vertex snap for the left hem plane
+
+
+def left_hem_cut(m, side, arm_code, body, gd, join):
+    """Plane-slice asymmetric left-leg trouser/garment overhang (user 2026-12-17): because the left foot is a bare anchor in concept
+    generation, trousers on the left leg often hang lower than on the right leg (covering a bare ankle gap above sandals, or stabbing
+    down through the mirrored left boot via long low-poly triangles). For each kept garment role on the left lower leg that also sits
+    on the right leg and hangs at least LEFT_HEM_MIN_DROP_MM lower on the left while reaching near the right shoe top, slice those left
+    leg faces cleanly on the horizontal plane Z = z_cut (matching the right leg's hem Z for that role) with `cut_at_plane`, setting
+    the sub-faces below the plane to `side = 2`. Symmetric skirts/robes hanging equally on both legs stay untouched. Never mutates `m`
+    in place when nothing is cut. Returns (m_out, side_out, arm_code_out, cuts_dict)."""
+    pn = body.part_names
+    ids = lambda *names: [pn.index(n) for n in names if n in pn]      # noqa: E731
+    shoe_r = (side == 1)
+    if not shoe_r.any():
+        return m, side, arm_code, {}
+    in_r_leg = np.isin(m.part, ids('leg_stretch.r', 'foot.r'))
+    in_l_leg = np.isin(m.part, ids('leg_stretch.l', 'foot.l'))
+    garm = m.role != gd.SKIN
+    cand_l = garm & in_l_leg & (side == 0)
+    if not cand_l.any():
+        return m, side, arm_code, {}
+    shoe_z_top = float(np.percentile(m.V[np.unique(m.F[shoe_r]), 2], 98))
+    # Only measure the right hem height from pieces extending above the right lower leg (actual trousers/skirts),
+    # never from small disconnected scraps left on foot.r / lower leg_stretch.r (african_ceremonial_23 human_male)
+    lab0, _ = _role_pieces(m, gd)
+    n0 = int(lab0.max()) + 1 if garm.any() else 0
+    area0 = m.tri_area()
+    tot0 = np.maximum(np.bincount(lab0[garm], area0[garm], n0), 1e-18)
+    upper_piece = (np.bincount(lab0[garm & in_r_leg], area0[garm & in_r_leg], n0) / tot0) < JOIN_WHOLE
+    r_upper_mask = garm & in_r_leg & (side == 0) & upper_piece[np.maximum(lab0, 0)]
+    cuts = {}
+    out_m = m
+    out_side = side
+    out_arm = arm_code
+    for role in sorted(str(r) for r in np.unique(m.role[cand_l])):
+        garm = out_m.role != gd.SKIN
+        in_l_leg = np.isin(out_m.part, ids('leg_stretch.l', 'foot.l'))
+        on_l_side = np.isin(out_m.part, ids('thigh_stretch.l', 'leg_stretch.l', 'foot.l'))
+        th_r = np.isin(out_m.part, ids('thigh_stretch.r'))
+        rm = garm & (out_m.role == role)
+        l_low = rm & in_l_leg & (out_side == 0)
+        if not l_low.any():
+            continue
+        z_l_min = float(out_m.V[np.unique(out_m.F[l_low]), 2].min())
+        if z_l_min > shoe_z_top + LEFT_HEM_NEAR_SHOE_MM / 1000.0:
+            continue
+        r_low = rm & r_upper_mask
+        if r_low.any():
+            z_r_min = float(np.percentile(out_m.V[np.unique(out_m.F[r_low]), 2], 2))
+        elif (rm & th_r).any():
+            z_r_min = shoe_z_top
+        else:
+            continue
+        z_cut = min(z_r_min, shoe_z_top + LEFT_HEM_MAX_ABOVE_SHOE_MM / 1000.0)
+        if z_cut - z_l_min < LEFT_HEM_MIN_DROP_MM / 1000.0:
+            continue
+        sel = rm & on_l_side & (out_side == 0) & (out_m.V[out_m.F, 2].min(1) < z_cut - 1e-4)
+        if not sel.any():
+            continue
+        if out_side is side:
+            out_side = side.copy()
+        if out_arm is arm_code and arm_code is not None:
+            out_arm = arm_code.copy()
+        out_m, parent, sv, cn = cut_at_plane(
+            out_m, sel,
+            np.array([0.0, 0.0, z_cut], float),
+            np.array([0.0, 0.0, -1.0], float),
+            LEFT_HEM_SNAP_MM / 1000.0, ELBOW_CUT_SNAP_FRAC, ELBOW_CUT_SNAP_MAX_MM / 1000.0,
+        )
+        out_side = out_side[parent]
+        r_upper_mask = r_upper_mask[parent]
+        sel = sel[parent]
+        if out_arm is not None:
+            out_arm = out_arm[parent]
+        below = sel & (sv[out_m.F].sum(1) > 0)
+        out_side[below] = 2
+        if join == 'ankle' and 'leg_stretch.l' in pn:
+            # `outfit_above_ankle` owns the shin down to the ankle ring: turn the trimmed left-shin overhang into skin
+            # so `select_layer` bridges cleanly down to the left ankle ring instead of leaving an open gap above a sandal
+            shin_below = below & (out_m.part == pn.index('leg_stretch.l'))
+            if shin_below.any():
+                out_m.role = out_m.role.copy()
+                out_m.role[shin_below] = gd.SKIN
+                out_side[shin_below] = -1
+        cuts[role] = {'z_cut': round(z_cut, 4), 'z_l_min': round(z_l_min, 4), 'z_r_min': round(z_r_min, 4),
+                      'dropped': int(below.sum()), 'faces_split': int(cn['faces_split'])}
+    return out_m, out_side, out_arm, cuts
 
 
 def shoe_evidence(m, body, gd):
@@ -3364,7 +3586,9 @@ def shoe_evidence(m, body, gd):
       foot_garment   share of the foot's surface that is garment
       foot_roles     {role: share of the foot's garment}
       shin           SHOE_SLICES slices from the ankle up to the knee: {'skin': share, 'roles': {role: share}} (None for an empty slice)
-      thigh          the same for the band just above the knee (THIGH_BAND of the shin's length)"""
+      thigh          the same for the band just above the knee (THIGH_BAND of the shin's length)
+      shoe_height    95th-percentile height of the knee-join footwear (`join_garment(..., 'knee')`, all connected footwear pieces: shoe,
+                     boot shaft, knee-high socks/puttees/cuffs, never trousers above the knee) along the ankle-to-knee axis (0 = ankle, 1 = knee)"""
     pn = body.part_names
     names = ('thigh_stretch.r', 'leg_stretch.r', 'foot.r')
     if not all(n in pn for n in names):
@@ -3380,7 +3604,8 @@ def shoe_evidence(m, body, gd):
     if L < 1e-6:
         return None
     area = m.tri_area()
-    t = (m.V[m.F].mean(1) - ankle) @ ((knee - ankle) / L) / L          # 0 at the ankle, 1 at the knee
+    axis = (knee - ankle) / L
+    t = (m.V[m.F].mean(1) - ankle) @ axis / L                          # 0 at the ankle, 1 at the knee
     garm = m.role != gd.SKIN
 
     def shares(sel):
@@ -3395,21 +3620,37 @@ def shoe_evidence(m, body, gd):
     shin = m.part == lg
     edges = np.linspace(0., 1., SHOE_SLICES + 1)
     tc = np.clip(t, 0., 1. - 1e-9)                                     # a shin face past either joint counts in the end slice
+    side, jnotes = join_garment(m, body, gd, 'knee')
+    shoe_f = side == 1
+    if shoe_f.any():
+        tv = (m.V[np.unique(m.F[shoe_f])] - ankle) @ axis / L
+        shoe_height = round(float(np.percentile(tv, 95)), 3)
+        shoe_max_height = round(float(tv.max()), 3)
+        shoe_height_mm = round(shoe_height * L * 1000, 1)
+        footwear_roles = sorted(str(r) for r in np.unique(m.role[shoe_f]))
+    else:
+        shoe_height = shoe_max_height = shoe_height_mm = 0.0
+        footwear_roles = []
     return {'foot_garment': round(fg / fa, 3) if fa > 0 else 0.,
             'foot_roles': {str(r): round(float(area[foot & (m.role == r)].sum()) / max(fg, 1e-18), 3) for r in np.unique(m.role[foot & garm])},
             'shin': [shares(shin & (tc >= edges[i]) & (tc < edges[i + 1])) for i in range(SHOE_SLICES)],
             'thigh': shares((m.part == th) & (t < 1. + THIGH_BAND)),
-            'shin_mm': round(L * 1000, 1)}
+            'shin_mm': round(L * 1000, 1),
+            'shoe_height': shoe_height,
+            'shoe_max_height': shoe_max_height,
+            'shoe_height_mm': shoe_height_mm,
+            'shoe_fused': bool(jnotes.get('divided')),
+            'footwear_roles': footwear_roles}
 
 
 def pick_shoes(ev):
     """The default shoe choice of an outfit unit from `shoe_evidence` (the user can change it in the Aligned tab): {'join': 'knee' | 'ankle',
-    'barefoot': bool, 'reason': text (the UI's tooltip), 'shaft': share of the shin the shoe's colour covers from the ankle up}.
+    'barefoot': bool, 'reason': text (the UI's tooltip), 'shaft': share of the shin the footwear reaches from the ankle up}.
       * barefoot when the right foot carries (almost) no garment (FOOT_SHOD); the join is then the ankle;
-      * otherwise the ankle, so that trousers, leggings and hems on the shin stay with the outfit;
-      * the knee when the footwear is a boot: its colour runs up the shin from the ankle for at least SHAFT_MIN of it and has a real top (skin
-        or another colour above it) below the knee, or reaches the knee with something else just above the knee. A shoe colour that simply
-        runs on above the knee is leggings or a one-piece, not a boot: ankle.
+      * when `shoe_height` is measured (from `join_garment(..., 'knee')`, covering the shoe plus any connected boot shaft / knee socks /
+        puttees below the knee, never trousers running above it): knee when footwear reaches at least SHAFT_MIN of the shin above the ankle
+        (unless it is fused with matching garment continuing above the knee, i.e. footed leggings / one-piece -> ankle), else ankle;
+      * fallback without `shoe_height` (older evidence dicts / synthetic slice tests): slice-by-slice check of the foot's main colour.
     None when there is no evidence (no right lower leg)."""
     if not ev:
         return None
@@ -3418,6 +3659,19 @@ def pick_shoes(ev):
         return {'join': 'ankle', 'barefoot': True, 'shaft': 0.,
                 'reason': f"barefoot: only {pct(ev['foot_garment'])} of the right foot is garment (less than {pct(FOOT_SHOD)})"}
     shoe = max(ev['foot_roles'], key=lambda r: (ev['foot_roles'][r], r))
+    if ev.get('shoe_height') is not None:
+        h = float(ev['shoe_height'])
+        out = {'barefoot': False, 'shaft': round(max(0., h), 2), 'shoe_role': shoe, 'shoe_height': round(h, 3)}
+        mm = ev.get('shoe_height_mm')
+        mm_txt = f' ({round(mm)} mm above the ankle)' if mm is not None else ''
+        if ev.get('shoe_fused'):
+            thigh = ev.get('thigh')
+            if thigh and thigh['roles'].get(shoe, 0.) >= SHAFT_SHARE:
+                return out | {'join': 'ankle', 'reason': f"the shoe's colour ({shoe}) runs on above the knee (leggings or a one-piece, no boot top): cut at the ankle"}
+        if h >= SHAFT_MIN:
+            roles_txt = '/'.join(ev.get('footwear_roles') or [shoe])
+            return out | {'join': 'knee', 'reason': f"tall footwear ({roles_txt}): reaches {pct(h)} of the way up the shin{mm_txt} (knee join needs {pct(SHAFT_MIN)})"}
+        return out | {'join': 'ankle', 'reason': f"low shoe ({shoe}): ends {pct(max(0., h))} of the way up the shin{mm_txt} (knee join needs {pct(SHAFT_MIN)})"}
     n = 0
     for sl in ev['shin']:
         if not sl or sl['roles'].get(shoe, 0.) < SHAFT_SHARE:
@@ -4458,7 +4712,7 @@ def _slot_metrics(lay, notes):
             **({'stitch': notes['stitch']} if notes.get('stitch') else {}),
             **({'under': notes['under']} if notes.get('under') else {}),
             **({'inside_shoulders': notes.get('inside_shoulders'), 'shoulders': notes['shoulders']} if notes.get('shoulders') else {}),
-            **{k: notes[k] for k in ('glove_size', 'boot_top', 'knee_cop') if isinstance(notes.get(k), dict)}}
+            **{k: notes[k] for k in ('glove_size', 'hand_shape', 'boot_top', 'boot_top_fit', 'knee_cop', 'shoe_fit', 'shoe_height', 'toe_point', 'sole_level', 'shoe_pitch') if isinstance(notes.get(k), dict)}}
 
 
 def bare_layers(race, out_dir):
@@ -4681,8 +4935,8 @@ def module_layers(mod, lod, out_dir, mirror=None, arm_align=None, stitch=None):
         raise ValueError(f'unknown module {module!r} ({mod})')
     if mirror and module != 'outfit':
         raise ValueError(f'mirror is for outfit modules only, not {module!r}')
-    if arm_align is not None and (arm_align not in ARM_ALIGN or module != 'outfit' or mirror):
-        raise ValueError(f'arm_align {arm_align!r} is for unmirrored outfit modules only (one of {ARM_ALIGN})')
+    if arm_align is not None and (arm_align not in ARM_ALIGN or module != 'outfit'):
+        raise ValueError(f'arm_align {arm_align!r} is for outfit modules only (one of {ARM_ALIGN})')
     pack = None                                                        # a stitch PACK: only the limb pieces, once per method of the tuple
     _PACK_MEMO[0] = None
     if isinstance(stitch, (tuple, list)):
@@ -4948,10 +5202,14 @@ def module_layers(mod, lod, out_dir, mirror=None, arm_align=None, stitch=None):
                     # layer as before). The shoes below stay the unmirrored right leg's (user 2026-11-29)
                     side_o, info['shoes'][f'{join}_mirrored'] = join_garment(mo, body, gd, join)
                     one(ABOVE[join], mo, {'join': join}, (side_o == 0) & ~hand_garment if hands else side_o == 0, hands=hands)
-                elif arms:
-                    one(ABOVE[join], m, {'join': join}, (side == 0) & (arm_code == 0), parts=body_parts[ABOVE[join]], seam=seam)
                 else:
-                    one(ABOVE[join], m, {'join': join}, side == 0)
+                    m_ab, side_ab, arm_ab, hem_cuts = left_hem_cut(m, side, arm_code, body, gd, join)
+                    if hem_cuts:
+                        info['shoes'][f'{join}_left_hem'] = hem_cuts
+                    if arms:
+                        one(ABOVE[join], m_ab, {'join': join}, (side_ab == 0) & (arm_ab == 0), parts=body_parts[ABOVE[join]], seam=seam)
+                    else:
+                        one(ABOVE[join], m_ab, {'join': join}, side_ab == 0)
                 shoes(join, side)
         if arms:
             # the generated arm ends (user 2026-12-03): each side from its own side, each slot on its own (optional; a long sleeve can leave a

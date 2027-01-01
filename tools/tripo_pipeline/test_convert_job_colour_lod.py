@@ -18,7 +18,7 @@ import convert_job  # noqa: E402
 import lod_levels  # noqa: E402
 from test_convert_job_colab import Base  # noqa: E402
 
-ALL = ['0p4c']            # user decision 2026-12-06: default config.json colour_lod.levels = 0.4% smooth+cleanup only; others on demand
+ALL = ['0p4c', '0p2c']  # user decision 2026-12-16: default smooth+cleanup levels include 0.4% and fine-detail 0.2%; others on demand
 
 
 def write_levels(out, levels):

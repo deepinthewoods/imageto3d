@@ -290,6 +290,27 @@ class ManagerTest(unittest.TestCase):
         self.assertIn('queue/pending/_PAUSE', self.fake.files)
         self.assertFalse([c for c in self.fake.calls if c.startswith('new:')])
 
+    def test_pause_conversions_allows_reductions_while_pause_all_blocks(self):
+        batch = self.root / '.codex_jobs' / '_batch'
+        batch.mkdir(parents=True, exist_ok=True)
+        # Mode pause-conversions with supervisor's mirrored PAUSE: 3D conversions stay paused (cm.gate), reductions run!
+        (batch / 'supervisor_mode.json').write_text(json.dumps({'mode': 'pause-conversions'}), encoding='utf-8')
+        pause_bytes = (json.dumps({'reason': 'manual pause-conversions', 'scope': ['conversions']}) + '\n').encode('utf-8')
+        (batch / 'PAUSE').write_bytes(pause_bytes)
+        (batch / 'supervisor_pause.json').write_text(json.dumps({
+            'reason': 'manual pause-conversions', 'scope': ['conversions'],
+            'mirror': hashlib.sha256(pause_bytes).hexdigest(),
+        }), encoding='utf-8')
+        self.assertIsNotNone(rm.cm().gate(self.root))
+        self.assertIsNone(self.manager.gate())
+        # Mode pause ("Pause all") blocks reductions too.
+        (batch / 'supervisor_mode.json').write_text(json.dumps({'mode': 'pause'}), encoding='utf-8')
+        self.assertIsNotNone(self.manager.gate())
+        # Independent manual PAUSE file (not mirrored) blocks reductions even in pause-conversions.
+        (batch / 'supervisor_mode.json').write_text(json.dumps({'mode': 'pause-conversions'}), encoding='utf-8')
+        (batch / 'PAUSE').write_text(json.dumps({'reason': 'maintenance', 'scope': ['conversions']}), encoding='utf-8')
+        self.assertIn('maintenance', self.manager.gate() or '')
+
     def test_idle_runtime_is_stopped_and_cap_and_balance_are_respected(self):
         self.fake.sessions.append('r3dc-1')
         self.fake.beat('r3dc-1', 'idle', since='2026-11-27T10:00:00Z', at='2026-11-27T10:10:00Z',
@@ -482,7 +503,7 @@ class BatchTest(unittest.TestCase):
         rb.submit(self.out, spec(), self.root)
         self.extra_module('body_armor')
         self.manager.tick()
-        self.assertEqual(self.new_runtimes(), ['new:r3dc-2:CPU-HM'])               # 2 modules > 1 slot: below the batch size, but one runs
+        self.assertEqual(self.new_runtimes(), ['new:r3dc-2:L4'])                   # 2 modules > 1 slot (CPU-HM at cap 1 -> simultaneous L4)
         self.assertFalse(self.status()['batch']['waiting'])
         self.assertFalse([e for e in self.manager.events if e['event'] == 'WAIT'])
 
@@ -605,9 +626,9 @@ class RunnerTest(unittest.TestCase):
         self.assertIn('colour_lod_s', steps['timings'])
 
     def test_a_spec_of_older_code_follows_the_snapshot_config(self):
-        code, steps = self.run_job()                        # no `colour_lod` in the spec: config.json of the snapshot (on, 0p4c)
+        code, steps = self.run_job()                        # no `colour_lod` in the spec: config.json of the snapshot (on, 0p4c and 0p2c)
         self.assertEqual(code, 0)
-        self.assertEqual(self.calls[1][3], ['0p4c'])
+        self.assertEqual(self.calls[1][3], ['0p4c', '0p2c'])
 
     def test_switched_off_and_a_failure_never_fail_the_job(self):
         code, steps = self.run_job({'enabled': False, 'levels': ['0p4c']})
@@ -777,6 +798,132 @@ class WorkerTest(unittest.TestCase):
             finally:
                 if proc.poll() is None:
                     proc.kill()
+
+
+class RuntimeFallbackTest(unittest.TestCase):
+    """Automatic CPU-HM -> CPU fallback when CPU-HM hits capacity or repeated early deaths."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root, self.out = make_root(self.tmp.name)
+        settings = self.root / '.codex_jobs' / '_app' / 'settings.json'
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({'colab_downloads': True, 'reduce_location': 'colab_cpu', 'colab_cpu_min_batch': 1}), encoding='utf-8')
+        self.now = [1_798_000_000.0]
+        self.fake = ReduceFake()
+        self.manager = rm.ReduceManager(self.root, config(start_parallel=1), self.fake, threads=False, clock=lambda: self.now[0])
+        patcher = mock.patch('builtins.print')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_capacity_on_high_mem_falls_back_to_standard_cpu_immediately(self):
+        rb.submit(self.out, spec(), self.root)
+        orig_new = self.fake.colab_new
+
+        def new_with_hm_capacity(name, gpu, timeout=420):
+            if gpu == 'CPU-HM':
+                self.fake.calls.append(f'new:{name}:{gpu}')
+                return 'capacity', 'Service Unavailable'
+            return orig_new(name, gpu, timeout)
+
+        self.fake.colab_new = new_with_hm_capacity
+        self.manager.tick()
+        self.assertEqual([c for c in self.fake.calls if c.startswith('new:')], ['new:r3dc-1:CPU-HM'])
+        self.assertEqual(self.manager.pick_runtime(self.now[0]), 'CPU')
+        self.assertLessEqual(self.manager.backoff_until, self.now[0])       # fallback is NOT globally blocked
+        self.manager.tick()
+        self.assertEqual([c for c in self.fake.calls if c.startswith('new:')], ['new:r3dc-1:CPU-HM', 'new:r3dc-1:CPU'])
+        self.assertEqual(self.manager.instances['r3dc-1']['runtime'], 'CPU')
+        self.manager.tick()                                                 # next tick observes the live session in status['instances']
+        status = json.loads((self.root / '.codex_jobs' / '_batch' / rm.STATUS).read_text(encoding='utf-8'))
+        self.assertEqual((status['runtime'], status['cu_per_hour']), ('CPU', 0.08))
+        self.assertIn('CPU-HM', status['runtime_backoff'])
+        self.assertEqual(status['instances'][0]['gpu'], 'CPU')
+        # Once CPU-HM backoff expires, primary runtime is preferred again.
+        self.now[0] += 700
+        self.assertEqual(self.manager.pick_runtime(self.now[0]), 'CPU-HM')
+
+    def test_repeated_early_deaths_on_high_mem_fall_back_to_standard_cpu(self):
+        rid = rb.submit(self.out, spec(), self.root)
+        # 1st early death on CPU-HM backs off CPU-HM (120s) and immediately launches fallback CPU on the same tick.
+        self.manager.tick()
+        self.assertEqual(self.manager.instances['r3dc-1']['runtime'], 'CPU-HM')
+        self.fake.claim(rid, 'r3dc-1')
+        self.now[0] += 40
+        self.fake.sessions.remove('r3dc-1')
+        self.manager.tick()
+        self.assertEqual(self.manager.pick_runtime(self.now[0]), 'CPU')
+        self.assertAlmostEqual(self.manager.runtime_backoff['CPU-HM'], self.now[0] + 120, delta=2)
+        fb_name = next(iter(self.manager.instances))
+        self.assertEqual(self.manager.instances[fb_name]['runtime'], 'CPU')
+        # Stop the fallback cleanly, advance past CPU-HM's 120s backoff, and let the next tick retry CPU-HM.
+        self.fake.sessions.remove(fb_name)
+        self.manager.instances.pop(fb_name, None)
+        self.now[0] += 130
+        self.assertEqual(self.manager.pick_runtime(self.now[0]), 'CPU-HM')
+        self.manager.tick()
+        hm2 = next(n for n, info in self.manager.instances.items() if info['runtime'] == 'CPU-HM')
+        self.fake.claim(rid, hm2)
+        self.now[0] += 40
+        self.fake.sessions.remove(hm2)
+        self.manager.tick()
+        self.assertEqual(self.manager.pick_runtime(self.now[0]), 'CPU')
+        self.assertAlmostEqual(self.manager.runtime_backoff['CPU-HM'], self.now[0] + 1800, delta=2)
+        fb2 = next(n for n, info in self.manager.instances.items() if info['runtime'] == 'CPU')
+        # Surviving past early_gone_s resets early_deaths.
+        self.now[0] += 200
+        self.manager.tick()
+        self.assertIn(fb2, self.manager.instances)
+        self.assertEqual(self.manager.early_deaths, 0)
+
+    def test_both_runtimes_at_capacity_backs_off_globally(self):
+        rb.submit(self.out, spec(), self.root)
+        self.fake.colab_new = lambda name, gpu, timeout=420: (self.fake.calls.append(f'new:{name}:{gpu}') or ('capacity', 'Service Unavailable'))
+        self.manager.tick()
+        self.manager.tick()
+        self.manager.tick()
+        self.assertEqual([c for c in self.fake.calls if c.startswith('new:')],
+                         ['new:r3dc-1:CPU-HM', 'new:r3dc-1:CPU', 'new:r3dc-1:L4'])
+        self.assertIsNone(self.manager.pick_runtime(self.now[0]))
+        self.assertGreater(self.manager.backoff_until, self.now[0])
+
+    def test_simultaneous_cpu_hm_and_l4_scaling_and_keepalive(self):
+        self.manager = rm.ReduceManager(self.root, config(start_parallel=2, upload_parallel=6), self.fake, threads=False,
+                                        clock=lambda: self.now[0])
+        rb.submit(self.out, spec(), self.root)
+        for idx in range(5):
+            extra = self.root / 'models' / SET / JOB / RACE / f'mod_{idx}'
+            extra.mkdir(parents=True)
+            (extra / 'source.glb').write_bytes(b'glTF' + os.urandom(100))
+            rb.submit(extra, spec(), self.root)
+        self.manager.tick()
+        self.assertEqual([c for c in self.fake.calls if c.startswith('new:')], ['new:r3dc-1:CPU-HM', 'new:r3dc-2:L4'])
+        self.assertEqual([s for s, _ in self.fake.execs], ['r3dc-2'])
+        self.now[0] += 250
+        self.manager.tick()
+        self.assertEqual(self.fake.pings, [['r3dc-2']])
+        status = json.loads((self.root / '.codex_jobs' / '_batch' / rm.STATUS).read_text(encoding='utf-8'))
+        by_name = {i['name']: (i['gpu'], i['kind']) for i in status['instances']}
+        self.assertEqual(by_name, {'r3dc-1': ('CPU-HM', 'cpu'), 'r3dc-2': ('L4', 'gpu')})
+        # Early death on L4 backs off L4 only, never CPU-HM.
+        self.manager.instances['r3dc-2']['started_at'] = self.now[0] - 40
+        self.fake.sessions.remove('r3dc-2')
+        self.manager.tick()
+        self.assertGreater(self.manager.runtime_backoff.get('L4', 0), self.now[0])
+        self.assertLessEqual(self.manager.runtime_backoff.get('CPU-HM', 0), self.now[0])
+        self.assertLessEqual(self.manager.backoff_until, self.now[0])
+
+    def test_launch_script_uses_drive_creds_without_rclone_conf(self):
+        self.fake.drive_creds_json = lambda: json.dumps({'client_id': 'cid', 'client_secret': 'csec', 'refresh_token': 'rtok'})
+        script = self.manager.launch_script('r3dc-1')
+        self.assertIn('/content/r3d/drive_creds.json', script)
+        self.assertIn('/content/r3d/gdrive_io.py', script)
+        self.assertNotIn('/root/.config/rclone/rclone.conf', script)
+        cfg = self.manager.worker_config('r3dc-1', drive_creds=True)
+        self.assertEqual(cfg['drive_creds'], '/content/r3d/drive_creds.json')
 
 
 if __name__ == '__main__':

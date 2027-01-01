@@ -39,12 +39,19 @@ _THREAD: threading.Thread | None = None
 
 
 def _key(module: Path, lod: str, variant: str | None, choice: dict, source_build_id: str | None) -> tuple:
-    return (str(Path(module).resolve()), str(lod), variant or '', choice['side'], float(choice['snap']), str(source_build_id), builds.lmir().code_hash())
+    return (str(Path(module).resolve()), str(lod), variant or '', choice.get('side') or '', choice.get('legs') or '',
+            choice.get('arms') or '', float(choice['snap']), str(source_build_id), builds.lmir().code_hash())
 
 
 def default_argv(module: Path, lod: str, variant: str | None, choice: dict) -> list[str]:
-    argv = [sys.executable, str(builds.LAYER_MIRROR_PY), str(Path(module) / 'layers'), '--lod', str(lod), '--side', choice['side'],
-            '--snap', f"{choice['snap']:.1f}"]
+    argv = [sys.executable, str(builds.LAYER_MIRROR_PY), str(Path(module) / 'layers'), '--lod', str(lod), '--snap', f"{choice['snap']:.1f}"]
+    if choice.get('side'):
+        argv += ['--side', choice['side']]
+    else:
+        if choice.get('legs'):
+            argv += ['--legs', choice['legs']]
+        if choice.get('arms'):
+            argv += ['--arms', choice['arms']]
     return argv + (['--source-variant', variant] if variant else [])
 
 
@@ -53,6 +60,27 @@ def state(module: Path, lod: str, variant: str | None, choice: dict, source_buil
     with _LOCK:
         job = _JOBS.get(_key(module, lod, variant, choice, source_build_id))
         return {k: job.get(k) for k in ('status', 'error', 'time')} if job and job['status'] != 'done' else None
+
+
+def open_sets(root: Path) -> dict[str, tuple[int, int]]:
+    """{set_name: (running, queued)} for open mirror jobs of `root` (display badge only)."""
+    target = Path(root).resolve()
+    out: dict[str, list[int]] = {}
+    with _LOCK:
+        for job in _JOBS.values():
+            st = job.get('status')
+            if st not in ('queued', 'building'):
+                continue
+            try:
+                if Path(job['root']).resolve() != target:
+                    continue
+                rel = Path(job['module']).resolve().relative_to(target / 'models')
+                sname = rel.parts[0]
+            except (KeyError, ValueError, IndexError, OSError):
+                continue
+            cnt = out.setdefault(sname, [0, 0])
+            cnt[0 if st == 'building' else 1] += 1
+    return {k: (v[0], v[1]) for k, v in out.items()}
 
 
 def request(root: Path, module: Path, lod: str, variant: str | None, choice: dict, source_build_id: str | None, retry: bool = False) -> str:

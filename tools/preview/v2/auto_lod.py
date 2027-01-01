@@ -184,13 +184,21 @@ def decide(manifest: dict | None, colour_rec: dict | None, ev4: dict | None,
     # User decision 2026-12-06: smooth attr-QEM + Stage-2 cleanup at 0.4% (0p4c) and 0.2% (0p2c) is the
     # standard pipeline, with 0.4% (0p4c) as the default (and 0p2c selectable). When colour_lods.json was
     # built with smooth attr_qem + stage2_cleanup and 0p4c is present, always default to 0p4c.
+    # User decision 2026-12-16: always prefer colour-guided C levels (`0p4c` default, `0p2c` when fine yellow
+    # detail requires it) over non-C levels whenever C levels are present.
     c_params = (colour_rec or {}).get('params') if isinstance(colour_rec, dict) else None
-    if isinstance(c_params, dict) and c_params.get('simplify_mode') == 'attr_qem' and c_params.get('stage2_cleanup'):
-        if isinstance(col_lvs, dict) and isinstance(col_lvs.get('0p4c'), dict) and (not avail_set or '0p4c' in avail_set):
-            wt4c_s = _wear_tris(col_lvs.get('0p4c'))
-            wt_txt = f' · {wt4c_s:,} wear tris' if wt4c_s is not None else ''
-            return {'lod': '0p4c', 'reason': f'0.4C{wt_txt} (smooth attr-QEM + cleanup default)',
-                    'metrics': {'wt4c': wt4c_s, 'smooth_cleanup': True}, 'auto': True}
+    if isinstance(col_lvs, dict) and isinstance(col_lvs.get('0p4c'), dict) and (not avail_set or '0p4c' in avail_set):
+        wt4c_s = _wear_tris(col_lvs.get('0p4c'))
+        wt_txt = f' · {wt4c_s:,} wear tris' if wt4c_s is not None else ''
+        smooth = isinstance(c_params, dict) and c_params.get('simplify_mode') == 'attr_qem' and c_params.get('stage2_cleanup')
+        tag = 'smooth attr-QEM + cleanup default' if smooth else 'colour-guided C default'
+        return {'lod': '0p4c', 'reason': f'0.4C{wt_txt} ({tag})',
+                'metrics': {'wt4c': wt4c_s, 'smooth_cleanup': bool(smooth)}, 'auto': True}
+    if isinstance(col_lvs, dict) and isinstance(col_lvs.get('0p2c'), dict) and (not avail_set or '0p2c' in avail_set):
+        wt2c_s = _wear_tris(col_lvs.get('0p2c'))
+        wt_txt = f' · {wt2c_s:,} wear tris' if wt2c_s is not None else ''
+        return {'lod': '0p2c', 'reason': f'0.2C{wt_txt} (colour-guided C default)',
+                'metrics': {'wt2c': wt2c_s}, 'auto': True}
     if not isinstance(std_lvs, dict) or not std_lvs or ev4 is None:
         fb = DEFAULT_LOD if (not avail_set or DEFAULT_LOD in avail_set) else next(iter(available or [DEFAULT_LOD]))
         return {'lod': fb, 'reason': 'default fallback (no colour evidence / reduction metrics)', 'metrics': {}, 'auto': False}

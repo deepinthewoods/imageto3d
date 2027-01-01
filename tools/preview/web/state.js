@@ -3,9 +3,9 @@
 // poll that lands mid-action does not flash the card back.
 import { api } from './api.js';
 
-export const TAB_KEYS = ['concepts', 'provisional', 'approved', '3d', 'aligned', 'completed', 'review', 'archive', 'trash'];
+export const TAB_KEYS = ['concepts', 'provisional', 'approved', '3d', 'aligned', 'completed', 'experiment_a', 'review', 'archive', 'trash'];
 const POLL_MS = 10000;
-const OPTIMISTIC_TTL_MS = 30000; // a stuck edit never hides a card for longer than this
+const OPTIMISTIC_TTL_MS = 120000; // a stuck edit never hides/tags a card for longer than this (covers slow Aligned approvals)
 const SETTLED_TTL_MS = 120000;   // ... and an edit the server already accepted (see `settle`) for this long: a state read can take 20-30 s
 
 export const state = {
@@ -37,9 +37,31 @@ export function queueHealthErrors(health) {
   return list;
 }
 
+/** Who cleaned up which Experiment A set (user 2026-12-26): {set name: ['Claude', 'Neon']}, /versions/index.json of build_versions.py. */
+let artists = {};
+const ARTIST_BADGES = {
+  Claude: { text: 'Claude', tone: 'claude', title: 'Cleaned up by Claude' },
+  Carbon: { text: 'Gemini Carbon', tone: 'gemini', title: 'Cleaned up by Gemini (Carbon)' },
+  Neon: { text: 'Gemini Neon', tone: 'gemini', title: 'Cleaned up by Gemini (Neon)' },
+};
+const withArtists = card => {
+  const own = (artists[card.name] || []).map(name => ARTIST_BADGES[name]).filter(Boolean);
+  return own.length ? { ...card, badges: [...own, ...(card.badges || [])] } : card;
+};
+
+/** Read the artist index and tag the Experiment A cards; without the file the cards just have no tag. */
+export async function loadArtists() {
+  const response = await fetch('/versions/index.json', { cache: 'no-cache' }).catch(() => null);
+  if (!response?.ok) return;
+  artists = (await response.json().catch(() => null)) || {};
+  derive();
+  notify();
+}
+
 let raw = null;          // last server response
 let rawText = '';        // its JSON, to skip identical polls
 let sequence = 0;
+let inFlight = 0;        // in-flight /api/v2/state fetches; background polling waits so slow builds never exhaust browser HTTP sockets
 let timer = null;
 const listeners = new Set();
 const edits = new Set(); // {tab, id, remove?, patch?, born, after?}  (`after`: settled, see addEdit)
@@ -64,7 +86,7 @@ function derive() {
       if (edit.remove) cards = cards.filter(card => card.id !== edit.id);
       else if (edit.patch) cards = cards.map(card => (card.id === edit.id ? { ...card, ...edit.patch } : card));
     }
-    tabs[key] = cards;
+    tabs[key] = key === 'experiment_a' ? cards.map(withArtists) : cards;
   }
   state.tabs = tabs;
   state.races = raw?.races || [];
@@ -80,6 +102,7 @@ function derive() {
 /** Fetch the state; resolves true when something changed. Responses overtaken by a newer request are dropped. */
 export async function refresh() {
   const mine = ++sequence;
+  inFlight += 1;
   let next;
   try {
     next = await api.state();
@@ -87,6 +110,8 @@ export async function refresh() {
     state.error = error.message;
     notify();
     throw error;
+  } finally {
+    inFlight = Math.max(0, inFlight - 1);
   }
   if (mine !== sequence) return false;
   const hadError = state.error !== null;
@@ -106,8 +131,14 @@ export async function refresh() {
 }
 
 export function startPolling() {
-  clearInterval(timer);
-  timer = setInterval(() => { if (!document.hidden) refresh().catch(() => {}); }, POLL_MS);
+  clearTimeout(timer);
+  const loop = () => {
+    timer = setTimeout(async () => {
+      if (!document.hidden && inFlight === 0) await refresh().catch(() => {});
+      loop();
+    }, POLL_MS);
+  };
+  loop();
 }
 
 function addEdit(edit) {

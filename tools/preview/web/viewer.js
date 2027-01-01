@@ -225,6 +225,72 @@ export function createViewer(container, { background = '#323944' } = {}) {
     nav.frameSphere(new THREE.Box3().setFromObject(group).getBoundingSphere(new THREE.Sphere()));
   }
 
+  /** Morphed world-space bounding box of `roots` (optionally limited to vertices with world `y <= maxY`). */
+  function morphedBounds(roots, maxY = Infinity) {
+    const box = new THREE.Box3();
+    const v = new THREE.Vector3();
+    const tmp = new THREE.Vector3();
+    for (const root of roots) {
+      root.updateMatrixWorld(true);
+      root.traverse(node => {
+        if (!node.isMesh) return;
+        const pos = node.geometry?.attributes?.position;
+        if (!pos) return;
+        const morphPos = node.geometry.morphAttributes?.position || [];
+        const inf = node.morphTargetInfluences || [];
+        const rel = node.geometry.morphTargetsRelative !== false;
+        const active = [];
+        for (let m = 0; m < morphPos.length; m++) {
+          const w = inf[m];
+          if (w) active.push([morphPos[m], w]);
+        }
+        for (let i = 0; i < pos.count; i++) {
+          v.fromBufferAttribute(pos, i);
+          for (let k = 0; k < active.length; k++) {
+            tmp.fromBufferAttribute(active[k][0], i);
+            if (rel) v.addScaledVector(tmp, active[k][1]);
+            else v.lerp(tmp, active[k][1]);
+          }
+          v.applyMatrix4(node.matrixWorld);
+          if (v.y <= maxY) box.expandByPoint(v);
+        }
+      });
+    }
+    return box;
+  }
+
+  /** Line the camera up level with the bottom of the feet from a straight side view (Aligned modal: F, Shift+F = opposite side). */
+  function viewFeetSide({ opposite = false } = {}) {
+    if (!hasModel) return;
+    const fullBox = morphedBounds([group]);
+    if (fullBox.isEmpty()) return;
+    const fullH = Math.max(fullBox.max.y - fullBox.min.y, 0.1);
+    const footRoots = ['foot.l', 'foot.r'].map(k => layers.get(k)?.root).filter(Boolean);
+    let footBox = footRoots.length ? morphedBounds(footRoots) : new THREE.Box3();
+    if (footBox.isEmpty()) footBox = morphedBounds([group], fullBox.min.y + Math.min(fullH * 0.16, 0.28));
+    if (footBox.isEmpty()) footBox = fullBox;
+    const footZ = footBox.max.z - footBox.min.z;
+    const footH = footBox.max.y - footBox.min.y;
+    const { w, h } = size();
+    const aspect = w / Math.max(h, 1);
+    let half = Math.max(footZ * 0.7, footH * 1.4, fullH * 0.14);
+    half = Math.max(half, (footZ * 0.85) / Math.max(aspect, 0.4));
+    const dist = half / Math.tan(THREE.MathUtils.degToRad(42 / 2));
+    const target = new THREE.Vector3(
+      (footBox.min.x + footBox.max.x) * 0.5,
+      footBox.min.y,
+      (footBox.min.z + footBox.max.z) * 0.5,
+    );
+    nav.setView({
+      target,
+      dist,
+      yaw: opposite ? -Math.PI / 2 : Math.PI / 2,
+      pitch: 0,
+      ortho: true,
+      autoOrtho: true,
+    });
+  }
+
   function onKey(event) {
     if (keyViewer !== api || event.defaultPrevented || !canvas.isConnected || !canvas.getClientRects().length) return;
     if (getComputedStyle(canvas).visibility === 'hidden' || interactive(event.target)) return;
@@ -453,6 +519,7 @@ export function createViewer(container, { background = '#323944' } = {}) {
     getView,
     setView,
     resetView: applyHomeView,
+    viewFeetSide,
     get hasModel() { return hasModel; },
     /** nav.js of this viewer (browser checks: surfacePoint / screenOf / state). */
     navigation: nav,

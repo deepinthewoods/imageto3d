@@ -41,6 +41,7 @@ the gate by itself and none is overridden by anything but `override_pause`:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,8 +51,8 @@ import sys
 ENV = 'IMAGETO3D_PAID_GATE'
 EXIT_GATE_CLOSED = 4          # exit code of a paid-capable child that stopped at a closed gate (resumable, nothing clicked)
 EXIT_LOCK_BUSY = 3            # `hold`: the gate transition lock stayed busy
-MODES = ('auto', 'pause', 'pause-conversions', 'views-run', 'run')   # = pipeline_supervisor.MODES = v2 modes.MODES
-PAUSE_MODES = ('pause', 'pause-conversions')   # supervisor_mode.json modes that pause conversions by hand (= v2 modes.PAUSE_MODES)
+MODES = ('auto', 'pause', 'pause-conversions', 'monsters-only', 'views-run', 'run')   # = pipeline_supervisor.MODES = v2 modes.MODES
+PAUSE_MODES = ('pause', 'pause-conversions', 'monsters-only')   # supervisor_mode.json modes that pause character conversions by hand (= v2 modes.PAUSE_MODES)
 SUPERVISOR_PAUSE = 'supervisor_pause.json'     # the supervisor's own pause (pipeline_supervisor.py writes and removes it)
 MODE_FILE = 'supervisor_mode.json'
 CMD_TIMEOUT = 60
@@ -85,8 +86,9 @@ def _pause_file_reason(path: Path, label: str) -> str | None:
     return None
 
 
-def mode_reason(batch) -> str | None:
-    """Why the manual mode of `batch`/supervisor_mode.json pauses conversions (mode `pause` / `pause-conversions`), else None
+def mode_reason(batch, monsters: bool = False) -> str | None:
+    """Why the manual mode of `batch`/supervisor_mode.json pauses conversions (mode `pause` / `pause-conversions`, plus
+    `monsters-only` when `monsters` is False), else None
     (post-cut-over review, blocker 3: the mode file itself closes the gate, the supervisor's PAUSE reflection is not waited for).
     A missing file is the default mode (not a pause); one that exists but cannot be read is treated as a pause: fail closed."""
     path = Path(batch) / MODE_FILE
@@ -99,9 +101,30 @@ def mode_reason(batch) -> str | None:
     mode = data.get('mode') if isinstance(data, dict) else None
     if mode not in MODES:   # not an object, no mode, or an unknown one (e.g. [] or "paus"): fail closed (confirm review, blocker 1)
         return f'conversions are paused ({MODE_FILE} holds no valid mode: {str(mode)[:40]!r})'
-    if mode in PAUSE_MODES:
+    if mode in PAUSE_MODES and not (monsters and mode == 'monsters-only'):
         return f'conversions are paused (mode {mode})'
     return None
+
+
+def _monsters_only_reflection(batch: Path) -> tuple[bool, str | None]:
+    """(is_reflection, mirror_sha256): whether `batch`/supervisor_mode.json is `monsters-only` and `supervisor_pause.json` is
+    its exact reflection (`reason == "manual monsters-only"`, `scope == ["conversions"]`). Used ONLY when `monsters=True` so
+    the monster lane is not blocked by the supervisor's own reflection of `monsters-only` while ANY independent PAUSE or other
+    supervisor pause still closes the gate."""
+    try:
+        mdata = _read_json(batch / MODE_FILE)
+    except FileNotFoundError:
+        return False, None
+    if not isinstance(mdata, dict) or mdata.get('mode') != 'monsters-only':
+        return False, None
+    try:
+        own = _read_json(batch / SUPERVISOR_PAUSE)
+    except FileNotFoundError:
+        return False, None
+    if not isinstance(own, dict) or own.get('reason') != 'manual monsters-only' or own.get('scope') != ['conversions']:
+        return False, None
+    mirror = own.get('mirror')
+    return True, (mirror if isinstance(mirror, str) and mirror else None)
 
 
 def supervisor_pause_reason(batch) -> str | None:
@@ -110,7 +133,7 @@ def supervisor_pause_reason(batch) -> str | None:
     return _pause_file_reason(Path(batch) / SUPERVISOR_PAUSE, 'supervisor')
 
 
-def file_reason(root, override_pause: bool = False) -> str | None:
+def file_reason(root, override_pause: bool = False, monsters: bool = False) -> str | None:
     """Why the CONVERT_HOLD / CONVERT_DRAIN / PAUSE / supervisor_pause.json / supervisor_mode.json files of `root` close the gate,
     else None (hold and drain are never overridable). A pause file without a readable scope covers conversions."""
     batch = Path(root) / '.codex_jobs' / '_batch'
@@ -125,7 +148,23 @@ def file_reason(root, override_pause: bool = False) -> str | None:
     if (batch / 'CONVERT_DRAIN').exists():   # a drain closes the gate by itself, never overridable (final-verify review, new 1)
         return 'conversions are being drained (CONVERT_DRAIN)'
     if not override_pause:
-        return (_pause_file_reason(batch / 'PAUSE', 'PAUSE') or supervisor_pause_reason(batch) or mode_reason(batch))
+        if monsters:
+            is_refl, mirror_sha = _monsters_only_reflection(batch)
+            if is_refl:
+                pause_path = batch / 'PAUSE'
+                pause_reason = None
+                if pause_path.exists():
+                    try:
+                        raw = pause_path.read_bytes()
+                    except FileNotFoundError:
+                        raw = None
+                    except OSError:
+                        pause_reason = 'conversions are paused (PAUSE: unreadable)'
+                        raw = None
+                    if raw is not None and not (mirror_sha and hashlib.sha256(raw).hexdigest() == mirror_sha):
+                        pause_reason = _pause_file_reason(pause_path, 'PAUSE')
+                return pause_reason or mode_reason(batch, monsters=True)
+        return (_pause_file_reason(batch / 'PAUSE', 'PAUSE') or supervisor_pause_reason(batch) or mode_reason(batch, monsters=monsters))
     return None
 
 
@@ -153,13 +192,14 @@ def closed_reason(environ=None) -> str | None:
         return None
     if 'malformed' in spec:
         return spec['malformed']
-    reason = file_reason(spec['root'], bool(spec.get('override_pause')))
+    reason = file_reason(spec['root'], bool(spec.get('override_pause')), monsters=bool(spec.get('monsters')))
     if reason:
         return reason
     cmd = spec.get('cmd')
     if cmd:
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=CMD_TIMEOUT, cwd=spec['root'])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=CMD_TIMEOUT, cwd=spec['root'],
+                                  **({'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {}))
         except Exception as exc:   # noqa: BLE001  a gate that cannot be asked is closed
             return f'gate check could not run ({type(exc).__name__}: {exc})'
         if proc.returncode != 0:
@@ -175,9 +215,11 @@ def check(environ=None) -> None:
         raise GateClosed(reason)
 
 
-def env_for(root, override_pause: bool = False, cmd: list[str] | None = None) -> dict:
+def env_for(root, override_pause: bool = False, cmd: list[str] | None = None, monsters: bool = False) -> dict:
     """{ENV: json} to add to a child's environment."""
     spec = {'root': str(root), 'override_pause': bool(override_pause)}
+    if monsters:
+        spec['monsters'] = True
     if cmd:
         spec['cmd'] = [str(x) for x in cmd]
     return {ENV: json.dumps(spec)}

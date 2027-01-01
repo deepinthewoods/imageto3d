@@ -33,13 +33,15 @@ sys.path.insert(0, str(HERE))
 import reduce_worker as rw  # noqa: E402  (reads the same worker.json from sys.argv[1])
 
 CFG, BASE = rw.CFG, rw.BASE
-# the version the manager compares (layers_manager.worker_version): both files, in the order they are sent, with LF line ends
-rw.VERSION = hashlib.sha256(b''.join(Path(p).read_bytes().replace(b'\r\n', b'\n') for p in (rw.__file__, __file__))).hexdigest()[:12]
+# the version the manager compares (layers_manager.worker_version): all worker files, in the order they are sent, with LF line ends
+_gd = Path(rw.__file__).resolve().parent / 'gdrive_io.py'
+_vf = ([_gd] if _gd.is_file() else []) + [Path(rw.__file__), Path(__file__)]
+rw.VERSION = hashlib.sha256(b''.join(p.read_bytes().replace(b'\r\n', b'\n') for p in _vf)).hexdigest()[:12]
 
 
 def bootstrap():
     tools = {'blender': '-'}
-    if not CFG.get('rclone_ready') and not shutil.which(rw.RC[0]):
+    if not rw.USE_PYDRIVE and not CFG.get('rclone_ready') and not shutil.which(rw.RC[0]):
         rw.log('installing rclone')
         subprocess.run('curl -fsS https://rclone.org/install.sh | bash', shell=True, capture_output=True, timeout=600)
     tools['python'] = CFG.get('python') or rw.install_venv()

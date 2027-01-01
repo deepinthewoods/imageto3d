@@ -27,10 +27,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = Path(__file__).resolve().parent / 'config.json'
 NAMES = ('review.blend', 'prep.npz', 'source_geometry.npz', 'source_import.blend', 'highpoly*.blend', 'obj_*.zip',
-         'source.glb', 'base_basic_pbr.glb', 'glb_*.glb')
+         '*.zip', 'source.glb', 'base_basic_*.glb', 'glb_*.glb',
+         'before_*.png', 'after_*.png', 'geometry_preview.png', 'material_*.png', 'export_ready.png', 'studio_result.png')
 LINKED = ('source.glb',)   # a symlink to the moved file is left at these names
-DERIVED = {'reduced', 'pieces', 'aligned'}   # their GLBs are the low-poly outputs; only exact working-file names move from them
-WORKING = ('review.blend', 'source_import.blend', 'highpoly*.blend')
+DERIVED = {'reduced', 'pieces', 'aligned', 'layers'}   # their GLBs are the low-poly outputs; only exact working-file names move from them
+WORKING = ('review.blend', 'source_geometry.npz', 'source_import.blend', 'highpoly*.blend')
+HEAVY_SUBDIRS = {'downloads', 'upload_inputs', 'pixal3d_input', 'fitlab'}   # raw backend staging / debug dirs: safe to offload whole once complete
 
 
 def settings(root=ROOT):
@@ -52,6 +54,8 @@ def digest(path):
 
 def wanted(folder, name, top):
     inside = set(Path(folder).relative_to(top).parts)
+    if inside & HEAVY_SUBDIRS:
+        return True
     patterns = WORKING if inside & DERIVED else NAMES
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 

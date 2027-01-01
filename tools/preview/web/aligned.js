@@ -105,12 +105,12 @@ import { focusDialog, mutationKey } from './modal.js';
 import { refresh } from './state.js';
 import { toast } from './toast.js';
 import { badge, button, h, pretty, storage } from './util.js';
-import { filters } from './filters.js';
-import { DEFAULT_AMOUNT, LIMB_MORPH_GROUP, MORPH_GROUPS, NO_AUTO, TITLES, approvedBefore, approvedOf, groupRows, limbGroup, morphWeight, savedOf } from './amount_groups.js';
+import { DEFAULT_AMOUNT, LIMB_MORPH_GROUP, MORPH_GROUPS, NO_AUTO, SHOE_MORPH_GROUPS, TITLES, approvedBefore, approvedOf, groupMax, groupMin, groupRows, limbGroup, morphWeight, savedOf } from './amount_groups.js';
+import { CURRENT, ORIGINAL, createVersionList, entryName, entryText, fetchVersions, listKeys, neonFinal, versionItem } from './versions.js';
 
 export { DEFAULT_AMOUNT, groupOfSlot } from './amount_groups.js';
 
-/** Race and camera carried from one set to the next (the camera relative to the model's size). */
+/** Last selected race (modal always opens on the top race of the list and resets camera since 2026-12-12). */
 export const carry = { race: storage.get('aligned.race'), view: null };
 
 export const LIMBS = [
@@ -189,9 +189,10 @@ export function handPieces(choice, own, bare) {
   }
   return out;
 }
-/** "Ankle · own shoes" / "Knee · barefoot" / "Ankle · shoes of <set>". */
+/** "Ankle · own shoes" / "Knee · barefoot" / "Knee · shoes of <set> · bare shins". */
 export const shoesText = (choice, title = null) => (!choice ? '' : `${SHOE_JOINS[choice.join]?.label ?? choice.join} · ${
-  choice.source === 'own' ? 'own shoes' : choice.source === 'bare' ? 'barefoot' : `shoes of ${title || pretty(String(choice.source).slice(4))}`}`);
+  choice.source === 'own' ? 'own shoes' : choice.source === 'bare' ? 'barefoot' : `shoes of ${title || pretty(String(choice.source).slice(4))}`}${
+  choice.bare_shin ? ' · bare shins' : ''}`);
 
 /** "wall crossings left 74 · boundary edges 0" from a build's metrics. */
 export function metricsText(metrics) {
@@ -266,9 +267,17 @@ export const showCompleted = (modal, host) => showComposite(modal, host, { readO
 async function showComposite(modal, host, { readOnly }) {
   const { card } = host;
   let item = null;
+  let liveItem = null;
+  let backupItem = null;
+  let backupPromise = null;
+  let showingBackup = false;
+  let versions = null;                              // Experiment A: /versions/<set>.json (tools/armour_cleanup/build_versions.py), else null
+  let versionsNote = '';
+  let chosen = CURRENT;                             // the version shown (and the one B comes back to from Original): CURRENT or an entry id
+  let viewSeq = 0;
   let race = null;
   const donors = { gloves: 'own', boots: 'own' };   // 'own' | 'bare' | 'set:<name>'
-  const amounts = {};                               // race -> {group: 0..100}, the local copy of the saved Amount
+  const amounts = {};                               // race -> {group: slider value in that group's range}, the local copy of the saved Amount
   const shoePicks = {};                             // race -> {join, source}: the shoe choice made here (saved in the background)
   const fitPicks = { hand_fit: {}, foot_fit: {} };  // key -> race -> true | false: the Fit glove hands / Fit boot feet choice made here (saved in the background)
   const handPicks = {};                             // race -> {join: auto | wrist | elbow, game}: the Hands choice made here (saved in the background)
@@ -306,21 +315,58 @@ async function showComposite(modal, host, { readOnly }) {
   // ---- layout ---------------------------------------------------------------------------------------------
   const wrap = h('div', { class: 'viewer-wrap' });
   const message = h('div', { class: 'viewer-message', hidden: true });
-  wrap.append(message);
+  let feetOpposite = false;
+  let controlsOpen = false;
+  let drawerToggleBtn = null;
+  let camDrawerBtn = null;
+  let mainEl = null;
+  const setControlsOpen = open => {
+    controlsOpen = !!open;
+    mainEl?.classList.toggle('drawer-open', controlsOpen);
+    if (drawerToggleBtn) {
+      drawerToggleBtn.textContent = controlsOpen ? '✕ Hide sliders ▾' : '☰ Shoes & Sliders ▴';
+      drawerToggleBtn.setAttribute('aria-expanded', String(controlsOpen));
+    }
+    if (camDrawerBtn) {
+      camDrawerBtn.classList.toggle('on', controlsOpen);
+      camDrawerBtn.setAttribute('aria-expanded', String(controlsOpen));
+    }
+  };
+  const feetBtn = button('Feet', () => { viewer.viewFeetSide({ opposite: feetOpposite }); feetOpposite = !feetOpposite; }, 'cam-btn', 'Side view of feet (F; tap again for opposite side)');
+  const bodyBtn = button('Body', () => { feetOpposite = false; viewer.resetView(); }, 'cam-btn', 'Entire body view (G)');
+  camDrawerBtn = button('☰ Sliders', () => setControlsOpen(!controlsOpen), 'cam-btn cam-drawer-btn', 'Show or hide shoe and fit sliders');
+  camDrawerBtn.setAttribute('aria-expanded', 'false');
+  const camBar = h('div', { class: 'viewer-cam-bar' }, feetBtn, bodyBtn, camDrawerBtn);
+  wrap.append(message, camBar);
   const side = h('div', { class: 'aligned-side' });
+  drawerToggleBtn = button('☰ Shoes & Sliders ▴', () => setControlsOpen(!controlsOpen), 'aligned-drawer-toggle', 'Expand or collapse controls');
+  drawerToggleBtn.setAttribute('aria-expanded', 'false');
+  const drawerBar = h('div', { class: 'aligned-drawer-bar' }, drawerToggleBtn);
   const raceSelect = h('select', { class: 'race-select', title: 'Race', onchange: () => { selectRace(raceSelect.value); focusDialog(); } });
   const setButtons = [button('‹', () => host.go(-1), '', 'Previous set'), button('›', () => host.go(1), '', 'Next set')];
   setButtons[0].disabled = document.getElementById('prev-set').disabled;
   setButtons[1].disabled = document.getElementById('next-set').disabled;
   const raceStep = d => {
     const races = raceOrder();
-    const i = races.indexOf(race) + d;
-    if (i >= 0 && i < races.length) selectRace(races[i]);
+    if (races.length < 2) return;
+    const i = races.indexOf(race);
+    selectRace(races[(Math.max(0, i) + d + races.length) % races.length]);
   };
+  // Experiment A before/after comparison toggle (Current vs Backup snapshot; keeps camera angle & race locked!)
+  const currentBtn = button('Current', () => (neonShown() ? pickVersion(CURRENT) : setBackupView(false)), 'cmp-btn on', 'Show the current Experiment A version (B)');
+  const backupBtn = button('Original', () => setBackupView(true), 'cmp-btn', 'Show the pre-experiment backup version (B)');
+  const neonBtn = button('Neon', () => showNeon(), 'cmp-btn', "Show Neon's finished version (N)");
+  neonBtn.hidden = true;
+  const versionList = createVersionList({ onPick: key => pickVersion(key) });
+  const refreshLiveBtn = button('↻', () => refreshLive(), 'cmp-refresh', 'Reload latest Experiment A files from disk');
+  const compareBar = h('span', { class: 'compare-toggle', hidden: true, title: 'Compare current version with the backup before Experiment A (shortcut: B)' },
+    currentBtn, neonBtn, backupBtn, refreshLiveBtn);
   const top = h('div', { class: 'aligned-top' },
     h('span', { class: 'entry-picker' }, ...setButtons), h('strong', { class: 'set-title', text: card.title || pretty(card.name) }),
+    compareBar,
     h('span', { class: 'entry-picker' }, button('‹', () => raceStep(-1), '', 'Previous race'), raceSelect, button('›', () => raceStep(1), '', 'Next race (Backspace)')));
-  modal.body.append(h('div', { class: 'aligned-view' }, top, h('div', { class: 'aligned-main' }, wrap, side)));
+  mainEl = h('div', { class: 'aligned-main' }, wrap, drawerBar, side);
+  modal.body.append(h('div', { class: 'aligned-view' }, top, mainEl));
   const viewer = createViewer(wrap);
 
   // ---- side panel ------------------------------------------------------------------------------------------
@@ -334,17 +380,26 @@ async function showComposite(modal, host, { readOnly }) {
   // outfit shoes: the join, where the shoes come from, and back to the automatic choice
   const joinPicker = stepper('Join', {
     title: 'Where the shoes join the outfit: at the ankle (shoes) or at the knee (boots)',
-    onPick: value => pickShoes({ join: value, source: shoeChoice(race)?.source ?? 'own' }),
+    onPick: value => pickShoes({ join: value, source: shoeChoice(race)?.source ?? 'own', bare_shin: !!shoeChoice(race)?.bare_shin }),
   });
   const shoePicker = stepper('Shoes', {
     title: 'This set\'s own shoes, barefoot, or the shoes of another outfit of this race at the same join',
-    onPick: value => pickShoes({ join: shoeChoice(race)?.join ?? 'ankle', source: value }),
+    onPick: value => pickShoes({ join: shoeChoice(race)?.join ?? 'ankle', source: value, bare_shin: !!shoeChoice(race)?.bare_shin }),
   });
+  const bareShinInput = h('input', { type: 'checkbox', onchange: () => {
+    const c = shoeChoice(race);
+    if (c) pickShoes({ join: c.join, source: c.source, bare_shin: bareShinInput.checked });
+    focusDialog();
+  } });
+  const bareShinLabel = h('label', { class: 'check', hidden: true,
+    title: 'Draw the base body\'s bare shin (no foot) under a short donor shoe at the knee join to fill the gap below the hem' }, bareShinInput, 'Bare shins');
+  let shoesAllBusy = false;                         // true while "All" is applying a shoe choice across races
   const autoButton = button('Auto', () => autoShoes(), '', 'Back to the automatic choice');
+  const shoesAllButton = button('All', () => allShoes(), '', 'Apply this shoe join and source to every race with shoes');
   const autoHint = h('div', { class: 'hint' });
   const shoeText = h('div', { class: 'amount-row' });
   const shoeBox = h('div', { class: 'pick-box', hidden: true }, h('h3', { text: 'Shoes' }),
-    ...(readOnly ? [shoeText] : [joinPicker.node, shoePicker.node, autoButton, autoHint]));
+    ...(readOnly ? [shoeText] : [joinPicker.node, shoePicker.node, bareShinLabel, h('div', { class: 'amount-row' }, autoButton, shoesAllButton), autoHint]));
   // armour: Fit glove hands and Fit boot feet (a checkbox each in Aligned, the approved value as text in Completed)
   const fitUi = Object.fromEntries(Object.entries(FITS).map(([key, w]) => {
     const input = h('input', { type: 'checkbox', onchange: () => { pickFit(key, input.checked); focusDialog(); } });
@@ -373,22 +428,40 @@ async function showComposite(modal, host, { readOnly }) {
   const alignText = h('div', { class: 'amount-row' });
   const handBox = h('div', { class: 'pick-box', hidden: true }, h('h3', { text: 'Hands' }),
     ...(readOnly ? [handText, alignText] : [gameLabel, handJoinPicker.node, handFromPicker.node, handHint, alignLabel, alignHint]));
-  // Mirror in Aligned (user 2026-12-10): None / Left / Right + the centre snap slider and a status line (Aligned), the approved choice as text (Completed)
+  // Mirror in Aligned (user 2026-12-10; legs / arms partial symmetry 2026-12-15): Whole (None / Left / Right), or when Whole is None
+  // independent Legs (None / Left / Right) and Arms (None / Left / Right) + centre snap slider and a status line (Aligned), text (Completed)
   const MIRROR_SIDES = { none: 'None', left: 'Left', right: 'Right' };
-  const mirrorPicker = stepper('Mirror', {
-    title: 'Mirror the built layers of this race: Left / Right = that anatomical half of the outfit plus its reflection (both arm ends from that arm; the shoes are unchanged). Takes a few seconds the first time, no layer rebuild',
+  const makePartial = (legs, arms, snap) => (legs || arms ? { ...(legs ? { legs } : {}), ...(arms ? { arms } : {}), snap } : null);
+  const mirrorPicker = stepper('Whole', {
+    title: 'Mirror the entire outfit of this race: Left / Right = that anatomical half plus its reflection (both arm ends from that arm; the shoes are unchanged). Takes a few seconds, no layer rebuild',
     onPick: value => pickMirror(value === 'none' ? null : { side: value, snap: mirrorChoice(race)?.snap ?? mirrorInfo(race)?.snap_default ?? 1 }),
+  });
+  const mirrorLegsPicker = stepper('Legs', {
+    title: 'Mirror ONLY the legs / lower body below the hip joint, keeping the torso, chest sash and arms untouched',
+    onPick: value => {
+      const now = mirrorChoice(race);
+      const snap = now?.snap ?? mirrorInfo(race)?.snap_default ?? 1;
+      pickMirror(makePartial(value === 'none' ? null : value, now?.side ? null : (now?.arms ?? null), snap));
+    },
+  });
+  const mirrorArmsPicker = stepper('Arms', {
+    title: 'Mirror ONLY the arms (upper sleeves from the shoulder plus arm ends), keeping the torso, chest sash and legs untouched',
+    onPick: value => {
+      const now = mirrorChoice(race);
+      const snap = now?.snap ?? mirrorInfo(race)?.snap_default ?? 1;
+      pickMirror(makePartial(now?.side ? null : (now?.legs ?? null), value === 'none' ? null : value, snap));
+    },
   });
   const snapOut = h('output');
   const snapInput = h('input', { type: 'range', min: 0, max: 3, step: 0.1, value: 1, 'aria-label': 'Centre snap',
     oninput: () => { snapOut.textContent = `${(+snapInput.value).toFixed(1)}%`; },
-    onchange: () => { const now = mirrorChoice(race); if (now) pickMirror({ side: now.side, snap: +snapInput.value }); focusDialog(); } });
+    onchange: () => { const now = mirrorChoice(race); if (now) pickMirror({ ...now, snap: +snapInput.value }); focusDialog(); } });
   const snapRow = h('div', { class: 'amount-row', title: 'Centre snap, % of the height: vertices this close to the middle are moved onto it, so no tiny triangles are left along the seam' },
     h('label', { text: 'Centre snap' }), snapInput, snapOut);
   const mirrorHint = h('div', { class: 'hint' });
   const mirrorText = h('div', { class: 'amount-row' });
   const mirrorBox = h('div', { class: 'pick-box', hidden: true }, h('h3', { text: 'Mirror' }),
-    ...(readOnly ? [mirrorText] : [mirrorPicker.node, snapRow, mirrorHint, mirrorText]));
+    ...(readOnly ? [mirrorText] : [mirrorPicker.node, mirrorLegsPicker.node, mirrorArmsPicker.node, snapRow, mirrorHint, mirrorText]));
   // Stitch and Decimate of the limb pieces (user 2026-12-11): the Stitch menu (moved beside the Shoes Join menu for an outfit), the Decimate
   // sliders + Bake (Aligned), the approved choices as text (Completed)
   const stitchPicker = stepper('Stitch', {
@@ -428,18 +501,24 @@ async function showComposite(modal, host, { readOnly }) {
   });
   toggles.nodes.push(h('label', { class: 'check', title: 'Draw the base body this race is aligned to as a line outline' }, outlineInput, 'Base outline'));
   const notes = h('div', { class: 'layer-notes' });
-  side.append(...[amountBox, shoeBox, limbBox, handBox, mirrorBox, readOnly ? null : pickBox, fitUi.hand_fit.box, fitUi.foot_fit.box, h('div', { class: 'toggles' }, ...toggles.nodes),
-    h('div', { class: 'hint', text: 'Hold Space: every layer at Amount 0.' }), notes].filter(Boolean));
+  const shortcutHint = h('div', { class: 'hint', text: 'Hold Space: Amount 0. F: feet side view (Shift+F: other side). G: reset view.' });
+  side.append(...[versionList.box, amountBox, shoeBox, limbBox, handBox, mirrorBox, readOnly ? null : pickBox, fitUi.hand_fit.box, fitUi.foot_fit.box, h('div', { class: 'toggles' }, ...toggles.nodes),
+    shortcutHint, notes].filter(Boolean));
 
   // ---- bottom bar ------------------------------------------------------------------------------------------
   modal.actions.classList.add('model-actions');
   const rebuildButton = button('Rebuild', () => rebuild(), '', 'Build this race again (a current build stays as it is)');
+  const judgeButton = button('Auto judge', () => queueAutoJudge(), '', 'Run automatic visual judging (shoe joins, donor swaps for barefoot/malformed shoes, armour boot check) on this set');
+  let judgeBusy = false;
   const backButton = button('Back to 3D', () => sendBack(), '', 'Clear the 3D approval so the LODs can be changed again');
   const approveButton = button('Approve', () => approve(), 'primary', 'Approve the Amounts of every race (A)');
   const unapproveButton = button('Unapprove', () => unapprove(), 'danger', 'Send the set back to Aligned');
   const status = h('span', { class: 'phase-hint' });
-  if (readOnly) modal.actions.append(unapproveButton, status);
-  else modal.actions.append(approveButton, rebuildButton, backButton, status);
+  if (readOnly) {
+    unapproveButton.hidden = (card.stage !== 'completed');
+    modal.actions.append(unapproveButton, status);
+  }
+  else modal.actions.append(approveButton, judgeButton, rebuildButton, backButton, status);
 
   // ---- data ------------------------------------------------------------------------------------------------
   const kind = () => item?.kind === 'outfit' ? 'outfit' : 'armour';
@@ -472,12 +551,21 @@ async function showComposite(modal, host, { readOnly }) {
   /** The same for the approval map: an outfit sends `shoes` for every race when the server knows the group (also a race without the slider). */
   const sentGroups = r => groupRows(kind(), { shoes: shoesApi(), groups: serverGroups(r), legs: `lower_leg.r` in bareOf(r) }).map(([group]) => group);
   /**
-   * {morphs: {target: weight}} of a glove / boot / knee-shoe layer for the radial morph group `group` (glove_size | boot_tops): this race's
-   * slider when it has one, else `own` (another set's own value from the layer list, 0..100), else nothing (the target stays at 0).
+   * {morphGroups: {group: own}, morphs: {target: weight}} of a layer for one or more extra morph groups (`glove_size`, `hand_shape`,
+   * `boot_tops`, `boot_top_fit`, `knee_size`, `shoe_fit`, `shoe_height`, `toe_point`, `sole_level`, `shoe_pitch`): each `[group, own]` uses
+   * this race's slider when it has one, else `own` (another set's saved value in that group's range).
    */
-  const limbMorphs = (r, group, own = null) => {
-    const value = hasGroup(r, group) ? amountOf(r, group) : own;
-    return typeof value === 'number' ? { morphGroup: group, morphs: { [MORPH_GROUPS[group]]: morphWeight(group, value) } } : {};
+  const layerMorphs = (r, specs) => {
+    const groups = {};
+    const morphs = {};
+    for (const [group, own = null] of specs) {
+      const value = hasGroup(r, group) ? amountOf(r, group) : own;
+      if (typeof value === 'number') {
+        groups[group] = own;
+        morphs[MORPH_GROUPS[group]] = morphWeight(group, value);
+      }
+    }
+    return Object.keys(morphs).length ? { morphGroups: groups, morphs } : {};
   };
   const amountOf = (r, group) => (readOnly ? (approvedAmount(r, group) ?? savedAmount(r, group)) : (amounts[r]?.[group] ?? savedAmount(r, group)));
   const setAmount = (r, group, value) => { (amounts[r] ??= {})[group] = value; };
@@ -490,7 +578,7 @@ async function showComposite(modal, host, { readOnly }) {
   const shoesInfo = r => (shoesApi() ? item.shoes[r] ?? null : null);
   const approvedShoes = r => item?.decisions?.aligned_approval?.shoes?.[r] ?? null;
   /** The shoe choice shown for a race: {join, source} (Completed: the approved one), or null = the single outfit layer. */
-  const shoeChoice = r => (!shoesInfo(r) ? null : readOnly ? approvedShoes(r) : shoePicks[r] ?? shoesInfo(r).choice);
+  const shoeChoice = r => (!shoesInfo(r) ? null : readOnly ? (approvedShoes(r) ?? shoesInfo(r).choice) : shoePicks[r] ?? shoesInfo(r).choice);
   /** Other outfit sets of this race with a published shoe pair at `join`: one layer row per set. */
   const shoeDonors = (r, join) => [...new Map((layerLists.get(r)?.layers || [])
     .filter(l => l.kind === 'outfit' && l.slot === `${SHOE_JOINS[join].low}.r` && l.set !== item.name).map(l => [l.set, l])).values()];
@@ -501,7 +589,7 @@ async function showComposite(modal, host, { readOnly }) {
     let source = choice.source;
     if (source.startsWith('set:') && layerLists.has(r) && !shoeDonors(r, join).some(l => `set:${l.set}` === source)) source = 'own';
     if (source === 'own' && !info.joins[join].own) source = 'bare';
-    return { join, source };
+    return { join, source, ...(choice.bare_shin && join === 'knee' && source.startsWith('set:') ? { bare_shin: true } : {}) };
   };
   // ---- outfit hands ----
   /** The server knows the Hands box (an app restarted since 2026-12-03): only then is it shown and args.hands sent. */
@@ -534,7 +622,7 @@ async function showComposite(modal, host, { readOnly }) {
   const mirrorInfo = r => (kind() === 'outfit' && item?.aligned_mirror ? item.aligned_mirror[r] ?? null : null);
   /** The Mirror choice shown for a race: {side, snap} | null (what was picked here, else the saved one; null for a unit mirrored in 3D). */
   const mirrorChoice = r => { const m = mirrorInfo(r); return !m || !m.possible ? null : (r in mirrorPicks ? mirrorPicks[r] : m.choice); };
-  const sameMirror = (a, b) => (a?.side ?? null) === (b?.side ?? null) && (a ? a.snap === b?.snap : true);
+  const sameMirror = (a, b) => (a?.side ?? null) === (b?.side ?? null) && (a?.legs ?? null) === (b?.legs ?? null) && (a?.arms ?? null) === (b?.arms ?? null) && (a ? a.snap === b?.snap : true);
   /** The mirror build of a race is wanted and on its way (not shown yet). */
   const mirrorBusy = r => { const m = mirrorInfo(r); return !!m && !!m.choice && !m.shown && ['queued', 'building', 'none'].includes(m.status); };
   // ---- Stitch and Decimate of the limb pieces (user 2026-12-11) ----
@@ -582,7 +670,7 @@ async function showComposite(modal, host, { readOnly }) {
   /** {on, frozen, available, status, reason, slots, ...the summary} of a race with a gauntlet build (and, for the boots, legs), else null: no control. */
   const fitInfo = (key, r) => (fitApi(key) ? item[key][r] ?? null : null);
   /** The checkbox value shown for a race (Completed: the approved one). */
-  const fitOn = (key, r) => { const info = fitInfo(key, r); return !info ? false : readOnly ? info.frozen === true : fitPicks[key][r] ?? info.on; };
+  const fitOn = (key, r) => { const info = fitInfo(key, r); return !info ? false : readOnly ? (info.frozen != null ? info.frozen === true : info.on === true) : fitPicks[key][r] ?? info.on; };
   /** Is the variant pair what this race's OWN gloves / boots are made of right now (on, and the published build has it)? */
   const fitUsed = (key, r) => { const info = fitInfo(key, r); return !!info && info.available && fitOn(key, r); };
   const angleText = info => (info.angle_deg != null ? `${Math.round(info.angle_deg * 10) / 10}°${info.capped ? ' (capped)' : ''}` : null);
@@ -644,8 +732,8 @@ async function showComposite(modal, host, { readOnly }) {
     const bareLayer = (slot, fallback = false) => {
       if (bare[slot]) out.push({ key: slot, url: bare[slot], set: null, title: fallback ? 'bare (fallback)' : 'bare', group: null, morph: 1, fallback });
     };
-    /** The bare lower leg drawn under another outfit's knee-join shoe (key `<slot>.bare`; ready.json `shoes.bare_under`). */
-    const kneeUnder = slot => ({ key: `${slot}.bare`, url: bare[slot], set: null, title: 'bare (under the donor shoe)', group: null, morph: 1, under: true });
+    /** The bare shin (no foot) drawn under another outfit's knee-join shoe when "Bare shins" is on (key `shin.<s>.bare`; ready.json `shoes.bare_under`). */
+    const kneeUnder = side => ({ key: `shin.${side}.bare`, url: bare[`shin.${side}`], set: null, title: 'bare shin (under the donor shoe)', group: null, morph: 1, under: true });
     if (bare.head) bareLayer('head');
     else notes.push('No bare layers for this race: build them first.');
     if (kind() === 'outfit') {
@@ -674,15 +762,22 @@ async function showComposite(modal, host, { readOnly }) {
             const under = underLayer(race, b, slot, slot);            // a garment-only shoe (Stitch): the under-limb piece / the bare limb first
             if (under) out.push(under);
             out.push({ key: slot, url: limbUrl(race, b, slot), ...own(), group: 'shoes', morph: amountOf(race, 'shoes') / 100, own: true,
-              ...(low === 'lower_leg' && b.metrics?.boot_top?.[slot] ? limbMorphs(race, 'boot_tops') : {}) });
+              ...layerMorphs(race, [...(low === 'lower_leg' && b.metrics?.boot_top?.[slot] ? [['boot_tops']] : []),
+                ...(low === 'lower_leg' && b.metrics?.boot_top_fit?.[slot] ? [['boot_top_fit']] : []),
+                ...SHOE_MORPH_GROUPS.filter(g => b.metrics?.[MORPH_GROUPS[g]]?.[slot]).map(g => [g])]) });
           } else if (found) {
-            // another set's shoe: moved by THIS set's shoes Amount (user 2026-11-28), not the donor's; its boot tops keep the donor's own value
-            // Knee join (user 2026-12-10): this outfit's layer ends at its own hem and the donor's lower_leg holds only the donor's shoe (+ its own skin
-            // where it was bare), so a band of shin would be empty: the race's bare lower leg goes underneath (what Barefoot draws)
-            if (low === 'lower_leg' && bare[slot] && !found.skinfill) out.push(kneeUnder(slot));
+            // another set's shoe: moved by THIS set's shoes Amount (user 2026-11-28), not the donor's; its boot tops / shoe morphs keep the donor's own values
+            // Knee join (user 2026-12-14): no bare leg under donor shoes by default; toggle "Bare shins" on to draw the shin-only bare piece (no foot)
+            if (low === 'lower_leg' && choice.bare_shin) {
+              if (bare[`shin.${side}`]) out.push(kneeUnder(side));
+              else if (side === 'r') notes.push(`No bare shin layers for ${pretty(race)} (built before the bare shins option): use Rebuild.`);
+            }
             // (a donor's shoes are always its welded, un-decimated pair: `base_url` when its own set shows them stitched / baked)
+            // Shoe morph targets (Shoe fit, Toe point, Sole level, Shoe pitch) follow THIS set's sliders when shown, else the donor's own value
             out.push({ key: slot, url: found.base_url ?? found.url, set: found.set, title: found.title, group: 'shoes', morph: amountOf(race, 'shoes') / 100, donor: true,
-              ...(found.amount_boot_tops != null ? { morphs: { [MORPH_GROUPS.boot_tops]: morphWeight('boot_tops', found.amount_boot_tops) } } : {}) });
+              ...layerMorphs(race, [...(found.amount_boot_tops != null ? [['boot_tops', found.amount_boot_tops]] : []),
+                ...(found.amount_boot_top_fit != null ? [['boot_top_fit', found.amount_boot_top_fit]] : []),
+                ...SHOE_MORPH_GROUPS.filter(g => found[`amount_${g}`] != null).map(g => [g, found[`amount_${g}`]])]) });
           } else if (bare[slot]) {
             bareLayer(slot, choice.source !== 'bare');
             if (choice.source !== 'bare') notes.push(`The chosen shoes are not published for ${pretty(race)} at the ${label.toLowerCase()}: barefoot as a fallback.`);
@@ -707,7 +802,7 @@ async function showComposite(modal, host, { readOnly }) {
     if (usable(armour) && armour.slots.torso) {
       out.push({ key: 'torso', url: armour.slots.torso, ...own(), group: 'body', morph: amountOf(race, 'body') / 100, ...shoulderMorph(armour, 'torso', race), own: true,
         // Knee size: the knee cops of a plate set whose torso has the `knee_cop` target
-        ...(armour.metrics?.[MORPH_GROUPS.knee_size]?.torso ? limbMorphs(race, 'knee_size') : {}) });
+        ...(armour.metrics?.[MORPH_GROUPS.knee_size]?.torso ? layerMorphs(race, [['knee_size']]) : {}) });
     } else {
       bareLayer('torso', true);
       notes.push(`No published body armour build for ${pretty(race)} (${armour?.status || 'none'}): bare torso as a fallback.`);
@@ -730,14 +825,20 @@ async function showComposite(modal, host, { readOnly }) {
           const under = underLayer(race, gear, shown, slot);          // a garment-only piece (Stitch): the under-limb piece / the bare limb first
           if (under) out.push(under);
           out.push({ key: slot, url: limbUrl(race, gear, shown), ...own(), group, morph: amountOf(race, group) / 100, own: true,
-            ...(gear.metrics?.[MORPH_GROUPS[morphGroup]]?.[shown] ? limbMorphs(race, morphGroup) : {}) });
+            ...layerMorphs(race, [...(gear.metrics?.[MORPH_GROUPS[morphGroup]]?.[shown] ? [[morphGroup]] : []),
+              ...(limb === 'lower_leg' && gear.metrics?.boot_top_fit?.[shown] ? [['boot_top_fit']] : []),
+              ...(limb === 'lower_arm' && gear.metrics?.hand_shape?.[shown] ? [['hand_shape']] : []),
+              ...(limb === 'lower_leg' ? SHOE_MORPH_GROUPS.filter(g => gear.metrics?.[MORPH_GROUPS[g]]?.[shown]).map(g => [g]) : [])]) });
           continue;
         }
         const found = donor && donorLayers(limb).length ? (layerLists.get(race).layers.find(l => l.set === donor && l.slot === slot)) : null;
         if (found) {
-          // another set's piece: its own Amount; its Slim gloves / Boot tops target follows THIS race's slider when it has one, else the donor's value
+          // another set's piece: its own Amount; its Slim gloves / Hand shape / Boot tops / Boot top fit / Shoe morph targets follow THIS race's slider when it has one, else the donor's value
           out.push({ key: slot, url: found.base_url ?? found.url, set: found.set, title: found.title, group: null, morph: (found.amount ?? 100) / 100, donor: true,
-            ...(found[`amount_${morphGroup}`] != null ? limbMorphs(race, morphGroup, found[`amount_${morphGroup}`]) : {}) });
+            ...layerMorphs(race, [...(found[`amount_${morphGroup}`] != null ? [[morphGroup, found[`amount_${morphGroup}`]]] : []),
+              ...(limb === 'lower_leg' && found.amount_boot_top_fit != null ? [['boot_top_fit', found.amount_boot_top_fit]] : []),
+              ...(limb === 'lower_arm' && found.amount_hand_shape != null ? [['hand_shape', found.amount_hand_shape]] : []),
+              ...(limb === 'lower_leg' ? SHOE_MORPH_GROUPS.filter(g => found[`amount_${g}`] != null).map(g => [g, found[`amount_${g}`]]) : [])]) });
         } else {
           bareLayer(slot, choice === 'own');
           if (choice === 'own') notes.push(`No published ${limb === 'lower_arm' ? 'gloves' : 'boots'} for ${pretty(race)}: bare fallback.`);
@@ -790,7 +891,7 @@ async function showComposite(modal, host, { readOnly }) {
             && !(approvedBefore(item?.decisions?.aligned_approval?.amount?.[race], group) && savedOf(item?.decisions?.amount?.[race], group) == null);
           return h('div', { class: 'amount-row', title: TITLES[group] || '' }, h('label', { text: label }), out, changed ? h('span', { class: 'changed', title: 'The Amount was changed after the approval: approve it again from Aligned', text: `amount changed: now ${saved}%` }) : null);
         }
-        const input = h('input', { type: 'range', min: 0, max: 100, step: 1, value, 'aria-label': `${label} amount`, title: TITLES[group] || '', dataset: { group, race } });
+        const input = h('input', { type: 'range', min: groupMin(group), max: groupMax(group), step: 1, value, 'aria-label': `${label} amount`, title: TITLES[group] || '', dataset: { group, race } });
         input.onpointerdown = () => { dragging = true; };
         input.oninput = () => {
           if (input.disabled || !live()) return;
@@ -812,7 +913,7 @@ async function showComposite(modal, host, { readOnly }) {
         markRows.push({ race, group, mark, reset });
         return h('div', { class: 'amount-row' }, h('label', { text: label, title: TITLES[group] || '' }), input, out, mark, reset);
       });
-      amountBox.replaceChildren(h('h3', { text: readOnly ? 'Approved Amount' : 'Amount' }), ...rows);
+      amountBox.replaceChildren(h('h3', { text: readOnly ? (showingBackup ? 'Original Amount' : (host.tab === 'experiment_a' ? 'Current Amount' : 'Approved Amount')) : 'Amount' }), ...rows);
       updateMarks();
     }
     // pickers
@@ -821,7 +922,7 @@ async function showComposite(modal, host, { readOnly }) {
       pickers[id].node.hidden = !present;
       if (!present) continue;
       const options = [['own', 'Own (this set)'], ...[...new Map(donorLayers(limb).map(l => [l.set, l])).values()]
-        .map(l => [`set:${l.set}`, `${l.title} · ${l.stage}`]), ['bare', 'Bare']];
+        .map(l => [`set:${l.set}`, `${l.stage === 'completed' ? '* ' : ''}${l.title} · ${l.stage}`]), ['bare', 'Bare']];
       if (!options.some(([v]) => v === donors[id])) donors[id] = 'own';
       pickers[id].set(options, donors[id]);
     }
@@ -835,6 +936,9 @@ async function showComposite(modal, host, { readOnly }) {
     // buttons
     updateApprove();
     rebuildButton.disabled = !!item?.error;
+    const aj = item?.aligned_judge;
+    judgeButton.disabled = judgeBusy || !!item?.error || !!aj?.pending;
+    judgeButton.textContent = aj?.pending ? (aj.state === 'running' ? 'Judging…' : 'Judge queued') : (aj?.done ? 'Re-judge' : 'Auto judge');
   }
 
   /** The "auto" mark / reset button of every slider row: the automatic value is shown (with what it was measured from), "rebuild for auto"
@@ -863,6 +967,15 @@ async function showComposite(modal, host, { readOnly }) {
         reset.title = `Back to the automatic value (${entry.value}%)`;
         continue;
       }
+      if (group in MORPH_GROUPS && entry) {
+        mark.textContent = !known ? '' : auto ? 'auto' : '';
+        mark.classList.remove('missing');
+        mark.title = !known || !auto ? '' : `Automatic: ${entry.value}% (computed from the mesh vs the base body). Move the slider to save your own value.`;
+        reset.hidden = !known || auto;
+        reset.textContent = 'auto';
+        reset.title = `Back to the automatic value (${entry.value}%)`;
+        continue;
+      }
       mark.textContent = !known ? '' : auto ? (entry ? 'auto' : 'rebuild for auto') : '';
       mark.classList.toggle('missing', auto && known && !entry);
       mark.title = !known || !auto ? '' : entry
@@ -883,19 +996,28 @@ async function showComposite(modal, host, { readOnly }) {
     const donorTitle = source => (layerLists.get(race)?.layers || []).find(l => `set:${l.set}` === source)?.title ?? null;
     if (readOnly) {
       const saved = info.saved;
-      const changed = saved && (saved.join !== choice.join || saved.source !== choice.source);
+      const changed = saved && (saved.join !== choice.join || saved.source !== choice.source || !!saved.bare_shin !== !!choice.bare_shin);
       shoeText.replaceChildren(h('span', { text: shoesText(choice, donorTitle(choice.source)) }),
         changed ? h('span', { class: 'changed', title: 'The shoes were changed after the approval: approve it again from Aligned', text: ` shoes changed: now ${shoesText(saved, donorTitle(saved.source))}` }) : '');
       return;
     }
     joinPicker.set(Object.entries(SHOE_JOINS).filter(([join]) => info.joins[join]?.outfit).map(([join, j]) => [join, j.label]), choice.join);
     const options = [...(info.joins[choice.join].own ? [['own', 'Own (this set)']] : []),
-      ...shoeDonors(race, choice.join).map(l => [`set:${l.set}`, `${l.title} · ${l.stage}`]), ['bare', 'Barefoot']];
+      ...shoeDonors(race, choice.join).map(l => [`set:${l.set}`, `${l.stage === 'completed' ? '* ' : ''}${l.title} · ${l.stage}`]), ['bare', 'Barefoot']];
     shoePicker.set(options, choice.source);
+    const showBareShin = choice.join === 'knee' && choice.source.startsWith('set:');
+    bareShinLabel.hidden = !showBareShin;
+    bareShinInput.checked = !!choice.bare_shin;
+    bareShinInput.disabled = shoesAllBusy;
     const auto = info.auto;
-    const isAuto = auto.join === choice.join && auto.source === choice.source;
-    autoButton.disabled = isAuto && !info.saved && !shoePicks[race];
+    const isAuto = auto.join === choice.join && auto.source === choice.source && !choice.bare_shin;
+    autoButton.disabled = shoesAllBusy || (isAuto && !info.saved && !shoePicks[race]);
     autoButton.title = `Back to the automatic choice: ${shoesText(auto)}${auto.reason ? ` (${auto.reason})` : ''}`;
+    const shoeRaces = raceOrder().filter(r => !!shoesInfo(r));
+    shoesAllButton.hidden = shoeRaces.length <= 1;
+    shoesAllButton.disabled = shoesAllBusy || !!item?.error;
+    shoesAllButton.textContent = shoesAllBusy ? 'Applying...' : 'All';
+    shoesAllButton.title = `Apply ${shoesText(choice, donorTitle(choice.source))} to all ${shoeRaces.length} races with shoes`;
     autoHint.textContent = `Auto: ${shoesText(auto)}${isAuto ? ' (shown)' : ''}${auto.reason ? ` - ${auto.reason}` : ''}`;
     autoHint.title = auto.reason || '';
   }
@@ -972,12 +1094,19 @@ async function showComposite(modal, host, { readOnly }) {
    *  "Mirrored in 3D" for a unit whose layer build is mirrored already. */
   function drawMirror() {
     const m = mirrorInfo(race);
-    const words = c => (c ? `${MIRROR_SIDES[c.side]} (centre snap ${(+c.snap).toFixed(1)}%)` : 'None');
+    const words = c => {
+      if (!c) return 'None';
+      if (c.side) return `${MIRROR_SIDES[c.side]} (centre snap ${(+c.snap).toFixed(1)}%)`;
+      const parts = [];
+      if (c.legs) parts.push(`Legs: ${MIRROR_SIDES[c.legs]}`);
+      if (c.arms) parts.push(`Arms: ${MIRROR_SIDES[c.arms]}`);
+      return parts.join(' + ') + (c.legs ? ` (centre snap ${(+c.snap).toFixed(1)}%)` : '');
+    };
     mirrorBox.hidden = !m;
     if (!m) return;
     if (!m.possible) {
       mirrorBox.hidden = !m.in_3d;
-      for (const node of [mirrorPicker.node, snapRow, mirrorHint]) node.hidden = true;
+      for (const node of [mirrorPicker.node, mirrorLegsPicker.node, mirrorArmsPicker.node, snapRow, mirrorHint]) node.hidden = true;
       mirrorText.hidden = false;
       mirrorText.replaceChildren(h('span', { title: 'This unit\'s layers were built mirrored (the 3D tab\'s Mirror choice): Back to 3D changes it', text: `Mirrored in 3D: ${words(m.in_3d)}` }));
       return;
@@ -990,11 +1119,16 @@ async function showComposite(modal, host, { readOnly }) {
           ? h('span', { class: 'changed', title: 'Changed after the approval: approve it again from Aligned', text: ` changed: now ${words(m.choice)}` }) : '');
       return;
     }
-    for (const node of [mirrorPicker.node, snapRow, mirrorHint]) node.hidden = false;
+    for (const node of [mirrorPicker.node, mirrorHint]) node.hidden = false;
     mirrorText.hidden = true;
     const choice = mirrorChoice(race);
-    mirrorPicker.set(Object.entries(MIRROR_SIDES), choice?.side ?? 'none');
-    snapRow.hidden = !choice;
+    const whole = choice?.side ?? 'none';
+    mirrorPicker.set(Object.entries(MIRROR_SIDES), whole);
+    mirrorLegsPicker.node.hidden = whole !== 'none';
+    mirrorArmsPicker.node.hidden = whole !== 'none';
+    mirrorLegsPicker.set(Object.entries(MIRROR_SIDES), choice?.legs ?? 'none');
+    mirrorArmsPicker.set(Object.entries(MIRROR_SIDES), choice?.arms ?? 'none');
+    snapRow.hidden = !(choice && (choice.side || choice.legs));
     snapInput.max = m.snap_max ?? 3;
     snapInput.step = m.snap_step ?? 0.1;
     if (choice && document.activeElement !== snapInput) snapInput.value = choice.snap;
@@ -1238,6 +1372,22 @@ async function showComposite(modal, host, { readOnly }) {
       const where = queueText(bareInfo(r)?.queue);
       nodes.push(h('div', { class: 'warn', text: `Bare layers of ${pretty(r)}: stale: built with older layer code. ${where ? `Rebuild ${where}.` : 'Not queued: select that race and use Rebuild, or Rebuild stale in the Queue tab.'}` }));
     }
+    if (item?.aligned_judge) {
+      const aj = item.aligned_judge;
+      if (aj.pending) {
+        nodes.push(h('div', { class: 'warn', text: `Auto judging: ${aj.step || aj.state || 'queued'}` }));
+      } else if (aj.state === 'failed') {
+        nodes.push(h('div', { class: 'warn', text: `Auto judging failed: ${aj.error || 'see Queue tab'}` }));
+      } else if (aj.done) {
+        const flagged = aj.needs_manual_review || [];
+        const rinfo = aj.races?.[race];
+        const summary = rinfo ? `${pretty(race)}: ${rinfo.action}${rinfo.join ? ` (${rinfo.join})` : ''}${rinfo.reason ? ` — ${rinfo.reason}` : ''}` : 'done';
+        nodes.push(h('div', { class: 'layer-row', text: `Auto judged: ${summary}` }));
+        if (flagged.length) {
+          nodes.push(h('div', { class: 'warn', text: 'Needs manual review: ' + flagged.map(f => `${pretty(f.race)} (${f.reason})`).join('; ') }));
+        }
+      }
+    }
     if (item?.not_converted?.length) nodes.push(h('div', { class: 'layer-row', text: 'Not converted: ' + item.not_converted.map(n => pretty(n.race)).join(', ') }));
     notes.replaceChildren(h('h3', { text: 'Layers' }), ...nodes);
   }
@@ -1250,8 +1400,16 @@ async function showComposite(modal, host, { readOnly }) {
 
   function applyAmounts() {
     for (const entry of composed) {
-      // (a layer with a radial morph: this race's slider when it has one, else the weight the layer was composed with - a donor's own)
-      const extra = entry.morphGroup && hasGroup(race, entry.morphGroup) ? { [MORPH_GROUPS[entry.morphGroup]]: morphWeight(entry.morphGroup, amountOf(race, entry.morphGroup)) } : undefined;
+      // (a layer with extra morphs: this race's slider when it has one, else the weight the layer was composed with - a donor's own)
+      let extra;
+      if (entry.morphGroups) {
+        extra = {};
+        for (const [group, own] of Object.entries(entry.morphGroups)) {
+          const value = hasGroup(race, group) ? amountOf(race, group) : own;
+          if (typeof value === 'number') extra[MORPH_GROUPS[group]] = morphWeight(group, value);
+        }
+        if (!Object.keys(extra).length) extra = undefined;
+      }
       if (entry.group) viewer.setLayerMorph(entry.key, amountOf(race, entry.group) / 100, entry.shoulders ? amountOf(race, 'shoulders') / 100 : null, extra);
       else if (extra) viewer.setLayerMorph(entry.key, entry.morph, null, extra);
     }
@@ -1364,7 +1522,7 @@ async function showComposite(modal, host, { readOnly }) {
       return;
     }
     if (!viewer.hasModel) setMessage('Loading...');
-    const result = await viewer.compose(layers, { view: first ? carry.view : null, relative });
+    const result = await viewer.compose(layers, { reframe: first, relative });
     if (mine !== renderSeq || !host.isCurrent() || !result.applied) return;
     infoByKey = result.info;
     failures = result.failed;
@@ -1378,6 +1536,7 @@ async function showComposite(modal, host, { readOnly }) {
 
   async function selectRace(next) {
     if (!next || next === race) return;
+    const keepNeon = neonChosen();
     race = next;
     generation++;
     // synchronously, before any await: the sliders on screen belong to the old race and must not save into the new one
@@ -1388,9 +1547,161 @@ async function showComposite(modal, host, { readOnly }) {
     carry.race = race;
     storage.set('aligned.race', race);
     donors.gloves = donors.boots = 'own';
+    if (backupAvailable()) {                        // the version list belongs to a race: an iteration goes back to Current
+      chosen = keepNeon ? neonFinal(entriesOf(next))?.id ?? CURRENT : CURRENT;      // Neon's finished version stays chosen from race to race
+      if (!showingBackup) item = chosenItem();
+      updateCompareBar();
+      loadVersions();
+    }
     // a kept list (even an out-of-date one, read again behind it) draws at once; only a race never read waits for its list
     await ensureLayers(race, { onChange: () => { if (host.isCurrent() && race === next) render(); } });
-    if (host.isCurrent() && race === next) render({ relative: true });
+    if (host.isCurrent() && race === next) {
+      render({ relative: true });
+      prefetchOtherVersion(next);
+    }
+  }
+
+  // ---- Experiment A before/after backup comparison ----------------------------------------------------------
+  const backupAvailable = () => !!(readOnly && liveItem?.backup?.available);
+
+  // ---- every iteration (versions.js): the list of the shown race ---------------------------------------------
+  const entriesOf = r => versions?.races?.[r] || [];
+  const chosenEntry = () => entriesOf(race).find(e => e.id === chosen) ?? null;
+  /** The item of the chosen version: the live item, or an iteration laid over the original (needs the backup item). */
+  const chosenItem = () => { const entry = chosenEntry(); return entry && backupItem ? versionItem(liveItem, backupItem, race, entry) : liveItem; };
+  const neonChosen = () => { const neon = neonFinal(entriesOf(race)); return !!neon && chosen === neon.id; };
+  const neonShown = () => !showingBackup && neonChosen();
+  const showNeon = () => { const neon = neonFinal(entriesOf(race)); if (neon) pickVersion(neon.id); };
+  const shownKey = () => (showingBackup ? ORIGINAL : chosen);
+  const drawVersions = () => versionList.draw(backupAvailable() && (versions || versionsNote) ? entriesOf(race) : null, shownKey(), versionsNote);
+
+  async function loadVersions() {
+    if (!backupAvailable()) return;
+    try {
+      versions = await fetchVersions(liveItem.name);
+      versionsNote = '';
+    } catch (error) {
+      versionsNote = `Version list not loaded: ${error.message}`;
+    }
+    if (host.isCurrent()) updateCompareBar();
+  }
+
+  async function pickVersion(key) {
+    if (key !== ORIGINAL) chosen = key;
+    await setBackupView(key === ORIGINAL);
+  }
+
+  function updateModalBadges() {
+    const entry = chosenEntry();
+    const extra = showingBackup ? [badge('Original (before)', 'warn', `Viewing backup snapshot ${liveItem?.backup?.name || ''}`)]
+      : entry ? [badge(`Showing ${entryText(entry)}`, 'info', entry.note)]
+        : backupAvailable() && versions ? [badge('Showing Current (live)', 'info', 'The version that is live now')] : [];
+    modal.setBadges([badge(card.stage || (readOnly ? 'completed' : 'aligned')), ...extra, ...(card.badges || []).map(b => badge(b.text, b.tone, b.title))]);
+  }
+
+  function updateCompareBar() {
+    const on = backupAvailable();
+    compareBar.hidden = !on;
+    if (!on) return;
+    neonBtn.hidden = !neonFinal(entriesOf(race));
+    neonBtn.classList.toggle('on', neonShown());
+    neonBtn.setAttribute('aria-pressed', String(neonShown()));
+    const mainShown = !showingBackup && !neonShown();
+    currentBtn.classList.toggle('on', mainShown);
+    backupBtn.classList.toggle('on', showingBackup);
+    backupBtn.classList.toggle('backup-on', showingBackup);
+    currentBtn.setAttribute('aria-pressed', String(mainShown));
+    backupBtn.setAttribute('aria-pressed', String(showingBackup));
+    const entry = chosenEntry();
+    const name = entry ? entryName(entry) : 'Current';
+    const mainEntry = neonChosen() ? null : entry;                  // Neon's finished version has its own button
+    currentBtn.textContent = mainEntry ? name : 'Current';
+    currentBtn.title = `Show ${mainEntry ? entryText(mainEntry) : 'the live version'}${neonChosen() ? '' : ' (B)'}`;
+    shortcutHint.textContent = `Hold Space: Amount 0. B: toggle ${name} / Original.${neonBtn.hidden ? '' : ' N: toggle Neon / Current.'}${versions ? ' Up / Down or [ ]: other versions.' : ''} F: feet side view (Shift+F: other side). G: reset view.`;
+    drawVersions();
+    updateModalBadges();
+  }
+
+  function ensureBackupItem() {
+    if (backupItem) return Promise.resolve(backupItem);
+    if (!backupAvailable()) return Promise.resolve(null);
+    if (!backupPromise) {
+      backupPromise = api.item(card.id, { backup: 1 }).then(data => {
+        backupItem = data;
+        return data;
+      }, error => {
+        backupPromise = null;
+        throw error;
+      });
+    }
+    return backupPromise;
+  }
+
+  /** Pre-fetch the inactive version's GLBs for race `r` so pressing B or clicking Current/Backup swaps instantaneously. */
+  function prefetchOtherVersion(r) {
+    if (!backupAvailable() || !r) return;
+    const other = showingBackup ? chosenItem() : backupItem;
+    if (!other) return;
+    for (const m of modulesOf()) {
+      for (const url of Object.values(other.builds?.[keyOf(r, m)]?.slots || {})) {
+        if (url && !hasGlb(url)) fetchGlb(url).catch(() => {});
+      }
+    }
+  }
+
+  async function setBackupView(wantBackup) {
+    if (!backupAvailable()) return;
+    wantBackup = !!wantBackup;
+    const mine = ++viewSeq;
+    if ((wantBackup || chosen !== CURRENT) && !backupItem) {          // an iteration is laid over the original too
+      backupBtn.disabled = true;
+      status.textContent = 'Loading backup...';
+      try {
+        await ensureBackupItem();
+      } catch (error) {
+        toast(`Backup not available: ${error.message}`);
+        if (mine === viewSeq) { chosen = CURRENT; updateCompareBar(); }
+        return;
+      } finally {
+        backupBtn.disabled = false;
+        status.textContent = '';
+      }
+      if (!host.isCurrent() || mine !== viewSeq) return;
+    }
+    showingBackup = wantBackup;
+    item = showingBackup ? backupItem : chosenItem();
+    updateCompareBar();
+    status.textContent = 'Loading version...';
+    await render({ relative: false, first: false });       // preserve exact camera orbit / zoom / pan!
+    if (mine === viewSeq) status.textContent = '';
+    prefetchOtherVersion(race);
+    focusDialog();
+  }
+
+  async function refreshLive() {
+    if (!backupAvailable()) return;
+    refreshLiveBtn.disabled = true;
+    status.textContent = 'Reloading...';
+    try {
+      const fresh = await api.item(card.id, { refresh: 1 });
+      if (!host.isCurrent()) return;
+      liveItem = fresh;
+      await loadVersions();
+      if (!chosenEntry()) chosen = CURRENT;
+      if (!showingBackup) {
+        item = chosenItem();
+        updateCompareBar();
+        await render({ relative: false, first: false });   // preserve camera!
+      }
+      prefetchOtherVersion(race);
+      toast('Reloaded latest Experiment A files', { ms: 2000 });
+    } catch (error) {
+      toast(`Reload failed: ${error.message}`);
+    } finally {
+      refreshLiveBtn.disabled = false;
+      status.textContent = '';
+      focusDialog();
+    }
   }
 
   // ---- saving ----------------------------------------------------------------------------------------------
@@ -1400,7 +1711,6 @@ async function showComposite(modal, host, { readOnly }) {
     enqueue(async () => {
       const result = await api.amount({ id: setId, race: r, group, value, rev: item.rev });
       if (typeof result?.rev === 'number') item.rev = result.rev;
-      invalidateLists();                              // (the lists carry this set's Amounts)
       // the server's own map when it sends one (the first Gloves / Boots save also turns an older `limbs` value into the two)
       if (result?.amount && typeof result.amount === 'object') item.decisions.amount = result.amount;
       else item.decisions.amount = { ...(item.decisions.amount || {}), [r]: { ...(item.decisions.amount?.[r] || {}), [group]: value } };
@@ -1429,7 +1739,6 @@ async function showComposite(modal, host, { readOnly }) {
     enqueue(async () => {
       const result = await api.amount({ id: setId, race: r, group, value: null, rev: item.rev });
       if (typeof result?.rev === 'number') item.rev = result.rev;
-      invalidateLists();
       if (item.id !== setId) return;
       forget();                                       // (an earlier queued save of this slider wrote its value into the item meanwhile)
       if (result?.auto && item.auto_amount) item.auto_amount[r] = result.auto;
@@ -1451,11 +1760,18 @@ async function showComposite(modal, host, { readOnly }) {
     enqueue(async () => {
       const result = await api.shoes({ id: owner.setId, race: owner.race, ...choice, rev: item.rev });
       if (typeof result?.rev === 'number') item.rev = result.rev;
-      invalidateLists();                              // (the lists carry each outfit's shoe choice)
       if (result?.shoes) item.decisions.shoes = result.shoes;
+      if (result?.amount && typeof result.amount === 'object') {
+        item.decisions.amount = result.amount;
+        if (amounts[owner.race]) {
+          for (const g of ['shoes', 'boot_tops', 'boot_top_fit', 'shoe_fit', 'shoe_height', 'toe_point', 'sole_level', 'shoe_pitch']) delete amounts[owner.race][g];
+        }
+      }
+      if (result?.auto_amount && item.id === owner.setId && item.auto_amount) item.auto_amount[owner.race] = result.auto_amount;
       if (result?.state && item.id === owner.setId) item.shoes[owner.race] = result.state;
+      if (Array.isArray(result?.amount_groups) && item.id === owner.setId && item.amount_groups) item.amount_groups[owner.race] = result.amount_groups;
       // a poll that reloaded the item while this was being saved showed the older choice again: draw the saved one
-      if (!shoePicks[owner.race] && host.isCurrent() && item.id === owner.setId && race === owner.race) render();
+      if (host.isCurrent() && item.id === owner.setId && race === owner.race) { drawControls(); applyAmounts(); if (!shoePicks[owner.race]) render(); }
     }).catch(async error => {
       if (!error.conflict) toast(`Shoes not saved: ${error.message}`);
       await reload();
@@ -1473,7 +1789,6 @@ async function showComposite(modal, host, { readOnly }) {
     enqueue(async () => {
       const result = await api.hands({ id: owner.setId, race: owner.race, join: isDefault ? null : form.join, game: form.game, from: form.from ?? 'own', rev: item.rev });
       if (typeof result?.rev === 'number') item.rev = result.rev;
-      invalidateLists();                              // (the lists carry each outfit's hands choice)
       if (result?.hands) item.decisions.hands = result.hands;
       if (result?.state && item.id === owner.setId && item.hands) item.hands[owner.race] = result.state;
       if (handPicks[owner.race] === form) delete handPicks[owner.race];          // saved: the item says the same now
@@ -1512,7 +1827,14 @@ async function showComposite(modal, host, { readOnly }) {
     mirrorPicks[race] = choice;
     drawControls();
     enqueue(async () => {
-      const result = await api.alignedMirror({ id: owner.setId, race: owner.race, side: choice ? choice.side : 'none', ...(choice ? { snap: choice.snap } : {}), rev: item.rev });
+      const result = await api.alignedMirror({
+        id: owner.setId, race: owner.race,
+        side: choice?.side || 'none',
+        ...(choice?.legs ? { legs: choice.legs } : {}),
+        ...(choice?.arms ? { arms: choice.arms } : {}),
+        ...(choice ? { snap: choice.snap } : {}),
+        rev: item.rev,
+      });
       if (typeof result?.rev === 'number') item.rev = result.rev;
       if (result?.build === 'queued' || result?.build === 'building') toast('Mirroring this race...', { ms: 2000 });
       if (host.isCurrent() && item.id === owner.setId) await reload({ quiet: true });   // the build of the unit is the chosen one now
@@ -1654,7 +1976,6 @@ async function showComposite(modal, host, { readOnly }) {
     enqueue(async () => {
       const result = await api[FITS[key].call]({ id: owner.setId, race: owner.race, on, rev: item.rev });
       if (typeof result?.rev === 'number') item.rev = result.rev;
-      invalidateLists();
       if (result?.[key]) item.decisions[key] = result[key];
       if (result?.state && item.id === owner.setId && item[key]) item[key][owner.race] = result.state;
       if (fitPicks[key][owner.race] === on) delete fitPicks[key][owner.race];     // saved: the item says the same now
@@ -1674,9 +1995,9 @@ async function showComposite(modal, host, { readOnly }) {
     enqueue(async () => {
       const result = await api.shoes({ id: owner.setId, race: owner.race, join: null, rev: item.rev });
       if (typeof result?.rev === 'number') item.rev = result.rev;
-      invalidateLists();
       if (result?.shoes) item.decisions.shoes = result.shoes;
       if (result?.state && item.id === owner.setId) { item.shoes[owner.race] = result.state; delete shoePicks[owner.race]; }
+      if (Array.isArray(result?.amount_groups) && item.id === owner.setId && item.amount_groups) item.amount_groups[owner.race] = result.amount_groups;
       if (host.isCurrent() && race === owner.race) drawControls();
     }).catch(async error => {
       if (!error.conflict) toast(`Shoes not saved: ${error.message}`);
@@ -1686,12 +2007,74 @@ async function showComposite(modal, host, { readOnly }) {
     focusDialog();
   }
 
+  /** Apply the shown race's shoe join and source (own, barefoot, or donor outfit) to every race that supports it (single batch write). */
+  function allShoes() {
+    const info0 = shoesInfo(race);
+    const choice = info0 ? shoeChoice(race) : null;
+    if (readOnly || !info0 || !choice || shoesAllBusy) return;
+    const setId = item.id;
+    const targets = raceOrder().filter(r => !!shoesInfo(r));
+    if (!targets.length) return;
+    const donorTitle = (layerLists.get(race)?.layers || []).find(l => `set:${l.set}` === choice.source)?.title ?? null;
+    const label = shoesText(choice, donorTitle);
+    shoesAllBusy = true;
+    drawShoes();
+    enqueue(async () => {
+      try {
+        if (item.id !== setId) return;
+        const result = await api.shoes({ id: setId, all: true, join: choice.join, source: choice.source, ...(choice.bare_shin ? { bare_shin: true } : {}), rev: item.rev });
+        if (typeof result?.rev === 'number') item.rev = result.rev;
+        if (result?.shoes) item.decisions.shoes = result.shoes;
+        if (result?.amount && typeof result.amount === 'object') {
+          item.decisions.amount = result.amount;
+          for (const r of result?.applied || []) {
+            if (amounts[r]) {
+              for (const g of ['shoes', 'boot_tops', 'boot_top_fit', 'shoe_fit', 'shoe_height', 'toe_point', 'sole_level', 'shoe_pitch']) delete amounts[r][g];
+            }
+          }
+        }
+        if (item.id === setId && result?.auto_amount && item.auto_amount) {
+          for (const [r, auto] of Object.entries(result.auto_amount)) if (auto) item.auto_amount[r] = auto;
+        }
+        if (item.id === setId && result?.states) {
+          for (const [r, state] of Object.entries(result.states)) {
+            if (state) item.shoes[r] = state;
+            shoePicks[r] = state?.choice ?? choice;
+          }
+          if (result?.amount_groups && item.amount_groups) {
+            for (const [r, grps] of Object.entries(result.amount_groups)) {
+              if (Array.isArray(grps)) item.amount_groups[r] = grps;
+            }
+          }
+        }
+        const applied = (result?.applied || []).length;
+        const skipped = (result?.skipped || []).map(pretty);
+        const skipText = skipped.length ? ` (skipped ${skipped.join(', ')})` : '';
+        toast(`Shoes set to ${label} on ${applied} race${applied === 1 ? '' : 's'}${skipText}`, { ms: 4000 });
+      } finally {
+        shoesAllBusy = false;
+        if (host.isCurrent() && item.id === setId) { drawControls(); applyAmounts(); render(); }
+      }
+    }).catch(async error => {
+      shoesAllBusy = false;
+      if (!error.conflict) toast(`Shoes not applied to all races: ${error.message}`);
+      await reload();
+    });
+    focusDialog();
+  }
+
   async function reload({ quiet = false } = {}) {
     try {
       const fresh = await api.item(card.id);
       if (!host.isCurrent()) return;
-      noteRebuilt(item, fresh);
-      item = fresh;
+      if (backupAvailable()) {                             // keep Original / the chosen iteration on screen
+        noteRebuilt(liveItem, fresh);
+        liveItem = fresh;
+        item = showingBackup ? backupItem : chosenItem();
+      } else {
+        noteRebuilt(item, fresh);
+        item = fresh;
+      }
       generation++;
       for (const key of Object.keys(amounts)) delete amounts[key];   // the saved values are the truth again
       for (const key of Object.keys(shoePicks)) delete shoePicks[key];
@@ -1702,7 +2085,7 @@ async function showComposite(modal, host, { readOnly }) {
       // (the Decimate sliders are NOT saved values: a form that differs from the saved choice stays a preview; one that is the same goes)
       for (const key of Object.keys(decForms)) if (!decInfo(key) || sameDec(decForms[key], decSaved(key))) delete decForms[key];
       for (const picks of Object.values(fitPicks)) for (const key of Object.keys(picks)) delete picks[key];
-      if (!raceList().includes(race)) race = raceList().includes(carry.race) ? carry.race : raceList()[0] ?? null;
+      if (!raceList().includes(race)) race = raceOrder()[0] ?? null;
       // a race whose builds changed has a new raceSig: its kept list is read again (the shown one now, the others in prefetchAll)
       const shown = race;
       if (race) await ensureLayers(race, { quiet, onChange: () => { if (host.isCurrent() && race === shown) render(); } });
@@ -1739,14 +2122,31 @@ async function showComposite(modal, host, { readOnly }) {
     const mirroring = raceList().some(mirrorBusy);        // a mirror build on its way (seconds; not in item.builds until it is published)
     const stitching = raceList().some(stitchBusy);        // a chosen Stitch method whose pack is on its way (its limb slots are not in item.builds until it is published)
     const baking = raceList().some(bakeBusy);             // a Decimate bake on its way (seconds)
-    const busy = all.some(buildBusy) || aligning || mirroring || stitching || baking;
+    const judging = !!item?.aligned_judge?.pending;       // automatic visual judging queued or running
+    const busy = all.some(buildBusy) || aligning || mirroring || stitching || baking || judging;
     const stalled = all.some(b => b?.task?.state === 'stalled') || raceList().some(r => alignInfo(r)?.on && alignInfo(r).task?.state === 'stalled');
-    if (!holding) status.textContent = busy ? (stalled ? 'Layer build stalled...' : all.some(buildBusy) ? 'Building layers...' : aligning ? 'Building hand-aligned arms...' : mirroring ? 'Mirroring...' : stitching ? 'Building the stitch pieces...' : 'Baking...') : '';
+    if (!holding) status.textContent = busy ? (stalled ? 'Layer build stalled...' : all.some(buildBusy) ? 'Building layers...' : aligning ? 'Building hand-aligned arms...' : mirroring ? 'Mirroring...' : stitching ? 'Building the stitch pieces...' : baking ? 'Baking...' : `Auto judging (${item?.aligned_judge?.step || item?.aligned_judge?.state || 'queued'})...`) : '';
     if (busy && !timer) timer = setInterval(() => reload({ quiet: true }), 2500);
     if (!busy && timer) { clearInterval(timer); timer = null; }
   }
 
   // ---- verbs -------------------------------------------------------------------------------------------------
+  async function queueAutoJudge() {
+    if (judgeBusy || !item) return;
+    judgeBusy = true;
+    judgeButton.disabled = true;
+    try {
+      const res = await api.queuePost({ op: 'aligned_judge', id: item.id, force: !!item.aligned_judge?.done });
+      toast(res.already_open ? 'Auto judging is already queued or running for this set' : 'Queued automatic visual judging (Gemini 4 Neon Medium)', { ms: 5000 });
+    } catch (error) {
+      toast(`Auto judging failed: ${error.message}`, { ms: 7000 });
+    } finally {
+      judgeBusy = false;
+    }
+    refresh().catch(() => {});
+    await reload({ quiet: true });
+  }
+
   async function rebuild() {
     notice = [];
     invalidateLists();
@@ -1883,6 +2283,11 @@ async function showComposite(modal, host, { readOnly }) {
       const sent = seenIds();
       const block = approveBlock({ ignoreApproving: true });
       if (generation !== clicked.generation || JSON.stringify(sent) !== clicked.ids || block) { viewChanged(block); return; }
+      if (host.isCurrent()) {
+        modal.setBadges([badge(card.stage || (readOnly ? 'completed' : 'aligned')), badge('Approving...', 'info', 'Approval in progress'),
+          ...(card.badges || []).map(b => badge(b.text, b.tone, b.title))]);
+        status.textContent = 'Approving...';
+      }
       notice = [];
       let refused = null;
       const result = await host.actThenAdvance(card, 'approve', {   // no await between the check above and the request
@@ -1893,7 +2298,11 @@ async function showComposite(modal, host, { readOnly }) {
       if (!result && refused?.conflict && host.isCurrent()) await explainRefusal(sent, refused);
     } finally {
       approving = false;
-      if (host.isCurrent()) updateApprove();
+      if (host.isCurrent()) {
+        modal.setBadges([badge(card.stage || (readOnly ? 'completed' : 'aligned')), ...(card.badges || []).map(b => badge(b.text, b.tone, b.title))]);
+        status.textContent = '';
+        updateApprove();
+      }
     }
   }
 
@@ -1927,10 +2336,37 @@ async function showComposite(modal, host, { readOnly }) {
       if (!event.repeat) raceStep(1);
       return true;
     }
+    if (event.key.toLowerCase() === 'f') {            // straight side view lined up with the bottom of the feet (user 2026-12-15)
+      event.preventDefault();
+      if (!event.repeat) viewer.viewFeetSide({ opposite: event.shiftKey });
+      return true;
+    }
+    if (event.key.toLowerCase() === 'g') {            // return camera to normal/home view (user 2026-12-15)
+      event.preventDefault();
+      if (!event.repeat) viewer.resetView();
+      return true;
+    }
+    if (backupAvailable() && versions && ['ArrowUp', 'ArrowDown', '[', ']'].includes(event.key)) {   // step through the version list
+      event.preventDefault();
+      const keys = listKeys(entriesOf(race));
+      const step = event.key === 'ArrowUp' || event.key === '[' ? -1 : 1;
+      const next = keys[Math.min(keys.length - 1, Math.max(0, keys.indexOf(shownKey()) + step))];
+      if (next !== shownKey()) pickVersion(next);
+      return true;
+    }
+    if (backupAvailable() && event.key.toLowerCase() === 'n' && !neonBtn.hidden) {   // Neon's finished version vs Current (user 2026-12-26)
+      event.preventDefault();
+      if (!event.repeat) { if (neonShown()) pickVersion(CURRENT); else showNeon(); }
+      return true;
+    }
+    if (backupAvailable() && event.key.toLowerCase() === 'b') {   // Experiment A: toggle Current vs Backup (user 2026-12-25)
+      event.preventDefault();
+      if (!event.repeat) setBackupView(!showingBackup);
+      return true;
+    }
     return false;
   });
   modal.setTeardown(() => {
-    carry.view = viewer.hasModel ? viewer.getView() : carry.view;
     clearInterval(timer);
     timer = null;
     sliderEpoch++;
@@ -1945,22 +2381,26 @@ async function showComposite(modal, host, { readOnly }) {
   });
 
   // ---- start ---------------------------------------------------------------------------------------------------
-  modal.setBadges([badge(card.stage || (readOnly ? 'completed' : 'aligned')), ...(card.badges || []).map(b => badge(b.text, b.tone))]);
+  modal.setBadges([badge(card.stage || (readOnly ? 'completed' : 'aligned')), ...(card.badges || []).map(b => badge(b.text, b.tone, b.title))]);
   setMessage('Loading...');
   try {
-    item = await api.item(card.id);
+    liveItem = await api.item(card.id, host.tab === 'experiment_a' ? { refresh: 1 } : undefined);
+    item = liveItem;
   } catch (error) {
     if (host.isCurrent()) setMessage(`Details not available: ${error.message}`);
     return;
   }
   if (!host.isCurrent()) return;
-  const races = raceList();
-  race = races.includes(carry.race) ? carry.race : races.includes('human_male') ? 'human_male' : races[0] ?? null;
-  // the Worst fit first order (the Aligned tab's default): open on the race that fits worst
-  if (!readOnly && filters.alignedSort !== 'name' && fitScore(raceOrder()[0]) != null) race = raceOrder()[0];
+  updateCompareBar();
+  // Always start on the top race of the list (user 2026-12-12)
+  race = raceOrder()[0] ?? null;
+  loadVersions();                                    // needs the race; the list fills in when it arrives
   await ensureLayers(race);
   if (!host.isCurrent()) return;
   await render({ first: true });
   watch();
   prefetchAll();
+  if (backupAvailable()) {
+    ensureBackupItem().then(() => { if (host.isCurrent()) prefetchOtherVersion(race); }).catch(() => {});
+  }
 }

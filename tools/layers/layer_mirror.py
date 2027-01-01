@@ -80,17 +80,58 @@ GUARD_RINGS = 2              # the fold guard checks the faces within this many 
 
 # ----------------------------------------------------------------------------------------------------- the choice, names, fingerprint (stdlib)
 
-def normalise(side, snap=None):
-    """{'side': 'left' | 'right', 'snap': 0..SNAP_MAX in steps of SNAP_STEP} or None (`side` None / '' / 'none'). ValueError for anything else."""
-    if side in (None, '', 'none'):
+def normalise(side=None, snap=None, *, legs=None, arms=None):
+    """Normalise a Mirror in Aligned choice:
+      - Whole body: `{'side': 'left' | 'right', 'snap': 0..SNAP_MAX}` (existing format; `legs` / `arms` ignored when whole `side` is set)
+      - Partial symmetry (user 2026-12-15): `{'legs'?: 'left' | 'right', 'arms'?: 'left' | 'right', 'snap': 0..SNAP_MAX}` (at least one of
+        `legs` or `arms` set; `side` absent)
+      - None when none of `side`, `legs`, `arms` is set.
+    ValueError for anything else."""
+    if isinstance(side, dict) and snap is None and legs is None and arms is None:
+        return normalise(side.get('side'), side.get('snap'), legs=side.get('legs'), arms=side.get('arms'))
+    def _opt(val, name):
+        if val in (None, '', 'none'):
+            return None
+        if val not in SIDES:
+            raise ValueError(f'{name} must be none, left or right, got {val!r}')
+        return val
+    s_whole = _opt(side, 'mirror')
+    s_legs = _opt(legs, 'mirror legs')
+    s_arms = _opt(arms, 'mirror arms')
+    if s_whole is None and s_legs is None and s_arms is None:
         return None
-    if side not in SIDES:
-        raise ValueError(f'mirror must be none, left or right, got {side!r}')
     if snap is None:
         snap = SNAP_DEFAULT
     if isinstance(snap, bool) or not isinstance(snap, (int, float)) or not math.isfinite(snap) or not 0 <= snap <= SNAP_MAX:
         raise ValueError(f'mirror snap must be a number from 0 to {SNAP_MAX} (% of the height), got {snap!r}')
-    return {'side': side, 'snap': round(round(float(snap) / SNAP_STEP) * SNAP_STEP, 1)}
+    snap_r = round(round(float(snap) / SNAP_STEP) * SNAP_STEP, 1)
+    if s_whole is not None:
+        return {'side': s_whole, 'snap': snap_r}
+    out = {'snap': snap_r}
+    if s_legs is not None:
+        out['legs'] = s_legs
+    if s_arms is not None:
+        out['arms'] = s_arms
+    return out
+
+
+def choice_suffix(side_or_choice):
+    """Tag suffix after `SEP`: `'mleft'` / `'mright'` for whole-body mirror, `'mlr'` / `'mal'` / `'mlr_mal'` for legs/arms-only."""
+    if isinstance(side_or_choice, dict):
+        c = normalise(side_or_choice)
+        if not c:
+            raise ValueError('a mirror choice (side, legs, or arms) is required')
+        if c.get('side'):
+            return f"m{c['side']}"
+        parts = []
+        if c.get('legs'):
+            parts.append(f"ml{c['legs'][0]}")
+        if c.get('arms'):
+            parts.append(f"ma{c['arms'][0]}")
+        return '_'.join(parts)
+    if side_or_choice not in SIDES:
+        raise ValueError(f'side must be left or right, got {side_or_choice!r}')
+    return f'm{side_or_choice}'
 
 
 def source_tag(lod, source_variant=None):
@@ -98,15 +139,13 @@ def source_tag(lod, source_variant=None):
     return f'{lod}{SEP}{source_variant}' if source_variant else str(lod)
 
 
-def tag(lod, side, source_variant=None):
-    """'<lod>__mleft', '<lod>__hand__mright': the tag of a mirror build (pointer, build id, attempt folder)."""
-    if side not in SIDES:
-        raise ValueError(f'side must be left or right, got {side!r}')
-    return f'{source_tag(lod, source_variant)}{SEP}m{side}'
+def tag(lod, side_or_choice, source_variant=None):
+    """'<lod>__mleft', '<lod>__hand__mright', '<lod>__mlr', '<lod>__mlr_mal': the tag of a mirror build."""
+    return f'{source_tag(lod, source_variant)}{SEP}{choice_suffix(side_or_choice)}'
 
 
-def pointer_name(lod, side, source_variant=None):
-    return f'current_{tag(lod, side, source_variant)}.json'
+def pointer_name(lod, side_or_choice, source_variant=None):
+    return f'current_{tag(lod, side_or_choice, source_variant)}.json'
 
 
 _CODE = {}
@@ -122,17 +161,22 @@ def code_hash():
     return _CODE['hash']
 
 
-def fingerprint(source_record, side, snap):
-    """The fingerprint of the mirror build of `source_record` (a source pointer / build.json): its build id and fingerprint, the side, the
-    snap and this file. ValueError for a record without them or a bad choice."""
-    choice = normalise(side, snap)
+def fingerprint(source_record, side_or_choice, snap=None, *, legs=None, arms=None):
+    """The fingerprint of the mirror build of `source_record` (a source pointer / build.json): its build id and fingerprint, the choice,
+    the snap and this file. ValueError for a record without them or a bad choice."""
+    choice = normalise(side_or_choice, snap, legs=legs, arms=arms)
     if not choice:
-        raise ValueError('a mirror side is required')
+        raise ValueError('a mirror side (or legs / arms) is required')
     if not isinstance(source_record, dict) or not isinstance(source_record.get('build_id'), str) or not isinstance(source_record.get('fingerprint'), str):
         raise ValueError('the source record has no build id / fingerprint')
     h = hashlib.sha256()
-    for k, v in (('schema', SCHEMA), ('source', source_record['build_id']), ('source_fingerprint', source_record['fingerprint']),
-                 ('side', choice['side']), ('snap', f"{choice['snap']:.1f}"), ('code', code_hash())):
+    if choice.get('side'):
+        pairs = (('schema', SCHEMA), ('source', source_record['build_id']), ('source_fingerprint', source_record['fingerprint']),
+                 ('side', choice['side']), ('snap', f"{choice['snap']:.1f}"), ('code', code_hash()))
+    else:
+        pairs = (('schema', SCHEMA), ('source', source_record['build_id']), ('source_fingerprint', source_record['fingerprint']),
+                 ('legs', choice.get('legs') or ''), ('arms', choice.get('arms') or ''), ('snap', f"{choice['snap']:.1f}"), ('code', code_hash()))
+    for k, v in pairs:
         h.update(f'{k}={v}\n'.encode())
     return h.hexdigest()
 
@@ -150,11 +194,12 @@ def source_problem(source_record):
     return None
 
 
-def current_problem(record, source_record, side, snap):
+def current_problem(record, source_record, side_or_choice, snap=None, *, legs=None, arms=None):
     """Why the mirror build `record` (a mirror pointer / build.json) is not the mirror of `source_record` with this choice as this code makes
     it (None = it is)."""
     try:
-        want = fingerprint(source_record, side, snap)
+        choice = normalise(side_or_choice, snap, legs=legs, arms=arms)
+        want = fingerprint(source_record, choice)
     except ValueError as error:
         return str(error)
     am = record.get('aligned_mirror') if isinstance(record, dict) else None
@@ -162,8 +207,7 @@ def current_problem(record, source_record, side, snap):
         return 'not a mirror build'
     if am.get('source_build_id') != source_record['build_id']:
         return 'the source build changed'
-    choice = normalise(side, snap)
-    if am.get('side') != choice['side'] or am.get('snap') != choice['snap']:
+    if am.get('side') != choice.get('side') or am.get('legs') != choice.get('legs') or am.get('arms') != choice.get('arms') or am.get('snap') != choice.get('snap'):
         return 'another mirror choice'
     if record.get('fingerprint') != want:
         return 'the mirror code or the source changed'
@@ -476,6 +520,299 @@ def reflect_layer(V, F, role, prov, D, w=None, *, x0, game_V=None):
             'prov': np.where(prov == 'tripo', 'mirror', prov), 'mirrored': np.ones(len(F), bool), 'notes': notes}
 
 
+# --------------------------------------------------------------------------------------------- partial symmetry (legs-only / arms-only, 2026-12-15)
+
+PARTIAL_GAP_M = 0.004       # 4 mm bridge strip gap between kept and mirrored cut planes (non-degenerate manifold triangles)
+PARTIAL_BAND_M = 0.045      # 45 mm smoothstep contour transition band into the mirrored region
+ARM_CUT_OUTBOARD_M = 0.015  # 15 mm outboard of the shoulder pivot (arm.l / arm.r) = clean upper-arm loop
+
+
+def _ordered_chains(F, mask_v):
+    """Extract ordered boundary vertex chains from directed boundary edges of F whose both endpoints satisfy mask_v.
+    Returns list of (chain_verts, is_closed)."""
+    import numpy as np
+    if not len(F):
+        return []
+    he = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]], axis=0)
+    e_sorted = np.sort(he, axis=1)
+    _, idx, cnt = np.unique(e_sorted, axis=0, return_index=True, return_counts=True)
+    b_he = he[idx[cnt == 1]]
+    b_he = b_he[mask_v[b_he[:, 0]] & mask_v[b_he[:, 1]]]
+    if not len(b_he):
+        return []
+    nxt, prv = {}, {}
+    for a, b in b_he:
+        a, b = int(a), int(b)
+        nxt.setdefault(a, []).append(b)
+        prv.setdefault(b, []).append(a)
+    visited, chains = set(), []
+    for s in [v for v in nxt if v not in prv]:
+        for nb in nxt[s]:
+            if (s, nb) in visited:
+                continue
+            ch, cur = [s, nb], nb
+            visited.add((s, nb))
+            while cur in nxt:
+                cand = [x for x in nxt[cur] if (cur, x) not in visited]
+                if not cand:
+                    break
+                visited.add((cur, cand[0]))
+                ch.append(cand[0])
+                cur = cand[0]
+            chains.append((ch, False))
+    for a, b in b_he:
+        a, b = int(a), int(b)
+        if (a, b) in visited:
+            continue
+        ch, cur = [a, b], b
+        visited.add((a, b))
+        while cur in nxt:
+            cand = [x for x in nxt[cur] if (cur, x) not in visited]
+            if not cand:
+                break
+            nx = cand[0]
+            visited.add((cur, nx))
+            if nx == a:
+                chains.append((ch, True))
+                break
+            ch.append(nx)
+            cur = nx
+        else:
+            chains.append((ch, False))
+    return chains
+
+
+def _dp_bridge_open(P_a, P_b, ids_a, ids_b):
+    """Minimum-edge-length triangulation bridging two parallel-oriented chains ids_a and ids_b (consistent outward winding with A)."""
+    import numpy as np
+    n, m = len(ids_a), len(ids_b)
+    if n < 2 or m < 2:
+        return []
+    INF = 1e30
+    dp = np.full((n, m), INF)
+    par = np.zeros((n, m), np.int8)
+    dp[0, 0] = 0.0
+    Dab = np.linalg.norm(P_a[:, None, :] - P_b[None, :, :], axis=2)
+    for i in range(n):
+        for j in range(m):
+            if i == 0 and j == 0:
+                continue
+            c1 = dp[i - 1, j] + Dab[i, j] if i > 0 else INF
+            c2 = dp[i, j - 1] + Dab[i, j] if j > 0 else INF
+            if c1 <= c2:
+                dp[i, j], par[i, j] = c1, 1
+            else:
+                dp[i, j], par[i, j] = c2, 2
+    tris = []
+    i, j = n - 1, m - 1
+    while i > 0 or j > 0:
+        if par[i, j] == 1:
+            a0, a1, b0 = ids_a[i - 1], ids_a[i], ids_b[j]
+            if len({a0, a1, b0}) == 3:
+                tris.append((a1, a0, b0))
+            i -= 1
+        else:
+            a0, b0, b1 = ids_a[i], ids_b[j - 1], ids_b[j]
+            if len({a0, b0, b1}) == 3:
+                tris.append((a0, b0, b1))
+            j -= 1
+    return tris
+
+
+def _dp_bridge_closed(P_a, P_b, ids_a, ids_b):
+    import numpy as np
+    k = int(np.argmin(np.linalg.norm(P_b - P_a[0], axis=1)))
+    ids_b_rot = ids_b[k:] + ids_b[:k]
+    P_b_rot = np.roll(P_b, -k, axis=0)
+    return _dp_bridge_open(
+        np.vstack([P_a, P_a[:1]]), np.vstack([P_b_rot, P_b_rot[:1]]),
+        list(ids_a) + [ids_a[0]], list(ids_b_rot) + [ids_b_rot[0]],
+    )
+
+
+def _split_plane(V, F, D, w, signed_d):
+    import numpy as np
+    from outfit_mirror import split_faces
+    V, D = np.array(V, np.float64), np.array(D, np.float64)
+    w = None if w is None else np.array(w, np.float64)
+    d = np.array(signed_d, np.float64)
+    d[np.abs(d) <= PLANE_EPS_M] = 0.0
+    sp = split_faces(F, d)
+    if len(sp['pairs']):
+        a, b, t = sp['pairs'][:, 0], sp['pairs'][:, 1], sp['t'][:, None]
+        V = np.concatenate([V, V[a] + t * (V[b] - V[a])])
+        D = np.concatenate([D, D[a] + t * (D[b] - D[a])])
+        if w is not None:
+            w = np.concatenate([w, w[a] + sp['t'] * (w[b] - w[a])])
+        d = np.concatenate([d, np.zeros(len(a))])
+    return V, D, w, sp['pos'][0], sp['pos'][1], sp['neg'][0], sp['neg'][1], (d == 0.0)
+
+
+def _blend_and_stitch(V_keep, F_keep, role_keep, prov_keep, D_keep, w_keep, cut_keep_mask,
+                      V_rep, F_rep, role_rep, prov_rep, D_rep, w_rep, cut_rep_mask,
+                      dist_rep, *, band_m=PARTIAL_BAND_M, guard=True):
+    """Smoothly blend V_rep's cut boundary onto V_keep's contour over band_m and stitch their matched boundary chains."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+    ch_keep = _ordered_chains(F_keep, cut_keep_mask)
+    ch_rep = _ordered_chains(F_rep, cut_rep_mask)
+    V_rep, D_rep = V_rep.copy(), D_rep.copy()
+    w_rep = None if w_rep is None else w_rep.copy()
+
+    matched, used_k = [], set()
+    for cr, cl_r in ch_rep:
+        c_r = V_rep[cr].mean(0)
+        best = None
+        for ki, (ck, cl_k) in enumerate(ch_keep):
+            if ki in used_k or cl_k != cl_r:
+                continue
+            dist = float(np.linalg.norm(V_keep[ck].mean(0) - c_r))
+            if best is None or dist < best[0]:
+                best = (dist, ki)
+        if best is not None and best[0] < 0.25:
+            used_k.add(best[1])
+            matched.append((ch_keep[best[1]], (cr, cl_r)))
+
+    rep_b_verts, rep_b_dv, rep_b_dd, rep_b_dw = [], [], [], []
+    for (ck, cl_k), (cr, cl_r) in matched:
+        segs = list(zip(ck, ck[1:] + ([ck[0]] if cl_k else [])))
+        for vr in reversed(cr):
+            p = V_rep[vr]
+            best_d2, best_q, best_dq, best_wq = 1e30, p, D_rep[vr], (0.0 if w_rep is None else w_rep[vr])
+            for u, v in segs:
+                a, b = V_keep[u], V_keep[v]
+                ab = b - a
+                l2 = float(np.dot(ab, ab))
+                t = float(np.clip(np.dot(p - a, ab) / l2, 0.0, 1.0)) if l2 > 1e-16 else 0.0
+                q = a + t * ab
+                d2 = float(np.dot(p - q, p - q))
+                if d2 < best_d2:
+                    best_d2, best_q = d2, q
+                    best_dq = D_keep[u] + t * (D_keep[v] - D_keep[u])
+                    if w_keep is not None and w_rep is not None:
+                        best_wq = w_keep[u] + t * (w_keep[v] - w_keep[u])
+            rep_b_verts.append(vr)
+            rep_b_dv.append(best_q - p)
+            rep_b_dd.append(best_dq - D_rep[vr])
+            if w_rep is not None:
+                rep_b_dw.append(best_wq - w_rep[vr])
+
+    if rep_b_verts:
+        bv = np.asarray(rep_b_verts, np.int64)
+        bdv, bdd = np.asarray(rep_b_dv, np.float64), np.asarray(rep_b_dd, np.float64)
+        bdw = np.asarray(rep_b_dw, np.float64) if w_rep is not None else None
+        tree_b = cKDTree(V_rep[bv])
+        s = np.maximum(dist_rep, 0.0)
+        in_band = s < band_m
+        if in_band.any():
+            idx_band = np.flatnonzero(in_band)
+            k_nn = min(4, len(bv))
+            dists, idxs = tree_b.query(V_rep[idx_band], k=k_nn)
+            if k_nn == 1:
+                dists, idxs = dists[:, None], idxs[:, None]
+            wts = 1.0 / np.maximum(dists, 1e-5)
+            wts /= wts.sum(1, keepdims=True)
+            u = np.clip(1.0 - s[idx_band] / band_m, 0.0, 1.0)
+            alpha = u * u * (3.0 - 2.0 * u)
+            # Blend 85% of the lateral correction so a small seam clearance remains while the contour softens.
+            V_rep[idx_band] += (0.85 * alpha)[:, None] * np.einsum('nk,nkd->nd', wts, bdv[idxs])
+            D_rep[idx_band] += alpha[:, None] * np.einsum('nk,nkd->nd', wts, bdd[idxs])
+            if w_rep is not None and bdw is not None:
+                w_rep[idx_band] = np.clip(w_rep[idx_band] + alpha * np.einsum('nk,nk->n', wts, bdw[idxs]), 0.0, 1.0)
+
+    nK = len(V_keep)
+    V_all = np.concatenate([V_keep, V_rep])
+    D_all = np.concatenate([D_keep, D_rep])
+    w_all = None if (w_keep is None or w_rep is None) else np.concatenate([w_keep, w_rep])
+    F_rep_off = F_rep + nK
+
+    edge_face = {}
+    for fi, tri in enumerate(F_keep):
+        for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
+            edge_face[(int(a), int(b))] = fi
+    bridge_F, bridge_role, bridge_prov = [], [], []
+    for (ck, cl_k), (cr, cl_r) in matched:
+        cr_rev = [v + nK for v in reversed(cr)]
+        if cl_k:
+            tris = _dp_bridge_closed(V_all[ck], V_all[cr_rev], ck, cr_rev)
+        else:
+            if np.linalg.norm(V_all[ck[0]] - V_all[cr_rev[0]]) > np.linalg.norm(V_all[ck[0]] - V_all[cr_rev[-1]]):
+                cr_rev = list(reversed(cr_rev))
+            tris = _dp_bridge_open(V_all[ck], V_all[cr_rev], ck, cr_rev)
+        default_fi = edge_face.get((ck[0], ck[1]), 0)
+        for t in tris:
+            fi = edge_face.get((t[1], t[0]), default_fi)
+            bridge_F.append(t)
+            bridge_role.append(role_keep[fi])
+            bridge_prov.append('mirror')
+
+    F_all = np.concatenate([F_keep, F_rep_off] + ([np.asarray(bridge_F, np.int64)] if bridge_F else []))
+    role_all = np.concatenate([role_keep, role_rep] + ([np.asarray(bridge_role, role_keep.dtype)] if bridge_role else []))
+    prov_all = np.concatenate([prov_keep, prov_rep] + ([np.asarray(bridge_prov, prov_keep.dtype)] if bridge_prov else []))
+    key = np.round(V_all * 20000).astype(np.int64)
+    _, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    F_w = inv[F_all]
+    nondeg = (F_w[:, 0] != F_w[:, 1]) & (F_w[:, 1] != F_w[:, 2]) & (F_w[:, 2] != F_w[:, 0])
+    F_w, role_w, prov_w = F_w[nondeg], role_all[nondeg], prov_all[nondeg]
+    used, Fc = np.unique(F_w, return_inverse=True)
+    V_out, D_out, F_out = V_all[first[used]], D_all[first[used]], Fc.reshape(-1, 3)
+    w_out = None if w_all is None else w_all[first[used]]
+    oe, nm = edge_counts(F_out)
+    notes = {'chains_keep': len(ch_keep), 'chains_rep': len(ch_rep), 'chains_matched': len(matched),
+             'bridge_faces': len(bridge_F), 'faces_out': int(len(F_out)), 'open_edges': oe, 'nonmanifold_edges': nm}
+    return {'V': V_out, 'F': F_out, 'D': D_out, 'w': w_out, 'role': role_w, 'prov': prov_w, 'notes': notes}
+
+
+def mirror_legs_layer(V, F, role, prov, D, w=None, *, side, x0, left_sign, snap_m, z_cut, game_V=None, guard=True):
+    """Mirror ONLY the lower body (below z = z_cut, the hip joint) across x = x0, keeping the upper body (torso, sash, arms) untouched."""
+    import numpy as np
+    V, D = np.array(V, np.float64), np.array(D, np.float64)
+    F = np.asarray(F, np.int64).reshape(-1, 3)
+    role, prov = np.asarray(role), np.asarray(prov)
+    w = None if w is None else np.array(w, np.float64)
+    oe_in, nm_in = edge_counts(F)
+    Vs, Ds, ws, F_up, p_up, F_lo, p_lo, on_z = _split_plane(V, F, D, w, V[:, 2] - z_cut)
+    if not len(F_lo) or not len(F_up):
+        return {'V': V, 'F': F, 'D': D, 'w': w, 'role': role, 'prov': prov,
+                'notes': {'legs': side, 'z_cut': round(float(z_cut), 4), 'noop': True, 'open_edges': oe_in, 'nonmanifold_edges': nm_in}}
+    mlo = mirror_layer(Vs, F_lo, role[p_lo], prov[p_lo], Ds, ws, side=side, x0=x0, left_sign=left_sign, snap_m=snap_m, game_V=game_V, guard=guard)
+    V_l2, D_l2, w_l2, _, _, F_lo2, p_lo2, on_z2 = _split_plane(mlo['V'], mlo['F'], mlo['D'], mlo['w'], mlo['V'][:, 2] - (z_cut - PARTIAL_GAP_M))
+    if not len(F_lo2):
+        return {'V': V, 'F': F, 'D': D, 'w': w, 'role': role, 'prov': prov,
+                'notes': {'legs': side, 'z_cut': round(float(z_cut), 4), 'noop': True, 'open_edges': oe_in, 'nonmanifold_edges': nm_in}}
+    out = _blend_and_stitch(Vs, F_up, role[p_up], prov[p_up], Ds, ws, on_z,
+                            V_l2, F_lo2, mlo['role'][p_lo2], mlo['prov'][p_lo2], D_l2, w_l2, on_z2,
+                            dist_rep=(z_cut - PARTIAL_GAP_M) - V_l2[:, 2], guard=guard)
+    out['notes'].update({'legs': side, 'z_cut': round(float(z_cut), 4), 'open_edges_in': oe_in, 'nonmanifold_edges_in': nm_in})
+    return out
+
+
+def mirror_arms_layer(V, F, role, prov, D, w=None, *, side, x0, left_sign, x_cut, z_min, game_V=None, guard=True):
+    """Mirror ONLY the arms (beyond |x - x0| = x_cut above z_min) from `side` onto the opposite arm, keeping the torso and legs untouched."""
+    import numpy as np
+    V, D = np.array(V, np.float64), np.array(D, np.float64)
+    F = np.asarray(F, np.int64).reshape(-1, 3)
+    role, prov = np.asarray(role), np.asarray(prov)
+    w = None if w is None else np.array(w, np.float64)
+    oe_in, nm_in = edge_counts(F)
+    keep_sign = float(left_sign) if side == 'left' else -float(left_sign)
+    rep_sign = -keep_sign
+    d_rep = np.where(V[:, 2] >= z_min, rep_sign * (V[:, 0] - x0) - x_cut, -1.0)
+    d_keep = np.where(V[:, 2] >= z_min, keep_sign * (V[:, 0] - x0) - (x_cut + PARTIAL_GAP_M), -1.0)
+    Vk, Dk, wk, F_removed, _, F_keep, p_keep, on_rep = _split_plane(V, F, D, w, d_rep)
+    Va, Da, wa, F_arm, p_arm, _, _, _ = _split_plane(V, F, D, w, d_keep)
+    if not len(F_arm) or not len(F_removed) or not len(F_keep):
+        return {'V': V, 'F': F, 'D': D, 'w': w, 'role': role, 'prov': prov,
+                'notes': {'arms': side, 'x_cut': round(float(x_cut), 4), 'noop': True, 'open_edges': oe_in, 'nonmanifold_edges': nm_in}}
+    r_arm = reflect_layer(Va, F_arm, role[p_arm], prov[p_arm], Da, wa, x0=x0, game_V=game_V)
+    on_arm_cut = np.abs(rep_sign * (r_arm['V'][:, 0] - x0) - (x_cut + PARTIAL_GAP_M)) < 1e-4
+    out = _blend_and_stitch(Vk, F_keep, role[p_keep], prov[p_keep], Dk, wk, on_rep,
+                            r_arm['V'], r_arm['F'], r_arm['role'], r_arm['prov'], r_arm['D'], r_arm['w'], on_arm_cut,
+                            dist_rep=rep_sign * (r_arm['V'][:, 0] - x0) - (x_cut + PARTIAL_GAP_M), guard=guard)
+    out['notes'].update({'arms': side, 'x_cut': round(float(x_cut), 4), 'z_min': round(float(z_min), 4), 'open_edges_in': oe_in, 'nonmanifold_edges_in': nm_in})
+    return out
+
+
 # --------------------------------------------------------------------------------------------------------------------------- the build
 
 def _fail(error, **extra):
@@ -493,17 +830,17 @@ def _copy_slot(src_dir, dst_dir, slot):
             shutil.copyfile(src_dir / rel, dst_dir / rel)
 
 
-def mirror_build(layers_root, lod, side, snap=SNAP_DEFAULT, source_variant=None, out_root=None, force=False, gpu=False):
+def mirror_build(layers_root, lod, side=None, snap=SNAP_DEFAULT, source_variant=None, out_root=None, force=False, gpu=False, *, legs=None, arms=None):
     """Make (or find) the mirror build of the published source build `current_<lod>[__<source_variant>].json` of `layers_root` (module doc).
-    `out_root` (default `layers_root`): where the mirror build and its pointer are published (a scratch folder for checks). `force`: build even
-    when a current one is published (a fresh '-r<n>' id). `gpu`: the measuring steps (inside curve, back faces) on the GPU path of body_fit, as
-    the app's layer builds run (the results are the same). Returns {'status': 'ok' | 'current' | 'failed', 'build_id', 'pointer', 'seconds',
-    'notes' / 'error', ...}; never raises for a bad input or a failed build."""
+    `side` may also be a choice dict `{side?, legs?, arms?, snap}`. `out_root` (default `layers_root`): where the mirror build and its pointer
+    are published (a scratch folder for checks). `force`: build even when a current one is published (a fresh '-r<n>' id). `gpu`: the measuring
+    steps (inside curve, back faces) on the GPU path of body_fit, as the app's layer builds run (the results are the same). Returns
+    {'status': 'ok' | 'current' | 'failed', 'build_id', 'pointer', 'seconds', 'notes' / 'error', ...}; never raises for a bad input or a failed build."""
     t0 = time.monotonic()
     try:
-        choice = normalise(side, snap)
+        choice = normalise(side, snap if not isinstance(side, dict) else None, legs=legs, arms=arms)
         if not choice:
-            return _fail('a mirror side (left / right) is required')
+            return _fail('a mirror side (or legs / arms) is required')
         if str(HERE) not in sys.path:
             sys.path.insert(0, str(HERE))
         import build
@@ -520,8 +857,8 @@ def mirror_build(layers_root, lod, side, snap=SNAP_DEFAULT, source_variant=None,
         bad = build.validate_build(src_dir, expect_id=src['build_id'])
         if bad or build._read_json(src_dir / 'build.json') != src:
             return _fail('the source build is not a valid publication: ' + '; '.join(bad[:3] or ['its pointer differs from build.json']))
-        fp = fingerprint(src, choice['side'], choice['snap'])
-        mtag = tag(lod, choice['side'], source_variant)
+        fp = fingerprint(src, choice)
+        mtag = tag(lod, choice, source_variant)
         base_id = f'{mtag}-{fp[:12]}'
         ptr_path = out_root / build.pointer_name(mtag)
         expect = {'kind': 'outfit', 'race': src['race'], 'module': src['module'], 'lod': lod}
@@ -578,21 +915,37 @@ def mirror_build(layers_root, lod, side, snap=SNAP_DEFAULT, source_variant=None,
                      seconds=round(time.monotonic() - t0, 2))
 
 
+def _rig_cuts(race, x0, game_V):
+    """(z_hip, x_arm_cut) from the race's cached rig for legs-only and arms-only symmetry."""
+    tp = HERE.parent / 'tripo_pipeline'
+    if str(tp) not in sys.path:
+        sys.path.insert(0, str(tp))
+    import align_body as ab
+    import body_fit as bf
+    rig = ab.Rig.from_npz(bf.BASE_CACHE / f'{race}_rig.npz')
+    z_hip = float(rig.pivot[rig.names.index('thigh.l')][2])
+    arm_x = float(abs(rig.pivot[rig.names.index('arm.l')][0] - x0))
+    return z_hip, arm_x + ARM_CUT_OUTBOARD_M
+
+
 def _make(build, src, src_dir, attempt, choice):
     """Write every slot of the mirror build into `attempt`; returns {'slots': {slot: {'faces', ...metrics}}, 'notes'}."""
     import numpy as np
 
     import geodiv as gd
     import layers
-    side, race = choice['side'], src['race']
-    kept = 'l' if side == 'left' else 'r'
+    side, legs_side, arms_side, race = choice.get('side'), choice.get('legs'), choice.get('arms'), src['race']
+    arm_mirror_side = side or arms_side                               # which side supplies both arm ends (None for legs-only)
+    kept_arm = ('l' if arm_mirror_side == 'left' else 'r') if arm_mirror_side else None
     body = layers.get_body(race, gd)
     game_V = np.asarray(getattr(body, 'orig', body).V, np.float64)   # the real game body's vertices (what the bare layers and the rings are made of)
     x0, sign = gd.fl.mirror_plane(race, body)[:2]
     height = float(game_V[:, 2].max() - game_V[:, 2].min())
     snap_m = choice['snap'] / 100. * height
+    z_hip, x_arm_cut = _rig_cuts(race, x0, game_V) if (legs_side or arms_side) else (None, None)
     layers.OUT_DIR = Path(attempt)
-    out = {'slots': {}, 'notes': {'side': side, 'snap': choice['snap'], 'snap_mm': round(snap_m * 1000, 2), 'plane_x': float(x0),
+    out = {'slots': {}, 'notes': {**({k: choice[k] for k in ('side', 'legs', 'arms') if k in choice}),
+                                  'snap': choice['snap'], 'snap_mm': round(snap_m * 1000, 2), 'plane_x': float(x0),
                                   'body_height_m': round(height, 4), 'slots': {}, 'arm_ends': {}, 'copied': []}}
     have = dict(src['slots'])
 
@@ -606,7 +959,7 @@ def _make(build, src, src_dir, attempt, choice):
     for slot in sorted(have):
         limb, _, sd = slot.rpartition('.')
         t1 = time.monotonic()
-        if slot in DROPPED:
+        if arm_mirror_side and slot in DROPPED:
             continue
         if slot in BODY_SLOTS:
             L = read_layer(src_dir / f'{slot}.glb')
@@ -614,8 +967,23 @@ def _make(build, src, src_dir, attempt, choice):
             Dtot, w = split_weights(L['D'])
             if w is not None:
                 w = fill_weights(w, L['F'][real])
-            r = mirror_layer(L['V'], L['F'][real], L['role'][real], L['prov'][real], Dtot, w, side=side, x0=x0, left_sign=sign, snap_m=snap_m,
-                             game_V=game_V)
+            if side:
+                r = mirror_layer(L['V'], L['F'][real], L['role'][real], L['prov'][real], Dtot, w, side=side, x0=x0, left_sign=sign, snap_m=snap_m,
+                                 game_V=game_V)
+            else:
+                cur = {'V': L['V'], 'F': L['F'][real], 'role': L['role'][real], 'prov': L['prov'][real], 'D': Dtot, 'w': w}
+                pnotes = {}
+                if legs_side:
+                    cur = mirror_legs_layer(cur['V'], cur['F'], cur['role'], cur['prov'], cur['D'], cur['w'],
+                                            side=legs_side, x0=x0, left_sign=sign, snap_m=snap_m, z_cut=z_hip, game_V=game_V)
+                    pnotes['legs'] = cur['notes']
+                if arms_side:
+                    cur = mirror_arms_layer(cur['V'], cur['F'], cur['role'], cur['prov'], cur['D'], cur['w'],
+                                            side=arms_side, x0=x0, left_sign=sign, x_cut=x_arm_cut, z_min=z_hip, game_V=game_V)
+                    pnotes['arms'] = cur['notes']
+                oe_f, nm_f = edge_counts(cur['F'])
+                cur['notes'] = pnotes | {'open_edges': oe_f, 'nonmanifold_edges': nm_f, 'faces_out': int(len(cur['F']))}
+                r = cur
             lay, U1, split = mesh_of(r), r['V'] + r['D'], r['w']
             rec = source_json(slot)
             notes = dict(rec.get('notes') or {})
@@ -645,8 +1013,8 @@ def _make(build, src, src_dir, attempt, choice):
             r['notes']['seconds'] = rec['slot_seconds']
             out['slots'][slot] = {'faces': int(len(lay.F)), **metrics}
             out['notes']['slots'][slot] = r['notes']
-        elif limb in ARM_ENDS and sd != kept:
-            source = f'{limb}.{kept}'
+        elif kept_arm and limb in ARM_ENDS and sd != kept_arm:
+            source = f'{limb}.{kept_arm}'
             if source not in have:
                 continue                                              # the chosen side has no such arm end: neither has its reflection
             L = read_layer(src_dir / f'{source}.glb')
@@ -665,20 +1033,21 @@ def _make(build, src, src_dir, attempt, choice):
             _copy_slot(src_dir, Path(attempt), slot)
             out['slots'][slot] = {'faces': have[slot]['faces'], 'copied': True}
             out['notes']['copied'].append(slot)
-    for limb in ARM_ENDS:                                             # an arm end only the chosen side has: its reflection is a new slot
-        source, slot = f'{limb}.{kept}', _other(f'{limb}.{kept}')
-        if source in have and slot not in have and slot not in out['slots']:
-            L = read_layer(src_dir / f'{source}.glb')
-            Dtot, w = split_weights(L['D'])
-            if w is not None:
-                w = fill_weights(w, L['F'])
-            r = reflect_layer(L['V'], L['F'], L['role'], L['prov'], Dtot, w, x0=x0, game_V=game_V)
-            rec = source_json(source)
-            rec['notes'] = dict(rec.get('notes') or {}) | {'layer_mirror': r['notes'] | {'reflection_of': source}}
-            rec['mirror_of'] = source
-            layers.write_layer(race, slot, src.get('set'), mesh_of(r), r['V'] + r['D'], rec, gd, split=r['w'])
-            out['slots'][slot] = {'faces': int(len(r['F'])), 'reflection_of': source}
-            out['notes']['arm_ends'][slot] = r['notes'] | {'reflection_of': source}
+    if kept_arm:
+        for limb in ARM_ENDS:                                         # an arm end only the chosen side has: its reflection is a new slot
+            source, slot = f'{limb}.{kept_arm}', _other(f'{limb}.{kept_arm}')
+            if source in have and slot not in have and slot not in out['slots']:
+                L = read_layer(src_dir / f'{source}.glb')
+                Dtot, w = split_weights(L['D'])
+                if w is not None:
+                    w = fill_weights(w, L['F'])
+                r = reflect_layer(L['V'], L['F'], L['role'], L['prov'], Dtot, w, x0=x0, game_V=game_V)
+                rec = source_json(source)
+                rec['notes'] = dict(rec.get('notes') or {}) | {'layer_mirror': r['notes'] | {'reflection_of': source}}
+                rec['mirror_of'] = source
+                layers.write_layer(race, slot, src.get('set'), mesh_of(r), r['V'] + r['D'], rec, gd, split=r['w'])
+                out['slots'][slot] = {'faces': int(len(r['F'])), 'reflection_of': source}
+                out['notes']['arm_ends'][slot] = r['notes'] | {'reflection_of': source}
     return out
 
 
@@ -710,19 +1079,21 @@ def _record(build, src, res, build_id, fp, choice, stag, seconds, folder, gpu=Fa
             elif v.get('reflection_of') and src_k in (src.get('metrics') or {}).get(name, {}):
                 table[k] = json.loads(json.dumps(src['metrics'][name][src_k]))       # a reflection measures the same as its source
     metrics['mirrored_from_right'] = [k for k in metrics.get('mirrored_from_right') or [] if k in slots]
-    metrics.pop('mirrored_from_left', None)
-    hands = metrics.get('hands')
-    if isinstance(hands, dict):
-        hands.pop('mirrored', None)
-        if isinstance(hands.get('pieces'), dict):
-            hands['pieces'] = {k: ('built' if k in slots else 'not built (mirror in Aligned: the chosen side has none)')
-                               for k in sorted(set(hands['pieces']) | {f'{limb}.{s}' for limb in ARM_ENDS for s in 'rl'}) if k not in DROPPED}
+    if choice.get('side') or choice.get('arms'):
+        metrics.pop('mirrored_from_left', None)
+        hands = metrics.get('hands')
+        if isinstance(hands, dict):
+            hands.pop('mirrored', None)
+            if isinstance(hands.get('pieces'), dict):
+                hands['pieces'] = {k: ('built' if k in slots else 'not built (mirror in Aligned: the chosen side has none)')
+                                   for k in sorted(set(hands['pieces']) | {f'{limb}.{s}' for limb in ARM_ENDS for s in 'rl'}) if k not in DROPPED}
     metrics['layer_mirror'] = res['notes'] | {'seconds': seconds}
     record = {k: v for k, v in src.items() if k not in ('slots', 'metrics', 'optional', 'required')}
+    am_meta = {k: choice[k] for k in ('side', 'legs', 'arms', 'snap') if k in choice}
+    am_meta.update({'source_build_id': src['build_id'], 'source_fingerprint': src['fingerprint'], 'source_tag': stag, 'source_seconds': src.get('seconds')})
     record.update({'build_id': build_id, 'fingerprint': fp, 'status': 'ok', 'time': build._now(), 'seconds': seconds, 'slots': slots,
                    'required': required, 'optional': optional, 'metrics': metrics, 'gpu': build._gpu_used(gpu), 'peak_rss_mb': build._peak_mb(),
-                   'aligned_mirror': {'side': choice['side'], 'snap': choice['snap'], 'source_build_id': src['build_id'],
-                                      'source_fingerprint': src['fingerprint'], 'source_tag': stag, 'source_seconds': src.get('seconds')}})
+                   'aligned_mirror': am_meta})
     return record
 
 
@@ -731,7 +1102,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='Mirror in Aligned: the fast mirror build of a published outfit build (see the module doc).')
     ap.add_argument('layers_root', help="the unit's layers folder (<module>/layers): the source pointer is read here")
     ap.add_argument('--lod', required=True)
-    ap.add_argument('--side', required=True, choices=SIDES)
+    ap.add_argument('--side', default=None, choices=SIDES)
+    ap.add_argument('--legs', default=None, choices=SIDES)
+    ap.add_argument('--arms', default=None, choices=SIDES)
     ap.add_argument('--snap', type=float, default=SNAP_DEFAULT, help='centre snap, %% of the body height (0..3)')
     ap.add_argument('--source-variant', default=None, help="'hand': mirror the hand-aligned variant build (current_<lod>__hand.json)")
     ap.add_argument('--out', default=None, help='publish into this folder instead of layers_root (scratch checks)')
@@ -744,7 +1117,7 @@ def main(argv=None):
             raise
         print(json.dumps(_fail('argument error')), flush=True)
         return 1
-    result = mirror_build(a.layers_root, a.lod, a.side, a.snap, a.source_variant or None, a.out, a.force, a.gpu)
+    result = mirror_build(a.layers_root, a.lod, a.side, a.snap, a.source_variant or None, a.out, a.force, a.gpu, legs=a.legs, arms=a.arms)
     print(json.dumps(result, default=float), flush=True)
     return 0 if result['status'] in ('ok', 'current') else 1
 

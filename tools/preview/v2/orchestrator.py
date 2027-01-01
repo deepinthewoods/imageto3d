@@ -88,6 +88,7 @@ import colour_lod_lane  # noqa: E402  (the colour_lod lane: colour-guided LODs o
 import decimate_lane  # noqa: E402  (Decimate: the bakes of the limb pieces, their own lane; user 2026-12-11)
 import decisions  # noqa: E402
 import guard  # noqa: E402
+import aligned_judge_lane  # noqa: E402  (the aligned_judge lane: automatic Aligned visual judging, user 2026-12-16)
 import label_review_lane  # noqa: E402  (the label_review lane: one whole-set label review at a time)
 import mirror_lane  # noqa: E402  (Mirror in Aligned: the fast mirror builds, their own lane)
 import monster_lane  # noqa: E402  (phase 5: the monster_convert lane)
@@ -110,7 +111,7 @@ RUN_TASK = HERE / 'run_task.py'
 BUILD_PY = REPO / 'tools' / 'layers' / 'build.py'
 POST_SELECT_PY = REPO / 'tools' / 'tripo_pipeline' / 'post_select.py'   # the layers lane's command (it runs BUILD_PY itself)
 LAYERS_TASK_PY = _COLAB_DIR / 'layers_task.py'                          # ... and its command for a Colab attempt (the local client)
-PRESENCE_FILE = Path('C:/Users/niall/.claude/presence.json')
+PRESENCE_FILE = Path.home() / '.claude' / 'presence.json'
 PRESENCE_FRESH_S = 30.0
 AWAY_IDLE_S = 300.0
 INTERVAL = 3.0
@@ -119,7 +120,7 @@ INTERVAL = 3.0
 # started build: catalog._GEN) and at least RECONCILE_GAP_S after the previous one, and at least every RECONCILE_MAX_S for changes made outside
 # the app. Starting / finishing builds still happens on every tick. `tick()` called directly (tests) always reconciles.
 RECONCILE_GAP_S = 15.0
-RECONCILE_MAX_S = 60.0
+RECONCILE_MAX_S = 120.0
 STALE_INTERVAL = 600.0
 BACKOFF = 60.0
 CREATE_TIME_TOLERANCE = 2.0
@@ -445,6 +446,9 @@ class SimulatedCrash(BaseException):
     """Tests: raised by a fault hook to stop the orchestrator at an exact point (as a crash would)."""
 
 
+CLAIM_RESULT_LOOKBACK_S = 6 * 3600      # skip settled `.result.json` receipts older than this in adopt_claims (saves reading ~37k old log JSONs on boot)
+
+
 class Orchestrator:
     """The reconciler. `start()` takes the lock and the thread; tests call `adopt()` / `tick()` / `reconcile()` directly.
     `require_approval` / `reconcile_queue` (default on) can be switched off by tests of the raw queue mechanics."""
@@ -483,7 +487,7 @@ class Orchestrator:
         self._reconciled_gen: int | None = None
 
     # ------------------------------------------------------------------------------------------------------- lifecycle
-    def start(self) -> bool:
+    def start(self, *, background_reconcile: bool = False) -> bool:
         """Take the orchestrator lock and start the thread. False (and nothing running) when another process holds the lock."""
         if self.active:
             return True
@@ -491,7 +495,8 @@ class Orchestrator:
             return False
         self.active = True
         self.stop_event.clear()
-        for step in (self.adopt, self.reconcile):
+        steps = (self.adopt,) if background_reconcile else (self.adopt, self.reconcile)
+        for step in steps:
             try:
                 step()
             except Exception as exc:  # noqa: BLE001
@@ -560,10 +565,14 @@ class Orchestrator:
         thread between full reconciles, RECONCILE_GAP_S): finish and start only; the monster lane's tick runs either way."""
         now = time.time() if now is None else now
         finished = 0
+        finished_sets: list[str | None] = []
+        self._spawned_sets: list[str | None] = []
         for task in self.queue.tasks(state=taskqueue.ACTIVE, limit=100000):
-            finished += self._check_active(task, now) in ('finished', 'lost', 'killed', 'orphaned', 'kill_failed')
+            if self._check_active(task, now) in ('finished', 'lost', 'killed', 'orphaned', 'kill_failed'):
+                finished += 1
+                finished_sets.append(task.get('set_name') if task.get('lane') != 'bare' else None)
         if finished:
-            catalog.invalidate()                           # the reconcile below must see the builds just published (the derivation is cached)
+            catalog.invalidate_sets(self.root, finished_sets)     # the reconcile below must see the builds just published (only the affected sets)
         if self.reconcile_queue and reconcile:
             try:
                 self.reconcile()
@@ -591,6 +600,10 @@ class Orchestrator:
         except Exception as exc:  # noqa: BLE001  (never stops the layer builds)
             self.errors = (self.errors + [f'colour LOD lane: {type(exc).__name__}: {exc}'])[-20:]
         try:
+            started += self._start_aligned_judges(pool, now)
+        except Exception as exc:  # noqa: BLE001  (never stops the layer builds)
+            self.errors = (self.errors + [f'aligned judge lane: {type(exc).__name__}: {exc}'])[-20:]
+        try:
             started += self._start_monsters(now, idle)
         except Exception as exc:  # noqa: BLE001  (a damaged monster root never stops the layer builds)
             self.errors = (self.errors + [f'monster lane: {type(exc).__name__}: {exc}'])[-20:]
@@ -598,7 +611,7 @@ class Orchestrator:
             self.last_stale = now
             self._stale_async()
         if finished or started:
-            catalog.invalidate()
+            catalog.invalidate_sets(self.root, finished_sets + self._spawned_sets)
         return {'finished': finished, 'started': started, 'limit': pool['limit'], 'running': self.queue.count(taskqueue.ACTIVE)}
 
     # ------------------------------------------------------------------------------------------------------- active ones
@@ -690,6 +703,8 @@ class Orchestrator:
             return label_review_lane.wanted(self.root, task)[0]
         if task['lane'] == colour_lod_lane.LANE:               # a reduced unit of an unapproved set in the 3D stage, not in the trash
             return colour_lod_lane.wanted(self.root, task)[0]
+        if task['lane'] == aligned_judge_lane.LANE:
+            return aligned_judge_lane.wanted(self.root, task)[0] or aligned_judge_lane.waiting_on_layers(self.root, task)
         return not self.require_approval or actions.task_approved(self.root, task)
 
     def _publication_problem(self, task: dict, verdict: dict) -> str | None:
@@ -722,9 +737,9 @@ class Orchestrator:
             catalog.invalidate()
             return
         ok, error, retryable = classify(result)
-        if task['lane'] in (label_review_lane.LANE, colour_lod_lane.LANE):   # its verdict is the outcome: nothing is published, nothing is retried by itself
+        if task['lane'] in (label_review_lane.LANE, colour_lod_lane.LANE, aligned_judge_lane.LANE):   # its verdict is the outcome: nothing is published, nothing is retried by itself
             self.queue.finish(task['id'], task.get('token'), ok, result, error)
-            catalog.invalidate()
+            catalog.invalidate_sets(self.root, [task.get('set_name')])
             return
         if ok:
             problem = self._publication_problem(task, result.get('last_json'))
@@ -1039,12 +1054,20 @@ class Orchestrator:
                 out['errors'].append(f'decimate {name}: {type(exc).__name__}: {exc}')
         if info['locked'] and info['stage'] in ('3d', 'aligned', 'completed') and self._needs_work(info):
             with decisions.set_lock(self.root, name):
-                catalog.invalidate()
+                catalog.invalidate_sets(self.root, [name])
                 fresh = catalog.derive_one(self.root, name)
                 if fresh and fresh['locked'] and not fresh['decisions_error']:
                     done = actions.ensure_set_tasks(self.root, fresh)
                     if any(v in ('queued', 'retried') for v in done.values()):
                         out['queued'][name] = done
+        dec = info.get('decisions') or {}
+        if info['locked'] and info['stage'] in ('3d', 'aligned') and dec.get('auto_judge_pending') and not dec.get('aligned_approval'):
+            aj = dec.get('auto_judge') if isinstance(dec.get('auto_judge'), dict) else {}
+            if aj.get('status') != 'done' and not aligned_judge_lane.open_task(self.root, name):
+                try:
+                    aligned_judge_lane.queue_set(self.root, name, from_3d=True, priority=2)
+                except Exception as exc:  # noqa: BLE001
+                    out['errors'].append(f'auto_judge {name}: {type(exc).__name__}: {exc}')
         if info.get('ready') is not None and info['stage'] != 'completed':
             moved = self._revoke(name)
             if moved:
@@ -1080,7 +1103,7 @@ class Orchestrator:
 
     @staticmethod
     def _approved_in(derived: dict, task: dict) -> bool:
-        if task['lane'] in (monster_lane.LANE, label_review_lane.LANE, colour_lod_lane.LANE):   # no set approval: each lane cancels / fails its unwanted ones itself
+        if task['lane'] in (monster_lane.LANE, label_review_lane.LANE, colour_lod_lane.LANE, aligned_judge_lane.LANE):   # no set approval: each lane cancels / fails its unwanted ones itself
             return True
         args = task.get('args') if isinstance(task.get('args'), dict) else {}
         if task['lane'] == 'bare':
@@ -1142,43 +1165,83 @@ class Orchestrator:
         carries its token on the command line. Merged by attempt identity (taskqueue.adopt_attempt): a row of the same key that is queued /
         failed / cancelled / done becomes this running attempt (so it is never started a second time); the same token is already known. A
         claim whose wrapper died while its builder still runs is adopted as `orphan` (its slot stays taken, R6), and so is an attempt with a
-        result receipt whose builder still runs (receipt_builder, the intact queue's rule; phase 5 review row 12). Returns how many were merged."""
+        result receipt whose builder still runs (receipt_builder, the intact queue's rule; phase 5 review row 12). Settled receipts older than
+        CLAIM_RESULT_LOOKBACK_S (or written before OS boot) are skipped in O(1) without opening their JSON files. Returns how many were merged."""
         if not self.logs.is_dir():
             return 0
         now, adopted, tokens = time.time(), 0, None
-        for spec_file in sorted(self.logs.glob('*.task.json')):
-            base = str(spec_file)[:-len('.task.json')]
-            claim = _json_file(Path(base + '.claim.json'))
-            spec = _json_file(spec_file) or {}
-            source = claim if claim and claim.get('token') and isinstance(claim.get('task'), dict) else None
+        cutoff = now - CLAIM_RESULT_LOOKBACK_S
+        if psutil is not None:
+            try:
+                cutoff = max(cutoff, float(psutil.boot_time()))
+            except OSError:
+                pass
+        # Single scandir pass: collect *.task.json stems and *.result.json mtimes without extra stat calls per file.
+        task_stems: list[tuple[str, float]] = []
+        result_mtimes: dict[str, float] = {}
+        try:
+            with os.scandir(self.logs) as it:
+                for entry in it:
+                    nm = entry.name
+                    if nm.endswith('.task.json'):
+                        try:
+                            task_stems.append((nm[:-10], entry.stat().st_mtime))
+                        except OSError:
+                            continue
+                    elif nm.endswith('.result.json'):
+                        try:
+                            result_mtimes[nm[:-12]] = entry.stat().st_mtime
+                        except OSError:
+                            continue
+        except OSError:
+            return 0
+        task_stems.sort(key=lambda item: item[0])
+        for stem, task_mtime in task_stems:
+            res_mtime = result_mtimes.get(stem)
+            if res_mtime is not None and res_mtime < cutoff:
+                continue                                               # old settled receipt: cannot have a live builder
+            base = str(self.logs / stem)
+            spec_file = Path(base + '.task.json')
             orphan, builder = False, None
-            if Path(base + '.result.json').exists():
-                # a receipt: settled, UNLESS its builder still runs (the same liveness rule as the intact queue, phase 5 review row 12):
-                # then the attempt is adopted as an orphan, so its slot stays taken and a Kill & retry can reach the builder
+            if res_mtime is not None:
+                # Check the receipt FIRST: a clean exited builder needs neither claim.json nor task.json to be opened.
                 result = _json_file(Path(base + '.result.json'))
+                if result is None:
+                    continue
+                if result.get('builder_exited') is True:
+                    continue
+                if 'builder_exited' not in result and not result.get('start_error') and isinstance(result.get('exit'), int) and result['exit'] >= 0:
+                    continue
+                claim = _json_file(Path(base + '.claim.json'))
+                spec = _json_file(spec_file) or {}
+                source = claim if claim and claim.get('token') and isinstance(claim.get('task'), dict) else None
                 if source is None and spec.get('token') and isinstance(spec.get('task'), dict):
                     source = spec
-                if result is None or source is None or result.get('token') != source.get('token'):
+                if source is None or result.get('token') != source.get('token'):
                     continue
                 builder = receipt_builder(result, claim or {}, None, now)
                 if builder is None:
                     continue
-                pid, created, started = source.get('wrapper_pid'), source.get('wrapper_create'), source.get('claimed') or spec_file.stat().st_mtime
+                pid, created, started = source.get('wrapper_pid'), source.get('wrapper_create'), source.get('claimed') or task_mtime
                 orphan = True
-            elif source is not None and identity_ok(source.get('wrapper_pid'), source.get('wrapper_create'), source.get('claimed'), now):
-                pid, created, started = source['wrapper_pid'], source.get('wrapper_create'), source.get('claimed')
-            elif source is not None and source.get('builder_pid') and \
-                    identity_ok(source['builder_pid'], source.get('builder_create'), source.get('claimed'), now):
-                pid, created, started, orphan = source.get('wrapper_pid'), source.get('wrapper_create'), source.get('claimed'), True
             else:
-                if not spec.get('token') or not isinstance(spec.get('task'), dict):
-                    continue
-                tokens = token_processes() if tokens is None else tokens
-                found = tokens.get(spec['token'])
-                if not found:
-                    continue
-                source = spec | {'log': spec.get('log')}
-                (pid, created), started = found, spec_file.stat().st_mtime
+                claim = _json_file(Path(base + '.claim.json'))
+                spec = _json_file(spec_file) or {}
+                source = claim if claim and claim.get('token') and isinstance(claim.get('task'), dict) else None
+                if source is not None and identity_ok(source.get('wrapper_pid'), source.get('wrapper_create'), source.get('claimed'), now):
+                    pid, created, started = source['wrapper_pid'], source.get('wrapper_create'), source.get('claimed')
+                elif source is not None and source.get('builder_pid') and \
+                        identity_ok(source['builder_pid'], source.get('builder_create'), source.get('claimed'), now):
+                    pid, created, started, orphan = source.get('wrapper_pid'), source.get('wrapper_create'), source.get('claimed'), True
+                else:
+                    if not spec.get('token') or not isinstance(spec.get('task'), dict):
+                        continue
+                    tokens = token_processes() if tokens is None else tokens
+                    found = tokens.get(spec['token'])
+                    if not found:
+                        continue
+                    source = spec | {'log': spec.get('log')}
+                    (pid, created), started = found, task_mtime
             task = source['task']
             try:
                 outcome, new_id = self.queue.adopt_attempt(task.get('lane'), task.get('key'), task.get('set'), task.get('unit'),
@@ -1214,6 +1277,8 @@ class Orchestrator:
             return label_review_lane.task_argv(self.root, task, getattr(self, 'app_url', None))
         if task['lane'] == colour_lod_lane.LANE:
             return colour_lod_lane.task_argv(self.root, task)
+        if task['lane'] == aligned_judge_lane.LANE:
+            return aligned_judge_lane.task_argv(self.root, task)
         args = task.get('args') or {}
         if task['lane'] == 'bare':
             race = str(args['race'])
@@ -1304,16 +1369,22 @@ class Orchestrator:
         return started
 
     def _start_label_reviews(self, pool: dict, now: float) -> int:
-        """The label review lane (label_review_lane.py): ONE at a time, outside the layer pool; nothing starts while the mode is `pause`.
-        A queued review whose set is not reviewable any more (trashed, approved, left the 3D stage) fails with that reason instead of starting.
-        Tasks marked `away_only` wait while the user is at the PC (`pool['present']`), and any review waits while `colour_lod` tasks of the
-        same set are still queued or running."""
-        if pool.get('mode') == 'pause' or self.queue.count(taskqueue.ACTIVE, lanes=(label_review_lane.LANE,)) >= label_review_lane.LIMIT:
+        """The label review lane (label_review_lane.py): ONE at a time, outside the layer pool.
+        Responds to the Queue mode the same way conversions do (user request 2026-12-16):
+          * `pause` / `pause-conversions`: stopped
+          * `views-run` / `auto`: runs only while away (`not pool['present']`)
+          * `run`: runs immediately (even while active at the PC)
+        A queued review whose set is not reviewable any more (trashed, approved, left the 3D stage) fails with that reason instead of starting,
+        and any review waits while `colour_lod` tasks of the same set are still queued or running."""
+        mode = pool.get('mode')
+        if mode in ('pause', 'pause-conversions', 'monsters-only') or self.queue.count(taskqueue.ACTIVE, lanes=(label_review_lane.LANE,)) >= label_review_lane.LIMIT:
             return 0
         present = bool(pool.get('present'))
+        if mode in ('views-run', 'auto') and present:
+            return 0
         for task in self.queue.next_queued(label_review_lane.LANE, 200, now):
             args = task.get('args') if isinstance(task.get('args'), dict) else {}
-            if args.get('away_only') and present:
+            if args.get('away_only') and present and mode != 'run':
                 continue
             if task.get('set_name') and self.queue.count(taskqueue.OPEN, lanes=(colour_lod_lane.LANE,), set_name=task['set_name']) > 0:
                 continue                                       # wait for this set's colour LOD rebuilds to finish first
@@ -1328,16 +1399,34 @@ class Orchestrator:
 
     def _start_colour_lods(self, pool: dict, now: float) -> int:
         """The colour LOD lane (colour_lod_lane.py): ONE at a time in the whole app, outside the layer pool; nothing starts while the mode is
-        `pause`. Tasks marked `away_only` wait while the user is at the PC (`pool['present']`). A queued task whose unit is not eligible any
-        more (trashed, approved, left the 3D stage, converted again) fails with that reason."""
-        if pool.get('mode') == 'pause' or self.queue.count(taskqueue.ACTIVE, lanes=(colour_lod_lane.LANE,)) >= colour_lod_lane.LIMIT:
+        `pause`. Tasks marked `away_only` wait while the user is at the PC (`pool['present']`) unless mode is `run`. A queued task whose unit is
+        not eligible any more (trashed, approved, left the 3D stage, converted again) fails with that reason."""
+        mode = pool.get('mode')
+        if mode == 'pause' or self.queue.count(taskqueue.ACTIVE, lanes=(colour_lod_lane.LANE,)) >= colour_lod_lane.LIMIT:
             return 0
         present = bool(pool.get('present'))
         for task in self.queue.next_queued(colour_lod_lane.LANE, 200, now):
             args = task.get('args') if isinstance(task.get('args'), dict) else {}
-            if args.get('away_only') and present:
+            if args.get('away_only') and present and mode != 'run':
                 continue
             ok, why = colour_lod_lane.wanted(self.root, task)
+            if not ok:
+                self.queue.fail_queued(task['id'], f'not started: {why}')
+                catalog.invalidate()
+                continue
+            if self._spawn(task):
+                return 1
+        return 0
+
+    def _start_aligned_judges(self, pool: dict, now: float) -> int:
+        """The aligned_judge lane (aligned_judge_lane.py): ONE set at a time, outside the layer pool; pauses in mode `pause`.
+        Waits while `bare`/`layers` builds of the same set are still open or unfinished."""
+        if pool.get('mode') == 'pause' or self.queue.count(taskqueue.ACTIVE, lanes=(aligned_judge_lane.LANE,)) >= aligned_judge_lane.LIMIT:
+            return 0
+        for task in self.queue.next_queued(aligned_judge_lane.LANE, 200, now):
+            if aligned_judge_lane.waiting_on_layers(self.root, task):
+                continue
+            ok, why = aligned_judge_lane.wanted(self.root, task)
             if not ok:
                 self.queue.fail_queued(task['id'], f'not started: {why}')
                 catalog.invalidate()
@@ -1383,7 +1472,8 @@ class Orchestrator:
                 paths[key].unlink(missing_ok=True)
             env = monster_lane.TASK_ENV if task['lane'] == monster_lane.LANE else \
                 label_review_lane.TASK_ENV if task['lane'] == label_review_lane.LANE else \
-                colour_lod_lane.TASK_ENV if task['lane'] == colour_lod_lane.LANE else TASK_ENV
+                colour_lod_lane.TASK_ENV if task['lane'] == colour_lod_lane.LANE else \
+                aligned_judge_lane.TASK_ENV if task['lane'] == aligned_judge_lane.LANE else TASK_ENV
             if where == 'colab':
                 argv = self.colab_argv_for(task) + ['--status-file', str(paths['log'])[:-4] + '.colab.json']
             else:
@@ -1408,6 +1498,8 @@ class Orchestrator:
         self._procs = [p for p in self._procs if p.poll() is None] + [proc]
         self._fault('spawned', task)
         self.queue.mark_running(task['id'], token, proc.pid, create_time(proc.pid))
+        if hasattr(self, '_spawned_sets'):
+            self._spawned_sets.append(task.get('set_name') if task.get('lane') != 'bare' else None)
         return True
 
     # ------------------------------------------------------------------------------------------------------------ stale scan
@@ -1849,6 +1941,8 @@ def queue_state(root: Path, active: bool, now: float | None = None) -> dict:
             view['step'] = label_review_lane.step_of(root, task)        # "preparing 3/11", "judging 2/8", "applying" (the Now running strip)
         elif task['lane'] == colour_lod_lane.LANE and task['state'] in taskqueue.ACTIVE:
             view['step'] = colour_lod_lane.step_of(root, task)          # "colour LODs: human_male/outfit"
+        elif task['lane'] == aligned_judge_lane.LANE and task['state'] in taskqueue.ACTIVE:
+            view['step'] = aligned_judge_lane.step_of(root, task)       # "judging own shoes: 10 races (Neon Medium)"
         elif task['lane'] == 'layers' and task['state'] in taskqueue.ACTIVE and task_where(task) == 'colab':
             view['where'] = 'colab'                                     # a Colab attempt (tools/layers/COLAB.md): "colab: processing"
             view['step'] = colab_step(task)

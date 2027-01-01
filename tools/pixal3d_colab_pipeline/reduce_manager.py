@@ -43,6 +43,7 @@ import math
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -60,7 +61,9 @@ import reduce_code  # noqa: E402
 import reduce_upstream  # noqa: E402
 from colab_transport import TransportError, heredoc  # noqa: E402
 
+GDRIVE_IO = HERE / 'remote' / 'gdrive_io.py'
 WORKER = HERE / 'remote' / 'reduce_worker.py'
+CPU_RUNTIMES = ('CPU-HM', 'CPU')
 MISSING_TICKS = 3
 GONE_TICKS = 2
 STATUS = 'colab_reduce_status.json'
@@ -107,7 +110,7 @@ class ReduceManager:
     # What a sibling stage overrides (layers_manager.LayersManager runs the app's layer builds on the same kind of runtimes with this loop):
     rb = rb                                   # the module side: state files, registry, staging of inputs, installing results
     code = reduce_code                        # the code snapshot (`snapshot(root)` -> (hash, tgz bytes, names))
-    worker_files = (WORKER,)                  # sent to the runtime (LF line ends); the LAST one is the program started there
+    worker_files = (GDRIVE_IO, WORKER)        # sent to the runtime (LF line ends); the LAST one is the program started there
     transport_class = None                    # the transport made when none is passed (None: ReduceTransport, defined above)
     STATUS, EVENTS, STATE_FILE, LOCK_FILE = STATUS, EVENTS, STATE_FILE, LOCK_FILE
     STOP_FILE = 'colab_reduce_manager.stop'
@@ -133,14 +136,17 @@ class ReduceManager:
         self.code_uploaded = set(saved.get('code_uploaded') or [])
         self.stats = dict(saved.get('stats') or {'modules': 0, 'seconds': 0.0, 'runtime_s': 0.0, 'last': []})
         self.backoff_until = float(saved.get('backoff_until') or 0)
+        self.runtime_backoff = {k: float(v) for k, v in (saved.get('runtime_backoff') or {}).items()}
         self.heartbeats, self.hb_seen, self.hb_modtime, self.first_seen = {}, {}, {}, {}
         self.stopping, self.touched, self.touch_ok = set(), {}, {}
+        self.ping_at = 0.0
         self.kernel_only = set()                               # runtimes started through the kernel because ssh was refused
         self.missing, self.gone, self.claims, self.claim_since = {}, {}, {}, {}
         # runtimes Google ended soon after they started (user 2026-12-12: on a bad Colab day every new CPU runtime vanished 20-120 s after
         # it started): how many in a row (each one doubles the wait before the next start) and name -> when, so the jobs they held are put
         # back without spending their max_gone_requeues budget (their own, larger max_early_requeues)
         self.early_deaths = int(saved.get('early_deaths') or 0)
+        self.runtime_early_deaths = {k: int(v) for k, v in (saved.get('runtime_early_deaths') or {}).items()}
         self.early_gone = {}
         self.uploading, self.downloading, self.download_fails = {}, {}, {}
         self.orphans, self.balance, self.rate, self.usage_at = [], None, None, 0
@@ -189,8 +195,79 @@ class ReduceManager:
         value = self.settings().get('colab_upload_bwlimit')
         return value if value else self.config.get('upload_bwlimit')
 
-    def cu_per_hour(self):
+    def runtimes(self):
+        """Ordered candidate runtimes: primary `runtime`, optional `fallback_runtime`, plus optional `extra_runtimes` (e.g. L4)."""
+        primary = self.config.get('runtime', 'CPU-HM')
+        fallback = self.config.get('fallback_runtime')
+        extras = [str(r) for r in (self.config.get('extra_runtimes') or []) if r]
+        out = [primary]
+        if fallback and fallback not in out:
+            out.append(fallback)
+        for rt in extras:
+            if rt not in out:
+                out.append(rt)
+        return out
+
+    def runtime_cap(self, runtime):
+        prof = self.runtime_profile(runtime)
+        if 'max_instances' in prof and prof['max_instances'] is not None:
+            return max(0, int(prof['max_instances']))
+        return self.max_instances()
+
+    def is_gpu_runtime(self, runtime):
+        return bool(runtime) and runtime not in CPU_RUNTIMES
+
+    def pick_runtime(self, now=None, live_counts=None):
+        """Next candidate runtime that is not backed off and below its per-runtime cap (if `live_counts` is given).
+        Prefers primary (`CPU-HM`) up to its cap, falls back to `fallback_runtime` (`CPU`) ONLY when primary is backed off,
+        then uses `extra_runtimes` (e.g. `L4`) simultaneously when primary/fallback slots are full."""
+        now = self.clock() if now is None else now
+        primary = self.config.get('runtime', 'CPU-HM')
+        fallback = self.config.get('fallback_runtime')
+        extras = [str(r) for r in (self.config.get('extra_runtimes') or []) if r and r not in (primary, fallback)]
+        primary_blocked = float(self.runtime_backoff.get(primary) or 0) > now
+        order = [primary]
+        if fallback and fallback != primary and primary_blocked:
+            order.append(fallback)
+        order.extend(extras)
+        for rt in order:
+            if float(self.runtime_backoff.get(rt) or 0) > now:
+                continue
+            if live_counts is not None and live_counts.get(rt, 0) >= self.runtime_cap(rt):
+                continue
+            return rt
+        return None
+
+    def all_runtimes_blocked_until(self, now=None):
+        """Earliest expiry across candidate runtimes when ALL are backed off, else 0.0."""
+        now = self.clock() if now is None else now
+        expiries = [float(self.runtime_backoff.get(rt) or 0) for rt in self.runtimes()]
+        return min(expiries) if expiries and all(t > now for t in expiries) else 0.0
+
+    def runtime_profile(self, runtime=None):
+        rt = runtime or self.pick_runtime() or self.config.get('runtime', 'CPU-HM')
+        profiles = self.config.get('runtime_profiles')
+        if isinstance(profiles, dict) and isinstance(profiles.get(rt), dict):
+            return profiles[rt]
+        return {}
+
+    def cu_per_hour(self, runtime=None):
+        prof = self.runtime_profile(runtime)
+        if 'cu_per_hour' in prof:
+            return float(prof['cu_per_hour'])
+        rt = runtime or self.config.get('runtime', 'CPU-HM')
+        if rt == 'CPU' and self.config.get('runtime', 'CPU-HM') != 'CPU':
+            return 0.08
         return float(self.config.get('cu_per_hour', 0.26))
+
+    def expected_slots(self, runtime=None):
+        prof = self.runtime_profile(runtime)
+        if 'expected_slots' in prof:
+            return max(1, int(prof['expected_slots']))
+        rt = runtime or self.config.get('runtime', 'CPU-HM')
+        if rt == 'CPU' and self.config.get('runtime', 'CPU-HM') != 'CPU':
+            return 1
+        return max(1, int(self.config.get('expected_slots', 4)))
 
     # ------------------------------------------------------------------ helpers
     def event(self, name, detail='', once=None):
@@ -245,8 +322,11 @@ class ReduceManager:
 
     def save_state(self):
         with self.lock:
+            now = self.clock()
             data = {'instances': self.instances, 'code_uploaded': sorted(self.code_uploaded)[-20:], 'stats': self.stats,
-                    'backoff_until': self.backoff_until, 'early_deaths': self.early_deaths}
+                    'backoff_until': self.backoff_until, 'early_deaths': self.early_deaths,
+                    'runtime_backoff': {k: v for k, v in self.runtime_backoff.items() if v > now},
+                    'runtime_early_deaths': dict(self.runtime_early_deaths)}
         try:
             self.rb.write_json(self.state_file, data)
         except OSError:
@@ -441,8 +521,13 @@ class ReduceManager:
         early_s = self.config.get('early_gone_s', 180)
         for name in sessions:
             self.first_seen.setdefault(name, now)
-            if self.early_deaths and now - float((self.instances.get(name) or {}).get('started_at') or now) >= early_s:
-                self.early_deaths = 0                           # a runtime lived past the early window: Google is keeping them again
+            inst = self.instances.get(name) or {}
+            if now - float(inst.get('started_at') or now) >= early_s:
+                if self.early_deaths:
+                    self.early_deaths = 0                           # a runtime lived past the early window: Google is keeping them again
+                rt = inst.get('runtime') or self.config.get('runtime', 'CPU-HM')
+                if self.runtime_early_deaths.get(rt):
+                    self.runtime_early_deaths[rt] = 0
             modtime = remote.workers.get(name)
             if name in remote.workers and (modtime is None or self.hb_modtime.get(name) != modtime or name not in self.heartbeats):
                 changed.append(name)
@@ -462,15 +547,39 @@ class ReduceManager:
         for name in [n for n in set(self.first_seen) | set(self.instances) if n not in sessions]:
             if f'start:{name}' not in self.tasks:
                 if name in self.instances:
-                    life = now - float((self.instances.get(name) or {}).get('started_at') or now)
+                    inst = self.instances.get(name) or {}
+                    rt = inst.get('runtime') or self.config.get('runtime', 'CPU-HM')
+                    life = now - float(inst.get('started_at') or now)
                     if life < early_s:                          # ended by Google soon after it started: wait longer before the next one
                         self.early_deaths += 1
                         self.early_gone[name] = now
-                        wait = min(self.config.get('early_backoff_max_s', 900),
-                                   self.config.get('early_backoff_s', 120) * 2 ** (self.early_deaths - 1))
-                        self.backoff_until = max(self.backoff_until, now + wait)
-                        self.event('GONE', f'{name}: the session ended after {life:.0f} s (ended early, {self.early_deaths} in a row); '
-                                   f'no new runtime before {iso(self.backoff_until)}')
+                        self.runtime_early_deaths[rt] = self.runtime_early_deaths.get(rt, 0) + 1
+                        candidates = self.runtimes()
+                        fallback_limit = max(1, int(self.config.get('fallback_early_deaths', 2)))
+                        if len(candidates) > 1 and rt == candidates[0] and self.runtime_early_deaths[rt] >= fallback_limit:
+                            fb_wait = float(self.config.get('fallback_backoff_s', 1800))
+                            self.runtime_backoff[rt] = max(float(self.runtime_backoff.get(rt) or 0), now + fb_wait)
+                            self.runtime_early_deaths[rt] = 0
+                            nxt = self.pick_runtime(now)
+                            if nxt is None:
+                                self.backoff_until = max(self.backoff_until, self.all_runtimes_blocked_until(now))
+                                self.event('GONE', f'{name}: {rt} ended after {life:.0f} s (ended early, {self.early_deaths} in a row); '
+                                           f'all runtimes backed off until {iso(self.backoff_until)}')
+                            else:
+                                self.event('GONE', f'{name}: {rt} ended after {life:.0f} s ({fallback_limit} early deaths in a row); '
+                                           f'backing off {rt} until {iso(self.runtime_backoff[rt])}, falling back to {nxt}')
+                        else:
+                            wait = min(self.config.get('early_backoff_max_s', 900),
+                                       self.config.get('early_backoff_s', 120) * 2 ** (self.early_deaths - 1))
+                            if len(candidates) > 1:
+                                self.runtime_backoff[rt] = max(float(self.runtime_backoff.get(rt) or 0), now + wait)
+                                blocked = self.all_runtimes_blocked_until(now)
+                                if blocked:
+                                    self.backoff_until = max(self.backoff_until, blocked)
+                            else:
+                                self.backoff_until = max(self.backoff_until, now + wait)
+                            self.event('GONE', f'{name}: the session ended after {life:.0f} s (ended early, {self.early_deaths} in a row); '
+                                       f'no new {rt} runtime before {iso(self.runtime_backoff.get(rt) if len(candidates) > 1 else self.backoff_until)}')
                     else:
                         self.event('GONE', f'{name}: the session ended')
                 for table in (self.first_seen, self.heartbeats, self.hb_seen, self.instances, self.hb_modtime, self.touched, self.touch_ok):
@@ -482,30 +591,36 @@ class ReduceManager:
         text = ''.join(path.read_bytes().decode('utf-8').replace('\r\n', '\n') for path in self.worker_files)
         return hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]
 
-    def worker_config(self, name):
+    def worker_config(self, name, drive_creds=None):
         config, transport = self.config, self.transport
-        return {'vm': name, 'queue': transport.path('queue'), 'workers': transport.path('workers'),
-                'cache': f'{transport.remote}/cache', 'slots': config.get('worker_slots', 'auto'),
-                'slot_cpus': config.get('slot_cpus', 2), 'slot_ram_gb': config.get('slot_ram_gb', 10), 'max_slots': config.get('max_slots', 6),
-                'heartbeat_s': config.get('heartbeat_s', 30), 'poll_s': config.get('poll_s', 15),
-                'job_timeout_s': config.get('job_timeout_s', 3600), 'blender_version': config['blender_version'],
-                'blender_url': config['blender_url'], 'blender_cache': config['blender_cache'], 'pip': config.get('pip') or [],
-                'apt': config.get('apt') or []}
+        out = {'vm': name, 'queue': transport.path('queue'), 'workers': transport.path('workers'),
+               'cache': f'{transport.remote}/cache', 'slots': config.get('worker_slots', 'auto'),
+               'slot_cpus': config.get('slot_cpus', 2), 'slot_ram_gb': config.get('slot_ram_gb', 10), 'max_slots': config.get('max_slots', 6),
+               'heartbeat_s': config.get('heartbeat_s', 30), 'poll_s': config.get('poll_s', 15),
+               'job_timeout_s': config.get('job_timeout_s', 3600), 'blender_version': config['blender_version'],
+               'blender_url': config['blender_url'], 'blender_cache': config['blender_cache'], 'pip': config.get('pip') or [],
+               'apt': config.get('apt') or []}
+        if drive_creds:
+            out['drive_creds'] = f'{self.remote_base}/drive_creds.json'
+        return out
 
     def launch_script(self, name):
         base, program = self.remote_base, self.worker_files[-1].name
+        creds = self.transport.drive_creds_json() if hasattr(self.transport, 'drive_creds_json') else None
+        auth_block = (heredoc(f'{base}/drive_creds.json', creds, '600')
+                      if creds else heredoc('/root/.config/rclone/rclone.conf', self.transport.rclone_conf(), '600'))
         return (f'set -e\nmkdir -p {base}\n'
-                + heredoc('/root/.config/rclone/rclone.conf', self.transport.rclone_conf(), '600')
-                + heredoc(f'{base}/worker.json', json.dumps(self.worker_config(name), indent=1))
+                + auth_block
+                + heredoc(f'{base}/worker.json', json.dumps(self.worker_config(name, drive_creds=bool(creds)), indent=1))
                 + ''.join(heredoc(f'{base}/{path.name}', path.read_text(encoding='utf-8'), '755') for path in self.worker_files)
                 + f'cd {base}\n'
                 + f'if [ -f worker.pid ] && kill -0 "$(cat worker.pid)" 2>/dev/null; then echo {self.tag}_RUNNING; exit 0; fi\n'
                 + f'setsid nohup python3 {base}/{program} {base}/worker.json > {base}/worker.out 2>&1 < /dev/null &\n'
                 + f'sleep 1\necho {self.tag}_STARTED\n')
 
-    def start_task(self, name):
+    def start_task(self, name, runtime=None):
         started = self.clock()
-        runtime = self.config.get('runtime', 'CPU-HM')
+        runtime = runtime or self.pick_runtime(started) or self.config.get('runtime', 'CPU-HM')
         self.event('START', f'{name}: requesting a {runtime} runtime')
         try:
             self.transport.delete_file(f'workers/{name}.json')
@@ -513,11 +628,23 @@ class ReduceManager:
             pass
         kind, text = self.transport.colab_new(name, runtime, self.config.get('new_timeout_s', 420))
         if kind != 'ok':
+            now = self.clock()
+            until = now + self.config.get('capacity_backoff_s', 600)
             with self.lock:
-                self.backoff_until = self.clock() + self.config.get('capacity_backoff_s', 600)
                 self.instances.pop(name, None)
-            self.event({'capacity': 'CAPACITY', 'limit': 'LIMIT'}.get(kind, 'START-FAILED'), f'{name}: {text}; no new runtime before '
-                       f'{iso(self.backoff_until)}')
+                if len(self.runtimes()) > 1:
+                    self.runtime_backoff[runtime] = max(float(self.runtime_backoff.get(runtime) or 0), until)
+                    nxt = self.pick_runtime(now)
+                    if nxt is None:
+                        self.backoff_until = max(self.backoff_until, self.all_runtimes_blocked_until(now))
+                else:
+                    self.backoff_until = until
+                    nxt = None
+            ev_name = {'capacity': 'CAPACITY', 'limit': 'LIMIT'}.get(kind, 'START-FAILED')
+            if len(self.runtimes()) > 1 and nxt is not None:
+                self.event(ev_name, f'{name}: {runtime}: {text}; backing off {runtime} until {iso(until)}, falling back to {nxt}')
+            else:
+                self.event(ev_name, f'{name}: {text}; no new runtime before {iso(self.backoff_until)}')
             if kind not in ('capacity', 'limit'):
                 try:
                     self.transport.colab_stop(name)
@@ -545,10 +672,17 @@ class ReduceManager:
                     raise TransportError(f'the worker could not be started over ssh (exit {code}): {colab_transport.tail(text)}'
                                          f'; nor through the kernel (exit {kernel_code}): {colab_transport.tail(kernel_text, 2, 200)}')
         except TransportError as error:
+            now = self.clock()
+            until = now + self.config.get('capacity_backoff_s', 600)
             with self.lock:
-                self.backoff_until = self.clock() + self.config.get('capacity_backoff_s', 600)
                 self.instances.pop(name, None)
-            self.event('START-FAILED', f'{name}: {error}')
+                if len(self.runtimes()) > 1:
+                    self.runtime_backoff[runtime] = max(float(self.runtime_backoff.get(runtime) or 0), until)
+                    if self.pick_runtime(now) is None:
+                        self.backoff_until = max(self.backoff_until, self.all_runtimes_blocked_until(now))
+                else:
+                    self.backoff_until = until
+            self.event('START-FAILED', f'{name}: {runtime}: {error}')
             try:
                 self.transport.colab_stop(name)
             except TransportError:
@@ -556,10 +690,15 @@ class ReduceManager:
             self.save_state()
             return
         with self.lock:
-            self.instances[name] = {'started_at': self.clock()}
+            self.instances[name] = {'started_at': self.clock(), 'runtime': runtime}
             self.first_seen[name] = self.clock()
             for table in (self.hb_seen, self.heartbeats, self.hb_modtime):
                 table.pop(name, None)
+        if self.is_gpu_runtime(runtime):
+            try:
+                self.transport.colab_exec(name, cm().KEEPALIVE, timeout=60, idle=15)
+            except TransportError:
+                pass
         self.save_state()
         self.event('STARTED', f'{name}: {runtime} allocated in {allocated:.0f} s, worker launched after {self.clock() - started:.0f} s')
 
@@ -595,7 +734,8 @@ class ReduceManager:
         slots = (self.heartbeats.get(name) or {}).get('slots')
         if isinstance(slots, list) and slots:
             return len(slots)
-        return int(self.config.get('expected_slots', 4))
+        rt = (self.instances.get(name) or {}).get('runtime')
+        return self.expected_slots(rt)
 
     def next_name(self, sessions):
         used = set(sessions) | set(self.instances) | {key[6:] for key in self.active('start:')}
@@ -702,12 +842,18 @@ class ReduceManager:
             self.batch_state = self.batch_info()
             return
         starting = [key[6:] for key in self.active('start:') if key[6:] not in live]
+        now = self.clock()
+        live_counts = {}
+        for n in set(live) | set(starting):
+            rt = (self.instances.get(n) or {}).get('runtime') or self.config.get('runtime', 'CPU-HM')
+            live_counts[rt] = live_counts.get(rt, 0) + 1
+        runtime = self.pick_runtime(now, live_counts)
         target = math.ceil(len(work | set(self.uploading)) / max(1, int(config.get('backlog_per_slot', 1))))
-        have = sum(self.slots_of(n) for n in live) + int(config.get('expected_slots', 4)) * len(starting)
+        have = sum(self.slots_of(n) for n in live) + sum(self.slots_of(n) for n in starting)
         count, cap = len(live) + len(starting), self.max_instances()
         backlog = work | set(self.uploading)
         self.batch_state = self.batch_info(backlog=len(backlog))
-        if have >= target or count >= cap or self.backoff_until > self.clock():
+        if have >= target or count >= cap or runtime is None or self.backoff_until > now:
             return
         room = max(1, int(config.get('start_parallel', 3))) - len(starting)
         if room <= 0:
@@ -724,18 +870,22 @@ class ReduceManager:
             return
         self.clear('reserve')
         limit = float(config.get('max_cu_per_hour', 10))
-        per = self.cu_per_hour()
+        live_cu = sum(self.cu_per_hour((self.instances.get(n) or {}).get('runtime')) for n in set(live) | set(starting))
         for _ in range(room):
-            if have >= target or count >= cap:
+            runtime = self.pick_runtime(self.clock(), live_counts)
+            if have >= target or count >= cap or runtime is None or self.backoff_until > self.clock():
                 break
-            if (count + 1) * per > limit:
-                self.event('NO-START', f'{count} runtimes x {per} CU/h; max_cu_per_hour {limit:g} allows no more', once='cuhour')
+            per = self.cu_per_hour(runtime)
+            if live_cu + per > limit:
+                self.event('NO-START', f'{count} runtimes ({live_cu:.2f} CU/h) + {per} CU/h; max_cu_per_hour {limit:g} allows no more', once='cuhour')
                 break
             name = self.next_name(sessions)
             with self.lock:
-                self.instances[name] = {'started_at': self.clock()}
-            self.spawn(f'start:{name}', self.start_task, name)
-            have += int(config.get('expected_slots', 4))
+                self.instances[name] = {'started_at': self.clock(), 'runtime': runtime}
+            self.spawn(f'start:{name}', self.start_task, name, runtime)
+            live_counts[runtime] = live_counts.get(runtime, 0) + 1
+            have += self.expected_slots(runtime)
+            live_cu += per
             count += 1
 
     def requeue_claims(self, entries, remote, sessions):
@@ -830,6 +980,23 @@ class ReduceManager:
         else:
             self.clear(f'touch:{name}')
 
+    def ping_gpus(self, sessions):
+        """Send Colab tunnel keep-alive pings for GPU reduction runtimes (e.g. L4) so they are not reclaimed at ~45 min."""
+        gpu_names = [n for n in sessions if n.startswith(self.prefix) and n not in self.stopping
+                     and f'start:{n}' not in self.tasks
+                     and self.is_gpu_runtime((self.instances.get(n) or {}).get('runtime'))]
+        if not gpu_names or self.clock() - self.ping_at < self.config.get('keepalive_ping_s', 240) or self.active('ping'):
+            return
+        self.ping_at = self.clock()
+        self.spawn('ping', self.ping_task, gpu_names)
+
+    def ping_task(self, names):
+        try:
+            self.transport.colab_keepalive(names)
+            self.clear('ping')
+        except TransportError as error:
+            self.event('PING-FAILED', str(error), once='ping')
+
     def set_remote_pause(self, remote, blocked):
         try:
             if blocked and not remote.paused:
@@ -904,6 +1071,7 @@ class ReduceManager:
                                      f'{timings.get("total_s")} s on {result.get("vm")}')
             self.finish_downloaded(rid, None)
             self.save_state()
+            self.maybe_finalize(out)
         except (TransportError, OSError) as error:
             partial.unlink(missing_ok=True) if partial.exists() else None
             self.set_state(out, 'processed', f'download failed ({error}); will retry')
@@ -924,6 +1092,95 @@ class ReduceManager:
             with self.lock:
                 self.downloading.pop(rid, None)
 
+    def maybe_finalize(self, out):
+        """If every module of this module's job is now reduced, mark it converted (0 credits) and move complete sets into completed/."""
+        if self.label != 'reduce' or not self.threads:
+            return
+        state = self.rb.read_state(out) or {}
+        spec = state.get('spec') or {}
+        set_name, job_id = spec.get('set'), spec.get('job_id')
+        if not set_name or not job_id:
+            return
+        job_name = f'{set_name}--{job_id}'
+        job_dir = next((self.root / stage / job_name for stage in ('processing', 'multiview_ready')
+                        if (self.root / stage / job_name / '.tripo-job.json').is_file()), None)
+        if job_dir is None:
+            return
+        rec = self.rb.read_json(job_dir / '.tripo-job.json', {}) or {}
+        if str(rec.get('state') or '').startswith('converted'):
+            return
+        modules = rec.get('modules') or []
+        if not modules:
+            return
+        for m in modules:
+            md = self.root / 'models' / set_name / job_id / m['race_gender'] / m['module']
+            if not (md / 'reduced' / 'manifest.json').is_file():
+                return
+        if (self.batch / 'convert_locks' / f'{job_name}.lock').exists():
+            return
+        self.spawn(f'finalize:{job_name}', self.finalize_task, set_name, job_name)
+
+    def finalize_task(self, set_name, job_name):
+        if (self.batch / 'convert_locks' / f'{job_name}.lock').exists():
+            return
+        convert_job_py = self.code_root / 'tools' / 'tripo_pipeline' / 'convert_job.py'
+        finish_sets_py = self.code_root / 'tools' / 'tripo_pipeline' / 'finish_sets.py'
+        if not convert_job_py.is_file():
+            return
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        try:
+            proc = subprocess.run([sys.executable, '-X', 'utf8', str(convert_job_py), job_name],
+                                  cwd=str(self.root), capture_output=True, text=True, timeout=600, creationflags=flags)
+            if proc.returncode != 0:
+                tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-250:]
+                self.event('FINALIZE-WARN', f'{job_name}: exit {proc.returncode}: {tail}')
+                return
+            self.event('FINALIZED', f'{job_name}: all modules reduced -> marked converted (0 credits)')
+            if finish_sets_py.is_file():
+                fproc = subprocess.run([sys.executable, '-X', 'utf8', str(finish_sets_py), '--set', set_name, '--apply'],
+                                       cwd=str(self.root), capture_output=True, text=True, timeout=180, creationflags=flags)
+                if fproc.returncode == 0 and 'moved' in (fproc.stdout or '').lower():
+                    self.event('COMPLETED', f'{set_name}: moved to completed/ (ready for 3D tab)')
+        except (subprocess.TimeoutExpired, OSError) as error:
+            self.event('FINALIZE-WARN', f'{job_name}: {error}')
+
+    def gate(self):
+        """Why reductions are paused, else None: CONVERT_HOLD, Pause all (`mode pause`), unreadable mode, or an independent manual PAUSE.
+        `mode pause-conversions` pauses 3D conversions only and lets already-converted reductions keep running."""
+        hold = self.batch / 'CONVERT_HOLD'
+        if hold.exists():
+            data = self.rb.read_json(hold, {})
+            return f'CONVERT_HOLD: {(data.get("reason") if isinstance(data, dict) else None) or "conversion hold"}'
+        try:
+            v2 = str(self.code_root / 'tools' / 'preview' / 'v2')
+            if v2 not in sys.path:
+                sys.path.insert(0, v2)
+            import modes  # noqa: PLC0415
+            mode, pause, own = modes.pause_state(self.root)
+            problem = modes.mode_unreadable(mode)
+            if problem:
+                return f'manual pause unknown: {problem}'
+            pauses = [p for p in modes.manual_pauses(self.root, mode, pause, own)
+                      if not (p.get('kind') == 'mode' and mode.get('mode') in ('pause-conversions', 'monsters-only'))]
+            if not pauses:
+                return None
+            return 'manual pause: ' + '; '.join(str(p.get('reason') or 'paused') for p in pauses)
+        except Exception:  # noqa: BLE001
+            mode_file = self.batch / 'supervisor_mode.json'
+            if mode_file.exists():
+                m = self.rb.read_json(mode_file)
+                if not isinstance(m, dict) or m.get('mode') == 'pause':
+                    return f'manual pause: mode {m.get("mode") if isinstance(m, dict) else "unreadable"}'
+            pause_file = self.batch / 'PAUSE'
+            if pause_file.exists():
+                p = self.rb.read_json(pause_file)
+                if not isinstance(p, dict):
+                    return 'manual pause: unreadable PAUSE file'
+                reason = str(p.get('reason') or 'PAUSE file')
+                if reason not in ('user active', 'user active (views keep running)', 'manual pause-conversions', 'manual monsters-only'):
+                    return f'manual pause: {reason}'
+            return None
+
     def recover(self):
         for rid, entry in self.entries().items():
             name = entry['state'].get('state')
@@ -934,12 +1191,17 @@ class ReduceManager:
 
     # ------------------------------------------------------------------ e. status
     def account_runtime(self, sessions):
-        """Runtime seconds of the managed sessions since the last loop (the CU estimate: seconds x cu_per_hour)."""
+        """Runtime seconds (and per-runtime CU) of the managed sessions since the last loop."""
         now = self.clock()
         if self.last_tick is not None and sessions:
             live = [n for n in sessions if n.startswith(self.prefix)]
+            dt = min(now - self.last_tick, 600)
             with self.lock:
-                self.stats['runtime_s'] = float(self.stats.get('runtime_s', 0)) + len(live) * min(now - self.last_tick, 600)
+                self.stats['runtime_s'] = float(self.stats.get('runtime_s', 0)) + len(live) * dt
+                cu_add = sum(dt / 3600 * self.cu_per_hour((self.instances.get(n) or {}).get('runtime')) for n in live)
+                base_cu = float(self.stats['cu_spent']) if 'cu_spent' in self.stats else (
+                    (float(self.stats.get('runtime_s', 0)) - len(live) * dt) / 3600 * self.cu_per_hour())
+                self.stats['cu_spent'] = base_cu + cu_add
         self.last_tick = now
 
     def wanted(self, setting):
@@ -955,7 +1217,8 @@ class ReduceManager:
         instances = []
         for name in sorted(set(self.sessions or []) | {key[6:] for key in self.active('start:')}):
             beat = self.heartbeats.get(name) or {}
-            instances.append({'name': name, 'gpu': self.config.get('runtime', 'CPU-HM'), 'kind': 'cpu', 'state': self.instance_state(name),
+            inst_rt = (self.instances.get(name) or {}).get('runtime') or self.config.get('runtime', 'CPU-HM')
+            instances.append({'name': name, 'gpu': inst_rt, 'kind': 'gpu' if self.is_gpu_runtime(inst_rt) else 'cpu', 'state': self.instance_state(name),
                               'qid': (beat.get('rids') or [None])[0], 'qids': beat.get('rids') or [], 'slots': beat.get('slots') or [],
                               'since': beat.get('since'), 'heartbeat_at': beat.get('at'), 'jobs_done': beat.get('jobs_done', 0),
                               'failed': beat.get('failed', 0), 'last_error': beat.get('last_error'), 'version': beat.get('version'),
@@ -976,13 +1239,16 @@ class ReduceManager:
             item['qid'] = item.pop('rid')
             item['elapsed_s'] = round(self.clock() - item.pop('started'), 1)
         modules = int(stats.get('modules') or 0)
-        cu_spent = float(stats.get('runtime_s') or 0) / 3600 * self.cu_per_hour()
+        cu_spent = float(stats['cu_spent']) if 'cu_spent' in stats else float(stats.get('runtime_s') or 0) / 3600 * self.cu_per_hour()
         in_flight = sum(counts[n] for n in counts if n != 'failed')
         setting = self.rb.location(self.root)
         mode = 'paused' if blocked else 'active' if in_flight or instances else 'idle' if self.wanted(setting) else 'off'
+        now = self.clock()
+        active_rt = self.pick_runtime(now) or self.config.get('runtime', 'CPU-HM')
         status = {'updated_at': iso(), 'pid': os.getpid(), 'mode': mode, 'paused_reason': blocked, 'setting': setting,
                   'balance': self.balance, 'rate_hourly': self.rate, 'cu_reserve': self.config.get('cu_reserve', 50),
-                  'runtime': self.config.get('runtime', 'CPU-HM'), 'cu_per_hour': self.cu_per_hour(),
+                  'runtime': active_rt, 'cu_per_hour': self.cu_per_hour(active_rt),
+                  'runtime_backoff': {k: iso(v) for k, v in self.runtime_backoff.items() if v > now},
                   'max_instances': self.max_instances(), 'max_cu_per_hour': self.config.get('max_cu_per_hour', 10),
                   'instances': instances, 'backlog': counts, 'batch': self.batch_state | {'min_batch': self.min_batch(),
                                                                                          'max_wait_min': self.max_wait_min()},
@@ -1002,7 +1268,7 @@ class ReduceManager:
 
     # ------------------------------------------------------------------ the loop
     def tick(self):
-        blocked = cm().gate(self.root)
+        blocked = self.gate()
         if blocked:
             self.event('PAUSED', blocked, once=f'paused:{blocked}')
         else:
@@ -1038,6 +1304,7 @@ class ReduceManager:
                 self.requeue_claims(entries, remote, sessions)
                 self.scale(remote, sessions, blocked, self.entries())
                 self.touches(sessions)
+                self.ping_gpus(sessions)
         self.download_step(entries, blocked)
         self.save_state()
         return self.status(self.entries(), blocked)
@@ -1086,7 +1353,7 @@ class ReduceManager:
                     self.event('STOP-FAILED', str(error))
             self.event('MANAGER', 'stopped')
             try:
-                self.status(self.entries(), cm().gate(self.root))
+                self.status(self.entries(), self.gate())
             except Exception:  # noqa: BLE001
                 pass
 

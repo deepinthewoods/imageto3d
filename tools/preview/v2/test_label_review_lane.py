@@ -715,7 +715,12 @@ class LaneTests(LaneCase):
         orch = self.lane_orch()
         orch.tick()
         self.assertEqual(len(self.lane_tasks(state='queued')), 2)     # Pause all: nothing starts
+        mode.write_text(json.dumps({'mode': 'pause-conversions'}))
+        orch.tick()
+        self.assertEqual(len(self.lane_tasks(state='queued')), 2)     # Pause conversions: nothing starts
         mode.write_text(json.dumps({'mode': 'views-run'}))
+        self.assertEqual(orch._start_label_reviews({'mode': 'views-run', 'present': True}, time.time()), 0)  # Auto while active: waits
+        mode.write_text(json.dumps({'mode': 'run'}))
         orch.tick()
         orch.tick()
         self.assertEqual(len(self.lane_tasks(state=taskqueue.ACTIVE)), 1)

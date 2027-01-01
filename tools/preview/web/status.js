@@ -1,6 +1,6 @@
 // Header status chip: `mode · paused? · services ok / n problems · queue health`, from GET /api/v2/state `status`; it links to Queue.
 // The shape is read leniently (the server side may name things a little differently):
-//   status.mode            'views-run' | 'pause-conversions' | 'pause' | 'run' | 'auto' | {mode, label}      (also status.mode_label)
+//   status.mode            'views-run' | 'pause-conversions' | 'monsters-only' | 'pause' | 'run' | 'auto' | {mode, label}      (also status.mode_label)
 //   status.pause | paused  false | true | {reason, since, scope: ['conversions', 'views']}                    the PAUSE file
 //   status.services        {ok, problems: n | [text], errors: [text]}  |  [text]    (or status.services_problems: n | [text])
 //                          null = service management is off (the server runs without --manage-services): "services unmanaged", never "services ok"
@@ -11,7 +11,7 @@
 import { queueHealthErrors } from './state.js';
 
 const MODE_TEXT = {
-  'views-run': 'Auto', 'pause-conversions': 'Pause conversions', pause: 'Pause all', run: 'Run now', auto: 'Supervisor auto',
+  'views-run': 'Auto', 'pause-conversions': 'Pause conversions', 'monsters-only': 'Monsters only', pause: 'Pause all', run: 'Run now', auto: 'Supervisor auto',
 };
 
 let live = null;        // {managed, scanned} from the Queue response (queue_sections.js), null when the Queue tab is not open

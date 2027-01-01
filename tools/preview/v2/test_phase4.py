@@ -278,7 +278,7 @@ class SettingsTest(TempRoot):
                 settings.save(self.root, patch)
 
     def test_the_tripo_setting_takes_the_five_backend_modes(self):
-        self.assertEqual(settings.TRIPO_MODES, ('off', 'auto', 'pixal3d', 'auto_pixal3d', 'pixal3d_colab'))
+        self.assertEqual(settings.TRIPO_MODES, ('off', 'auto', 'pixal3d', 'auto_pixal3d', 'pixal3d_colab', 'formy3d'))
         self.assertEqual(settings.DEFAULTS['tripo'], 'off')
         for mode in settings.TRIPO_MODES:
             self.assertEqual(settings.save(self.root, {'tripo': mode})['tripo'], mode)
@@ -286,7 +286,7 @@ class SettingsTest(TempRoot):
         with self.assertRaises(settings.SettingsError) as raised:
             settings.save(self.root, {'tripo': 'pixal'})
         self.assertIn('pixal3d', raised.exception.problems[0])
-        self.assertEqual(settings.load(self.root)['tripo'], 'pixal3d_colab')           # the bad patch wrote nothing (the last mode saved)
+        self.assertEqual(settings.load(self.root)['tripo'], 'formy3d')                 # the bad patch wrote nothing (the last mode saved)
         settings.path(self.root).write_text(json.dumps({'tripo': 'sometimes'}), encoding='utf-8')
         self.assertEqual(settings.load(self.root)['tripo'], 'off')                     # an unknown value in the file still means off
 
@@ -354,6 +354,27 @@ class ModesTest(TempRoot):
         with mock.patch.object(modes, 'win_idle_seconds', return_value=None):
             self.assertEqual(modes.idle_seconds(1100.0, presence), (None, 'unknown'))
 
+    def test_presence_file_defaults_follow_the_current_user_home(self):
+        """The preview and supervisor start separately but must read one per-user presence file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
+            code = (
+                'import json, sys; '
+                'sys.path[:0] = sys.argv[1:]; '
+                'import modes, orchestrator; '
+                'print(json.dumps([str(modes.PRESENCE_FILE), str(orchestrator.PRESENCE_FILE)]))'
+            )
+            result = subprocess.run(
+                [sys.executable, '-c', code, str(HERE), str(HERE.parent), str(TOOLS), str(TOOLS / 'tripo_pipeline')],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            expected = [str(home / '.claude' / 'presence.json')] * 2
+            self.assertTrue(
+                json.loads(result.stdout) == expected,
+                'The preview and supervisor presence paths did not follow the current user home.',
+            )
+
     def test_supervisor_running_probes_the_lock_without_disturbing_it(self):
         import pipeline_supervisor
         self.assertEqual(modes.supervisor_running(self.root), (False, ''))     # no lock file; nothing is created
@@ -379,6 +400,36 @@ class ModesTest(TempRoot):
         self.assertTrue(snap['away'])
         self.assertFalse(snap['supervisor_running'])
         self.assertIn('supervisor not running', snap['warning'])
+
+    def test_monsters_only_blocks_characters_and_allows_monsters_fail_closed(self):
+        import hashlib
+        import monster_lane
+        import paid_gate
+        import pipeline_supervisor
+        self.assertEqual(modes.MODES, paid_gate.MODES)
+        self.assertEqual(modes.write_mode(self.root, 'monsters_only')['mode'], 'monsters-only')
+        sup = pipeline_supervisor.Supervisor(self.root)
+        self.assertEqual(sup.desired_pause(), (True, 'manual monsters-only'))
+        # Before supervisor ticks: characters blocked, monsters open even while user is present
+        self.assertIsNotNone(paid_gate.file_reason(self.root))
+        self.assertIsNone(paid_gate.file_reason(self.root, monsters=True))
+        self.assertTrue(monster_lane.gate(self.root, {}, idle=0.0, idle_known=True)['open'])
+        # After supervisor writes its own reflection + PAUSE mirror: still blocked for characters, open for monsters
+        batch = self.root / '.codex_jobs/_batch'
+        want = {'since': '2026-12-27T15:00:00', 'reason': 'manual monsters-only', 'scope': ['conversions']}
+        raw = (json.dumps(want, indent=2) + '\n').encode('utf-8')
+        (batch / 'PAUSE').write_bytes(raw)
+        own = dict(want, pid=99999, mirror=hashlib.sha256(raw).hexdigest())
+        (batch / 'supervisor_pause.json').write_text(json.dumps(own, indent=2) + '\n', encoding='utf-8')
+        self.assertIsNotNone(paid_gate.file_reason(self.root))
+        self.assertIsNone(paid_gate.file_reason(self.root, monsters=True))
+        self.assertTrue(monster_lane.gate(self.root, {}, idle=0.0, idle_known=True)['open'])
+        # Independent foreign PAUSE must still fail closed for monsters too
+        (batch / 'PAUSE').write_text(json.dumps({'since': '2026-12-27T15:01:00', 'reason': 'maintenance', 'scope': ['conversions']}) + '\n', encoding='utf-8')
+        self.assertIsNotNone(paid_gate.file_reason(self.root, monsters=True))
+        g = monster_lane.gate(self.root, {}, idle=0.0, idle_known=True)
+        self.assertFalse(g['open'])
+        self.assertEqual(g['code'], 'paused')
 
 
 # ----------------------------------------------------------------------------------------------------------------------- convert list
@@ -800,7 +851,8 @@ class CreditsTest(TempRoot):
             texts[mode] = state['text']
         self.assertEqual(texts, {'off': 'off (no credits this month)', 'auto': 'on (Tripo first, then Hyper3D)',
                                  'pixal3d': 'Pixal3D only (local, free; Tripo is not used)', 'auto_pixal3d': 'on (Tripo first, then Pixal3D)',
-                                 'pixal3d_colab': 'Pixal3D on Colab (L4, uses compute units)'})
+                                 'pixal3d_colab': 'Pixal3D on Colab (L4, uses compute units)',
+                                 'formy3d': 'Formy3D (Tripo3D H3.1 Standard)'})
 
     def test_check_tripo_runs_node_only_when_nothing_uses_the_profile(self):
         calls = []

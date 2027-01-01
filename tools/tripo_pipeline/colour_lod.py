@@ -71,7 +71,7 @@ except ImportError:                                   # the app server's python:
 
 VERSION = 'colour-lod-20261206a'
 RECORD_VERSION = 1
-DEFAULT_LEVELS = ('0p4c',)            # user decision 2026-12-06: compute 0.4% smooth+cleanup by default; other percentages requested on demand
+DEFAULT_LEVELS = ('0p4c', '0p2c')     # user decision 2026-12-16: compute 0.4C + 0.2C smooth+cleanup by default; other percentages requested on demand
 LOCK_NAME = '.colour_lod.lock'
 REEXEC_ENV = 'COLOUR_LOD_REEXEC'
 SOURCES = ('texture', 'symmetry', 'prior', 'neighbours', 'off_body', 'riser', 'mirrored')       # face_labels.SOURCES
@@ -619,6 +619,7 @@ def reduce_level(v, f, lab, fraction, hp, n_roles, params=None, reg=None, role_n
     nsum = np.zeros((n, 3))
     hp_normal = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]) / 2          # area-weighted normals of the high-poly faces
     off = np.zeros((n, 2))
+    off_w = np.zeros(n)
     have_off = hp.get('off_dist') is not None and hp.get('off_thr') is not None
     region = role.copy()
     mixed_regions = {}
@@ -645,11 +646,22 @@ def reduce_level(v, f, lab, fraction, hp, n_roles, params=None, reg=None, role_n
         np.add.at(nsum, owner, hp_normal[hsel])
         np.add.at(count, owner, 1)
         if have_off:
-            np.add.at(off, owner, np.stack([np.nan_to_num(hp['off_dist'][hsel]), np.nan_to_num(hp['off_thr'][hsel])], 1) * w[:, None])
+            d_h = hp['off_dist'][hsel]
+            t_h = hp['off_thr'][hsel]
+            ok_o = np.isfinite(d_h) & (np.abs(d_h) < 1e6) & np.isfinite(t_h) & (np.abs(t_h) < 1e6)
+            if ok_o.any():
+                wo = w[ok_o]
+                np.add.at(off, owner[ok_o], np.stack([d_h[ok_o], t_h[ok_o]], 1) * wo[:, None])
+                np.add.at(off_w, owner[ok_o], wo)
     part, src = pv.argmax(1), sv.argmax(1)
     empty = wsum <= 0
     rgb = rgb / np.maximum(wsum, 1e-20)[:, None]
-    off = off / np.maximum(wsum, 1e-20)[:, None]
+    off = off / np.maximum(off_w, 1e-20)[:, None]
+    if have_off and (off_w <= 0).any() and (off_w > 0).any():
+        good_o = np.flatnonzero(off_w > 0)
+        bad_o = np.flatnonzero(off_w <= 0)
+        near_o = good_o[cKDTree(cen[good_o]).query(cen[bad_o])[1]]
+        off[bad_o] = off[near_o]
     if empty.any() and (~empty).any():
         near = np.flatnonzero(~empty)[cKDTree(cen[~empty]).query(cen[empty])[1]]
         part[empty], src[empty], rgb[empty], off[empty] = part[near], src[near], rgb[near], off[near]
@@ -1091,6 +1103,7 @@ def _run_locked(module_dir, red, levels, force, p, t0, out_dir=None):
                 'borders': {**seams, 'border_mixing': L['info']['border_mixing'], 'plan': L['info']['reduction'].get('border'),
                             'smoothing': L['info']['reduction'].get('border_smoothing')},
                 'sections': L['info']['reduction'].get('sections'), 'merged_regions': L['info'].get('merged_regions'),
+                'simplify_mode': p.get('simplify_mode'), 'stage2_cleanup': bool(p.get('stage2_cleanup')),
                 'mesh_checks': {**checks, 'winding': winding, 'faces_against_highpoly_normal': L['info']['faces_against_highpoly_normal'],
                                 'area_share_against_highpoly_normal': L['info']['area_share_against_highpoly_normal'],
                                 'faces_without_highpoly_cover': L['info']['faces_without_highpoly_cover'], 'cancelled_pockets': L['info']['cancelled_pockets'], 'mesh_checks_pass': bool(checks['degenerate_faces'] == 0 and checks['duplicate_faces'] == 0 and

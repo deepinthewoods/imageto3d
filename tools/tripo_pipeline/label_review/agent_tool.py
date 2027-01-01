@@ -193,15 +193,44 @@ def _split_components_by_crease(lod: C.Lod, face_role: dict[int, str], crease_de
 
 
 def _structured_patches(lod: C.Lod, lab: np.ndarray, geo: dict, module: str, set_design: dict | None,
-                        locked_ids: set[int], p_scores: np.ndarray) -> tuple[list[dict], set[int]]:
-    """Build coherent high-priority patches from geo_prepass (PRIOR_RGB, INSIDE_WALL, OFFBODY_SPILL),
-    studs.py, and Lips@100 so big connected errors stay whole instead of shattering into 8-face shards."""
+                        locked_ids: set[int], p_scores: np.ndarray,
+                        probs: np.ndarray | None = None,
+                        roles_vocab: list[str] | None = None) -> tuple[list[dict], set[int]]:
+    """Build coherent high-priority patches from geo_prepass (PRIOR_RGB, INSIDE_WALL, OFFBODY_SPILL,
+    SKIRT_CAVITY, OFFBODY_SKIRT), studs.py, and Lips@100 so big connected errors stay whole instead
+    of shattering into 8-face shards."""
     active_roles = set((set_design or {}).get('active_roles') or []) | {'base'}
+    allowed_garment = ((active_roles if len(active_roles) > 1 else set(lod.roles)) & set(lod.roles)) - {'base'}
     pre = GP.propose_fixes(lod, lab, geo, module=module,
                            active_roles=active_roles if len(active_roles) > 1 else None,
                            locked=locked_ids)
     patches = []
     covered: set[int] = set()
+
+    def _best_garment_role(fi: int, fallback: str = 'primary') -> str:
+        if probs is not None and roles_vocab:
+            best_r, best_p = None, -1.0
+            for ci, rname in enumerate(roles_vocab):
+                if rname in allowed_garment:
+                    pv = float(probs[fi, ci])
+                    if pv > best_p:
+                        best_p, best_r = pv, str(rname)
+            if best_r is not None:
+                return best_r
+        rr = str(geo['raw_rgb_role'][fi])
+        if rr in allowed_garment and float(geo['raw_rgb_weight'][fi]) >= 0.45:
+            return rr
+        br = str(geo['back_ray_role'][fi])
+        if geo['back_ray_garment'][fi] and br in allowed_garment and br not in ('tertiary', 'accent'):
+            return br
+        nb_votes = Counter()
+        for nb, ln in lod.nb[fi]:
+            rl = str(lab[nb])
+            if rl in allowed_garment:
+                nb_votes[rl] += float(ln)
+        if nb_votes:
+            return nb_votes.most_common(1)[0][0]
+        return fallback if fallback in allowed_garment else (next(iter(sorted(allowed_garment)), 'primary'))
 
     def add_patch(fs: list[int], tgt_role: str, tag: str, base_score: float):
         fs = [int(i) for i in fs if int(i) not in covered and int(i) not in locked_ids and str(lab[int(i)]) != tgt_role]
@@ -248,7 +277,7 @@ def _structured_patches(lod: C.Lod, lab: np.ndarray, geo: dict, module: str, set
     # 1. geo_prepass rules: PRIOR_RGB, INSIDE_WALL, OFFBODY_SPILL, SEAM_RIM, ENCLOSED_RED
     tag_map = [
         ('release_prior_rgb', 'PRIOR_RGB', 0.98, 60, 35.0),
-        ('inside_surface_flood', 'INSIDE_WALL', 0.96, 60, 30.0),
+        ('inside_surface_flood', 'INSIDE_WALL', 0.96, 80, 30.0),
         ('veto_offbody_skin', 'OFFBODY_SPILL', 0.95, 40, 35.0),
     ]
     for rkey, tag, bsc, cap, cdeg in tag_map:
@@ -279,6 +308,60 @@ def _structured_patches(lod: C.Lod, lab: np.ndarray, geo: dict, module: str, set
                 add_patch(fs_i, isl['major_role'], 'ENCLOSED_RED', 0.96)
     except Exception:
         pass
+
+    # 1d & 1e. Outfit long-skirt coherent patches (cap=80): SKIRT_CAVITY (covered under-skirt /
+    # inner-skirt / crotch cavities) and OFFBODY_SKIRT (floating skirt drapery / hems where GNN
+    # predicts garment). Keeps whole false-skin skirts as 1-3 coherent patches at the top of the
+    # judge's sheets instead of shattering into 100+ tiny shards past the top_patches cap.
+    if module == 'outfit' and geo.get('base_aligned') and allowed_garment:
+        base_idx = (roles_vocab.index('base')
+                    if (probs is not None and roles_vocab and 'base' in roles_vocab) else None)
+        bp_arr = np.array([str(x) for x in lod.body_part], dtype=object)
+        d_base = geo['d_base']
+        d_ex = geo['d_base_excess']
+        back_g = geo['back_ray_garment']
+        ndot = geo['base_ndot']
+
+        try:
+            cav_mask = GP.skirt_cavity_mask(lod, geo)
+            cmap: dict[int, str] = {}
+            for i in np.flatnonzero(cav_mask):
+                ii = int(i)
+                if ii in covered or ii in locked_ids or str(lab[ii]) != 'base':
+                    continue
+                if bp_arr[ii] == 'foot.l' and not GP.is_skirt_over_left_foot(ii, geo):
+                    continue
+                p_nb = (1.0 - float(probs[ii, base_idx])) if base_idx is not None else 1.0
+                if p_nb >= 0.55 or bool(back_g[ii]):
+                    cmap[ii] = _best_garment_role(ii)
+            for comp, tgt_r in _split_components_by_crease(lod, cmap, crease_deg=45.0, cap=80, concave_only=True):
+                if len(comp) >= 2 or float(p_scores[comp[0]]) >= 0.65:
+                    add_patch(comp, tgt_r, 'SKIRT_CAVITY', 0.95)
+        except Exception:
+            pass
+
+        if probs is not None and base_idx is not None:
+            try:
+                omap: dict[int, str] = {}
+                for ii in range(lod.n):
+                    if ii in covered or ii in locked_ids or str(lab[ii]) != 'base':
+                        continue
+                    part = bp_arr[ii]
+                    if part not in GP.SKIRT_CAVITY_PARTS:
+                        continue
+                    if part == 'foot.l' and not GP.is_skirt_over_left_foot(ii, geo):
+                        continue
+                    p_nb = 1.0 - float(probs[ii, base_idx])
+                    is_off = float(d_base[ii]) > 0.022 and p_nb >= 0.65
+                    is_backed = bool(back_g[ii]) and float(ndot[ii]) < 0.35 and p_nb >= 0.65
+                    is_close_skirt = (part not in ('foot.l', 'foot.r')) and float(d_base[ii]) > 0.012 and p_nb >= 0.70
+                    if is_off or is_backed or is_close_skirt:
+                        omap[ii] = _best_garment_role(ii)
+                for comp, tgt_r in _split_components_by_crease(lod, omap, crease_deg=45.0, cap=80, concave_only=True):
+                    if len(comp) >= 2:
+                        add_patch(comp, tgt_r, 'OFFBODY_SKIRT', 0.95)
+            except Exception:
+                pass
 
     # 2. Studs detector (when set has studs or tertiary role; keep domes with >= 2 missing faces)
     feats = (set_design or {}).get('features') or {}
@@ -430,10 +513,7 @@ def cmd_init(module_dir: Path, lod_lv: str, work: Path, *, set_design_path: Path
     if use_gnn:
         try:
             import gnn_relabeller as GR
-            mpath = Path(gnn_model) if gnn_model else None
-            if mpath is None:
-                v2 = GR.MODELS_DIR / 'mesh_gnn_v2.pt'
-                mpath = v2 if v2.is_file() else (GR.MODELS_DIR / 'mesh_gnn_v1.pt')
+            mpath = Path(gnn_model) if gnn_model else GR.latest_model_path()
             if mpath.is_file():
                 pred = GR.predict_lod(lod, lab=lab, module=mod, model_path=mpath,
                                       extra_prior=cross_race_prior, geo=geo)
@@ -441,10 +521,30 @@ def cmd_init(module_dir: Path, lod_lv: str, work: Path, *, set_design_path: Path
                 roles_vocab = pred['roles']
                 p_scores = pred['p_change']
                 if auto_apply_gnn:
+                    bp_gnn = np.array([str(x) for x in lod.body_part], dtype=object)
+                    rgb_r_g = geo['raw_rgb_role']
+                    rgb_w_g = geo['raw_rgb_weight']
+                    ny_g = lod.normal[:, 1]
                     for fi, role in pred['auto_edits'].items():
-                        if fi not in locked_ids and role in lod.roles and str(lab[fi]) != role:
-                            gnn_auto[str(fi)] = role
-                            lab[fi] = role
+                        if fi in locked_ids or role not in lod.roles or str(lab[fi]) == role:
+                            continue
+                        # Guard (2026-12-16): never let GNN overwrite a draping skirt/hem face on `foot.l`
+                        # back to `base` (skin) when it is off-foot, downward-facing hem underside, or
+                        # clearly garment-coloured in raw RGB.
+                        if (
+                            role == 'base'
+                            and str(lab[fi]) != 'base'
+                            and mod == 'outfit'
+                            and bp_gnn[fi] == 'foot.l'
+                            and (
+                                GP.is_skirt_over_left_foot(fi, geo)
+                                or float(ny_g[fi]) < -0.35
+                                or (str(rgb_r_g[fi]) not in ('base', 'none') and float(rgb_w_g[fi]) >= 0.45)
+                            )
+                        ):
+                            continue
+                        gnn_auto[str(fi)] = role
+                        lab[fi] = role
                     pred2 = GR.predict_lod(lod, lab=lab, module=mod, model_path=mpath,
                                            extra_prior=cross_race_prior, geo=geo)
                     probs = pred2['probs']
@@ -462,8 +562,9 @@ def cmd_init(module_dir: Path, lod_lv: str, work: Path, *, set_design_path: Path
     else:
         thr = 0.12
 
-    # 1. Coherent structured patches first (PRIOR_RGB, INSIDE_WALL, OFFBODY_SPILL, STUD, LIPS)
-    struct_patches, covered = _structured_patches(lod, lab, geo, mod, set_design, locked_ids, p_scores)
+    # 1. Coherent structured patches first (PRIOR_RGB, INSIDE_WALL, OFFBODY_SPILL, SKIRT_CAVITY, OFFBODY_SKIRT, STUD, LIPS)
+    struct_patches, covered = _structured_patches(lod, lab, geo, mod, set_design, locked_ids, p_scores,
+                                                  probs=probs, roles_vocab=roles_vocab)
     # 2. Fill remaining budget with GNN-ranked crease-respecting micro-patches (cap=16, excluding already covered)
     p_rem = p_scores.copy()
     if covered:
@@ -487,8 +588,9 @@ def cmd_init(module_dir: Path, lod_lv: str, work: Path, *, set_design_path: Path
     # so big shorts hems / inner walls / arm spills always land ahead of stray 1-2 face slivers!
     def _rank_key(pt: dict) -> float:
         mass = float(np.sum(p_scores[pt['faces']]))
-        boost = {'PRIOR_RGB': 1.9, 'ENCLOSED_RED': 1.7, 'SEAM_RIM': 1.5, 'INSIDE_WALL': 1.45,
-                 'OFFBODY_SPILL': 1.5, 'STUD': 1.2, 'LIPS': 1.15}.get(pt.get('source_tag', ''), 1.0)
+        boost = {'PRIOR_RGB': 1.9, 'ENCLOSED_RED': 1.7, 'OFFBODY_SKIRT': 1.55, 'SKIRT_CAVITY': 1.50,
+                 'SEAM_RIM': 1.5, 'INSIDE_WALL': 1.45, 'OFFBODY_SPILL': 1.5, 'STUD': 1.2, 'LIPS': 1.15}.get(
+            pt.get('source_tag', ''), 1.0)
         return mass * boost + 0.25 * float(pt.get('score_max', 0.0))
     patches.sort(key=_rank_key, reverse=True)
     for idx_p, pt in enumerate(patches, 1):
@@ -1053,7 +1155,7 @@ def cmd_auto_apply(work: Path) -> dict:
     if mod != 'right_gauntlet_boot':
         try:
             import gnn_relabeller as GR
-            mpath = (GR.MODELS_DIR / 'mesh_gnn_v2.pt') if (GR.MODELS_DIR / 'mesh_gnn_v2.pt').is_file() else (GR.MODELS_DIR / 'mesh_gnn_v1.pt')
+            mpath = GR.latest_model_path()
             if mpath.is_file():
                 pred = GR.predict_lod(lod, lab=lab, module=mod, model_path=mpath, geo=geo)
                 for fi, role in pred['auto_edits'].items():

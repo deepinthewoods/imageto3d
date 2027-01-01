@@ -491,7 +491,7 @@ class ConceptTests(V2Case):
         (batch / '01_plate.json').write_text('{"race_gender":"human_male"}')
         _, state = self.get('/api/v2/state')
         tabs = state['tabs']
-        self.assertEqual(set(tabs), {'concepts', 'provisional', 'approved', '3d', 'aligned', 'completed', 'review', 'archive', 'trash'})
+        self.assertEqual(set(tabs), {'concepts', 'provisional', 'approved', '3d', 'aligned', 'completed', 'experiment_a', 'review', 'archive', 'trash'})
         by_id = {c['id']: c for cards in tabs.values() for c in cards}
         self.assertEqual(by_id['concepts:one']['actions'], ['provisional', 'approve', 'reject'])
         self.assertEqual(by_id['provisional:two']['actions'], ['approve', 'unapprove'])
@@ -647,8 +647,38 @@ class SecurityTests(V2Case):
             self.concept(f'concept_number_{i:03d}')
         status, head, data = self.raw('GET', '/api/v2/state', headers={'Accept-Encoding': 'gzip'})
         self.assertEqual((status, head.get('Content-Encoding')), (200, 'gzip'))
+        self.assertEqual(head.get('Vary'), 'Accept-Encoding')
         self.assertEqual(len(json.loads(gzip.decompress(data))['tabs']['concepts']), 60)
         self.assertEqual(self.raw('GET', '/api/v2/item?id=set:nope')[0], 404)
+
+    def test_static_and_glb_gzip_and_etag(self):
+        big_js = ('// comment\nexport const x = ' + repr('a' * 4096) + ';\n').encode()
+        (self.web / 'app.js').write_bytes(big_js)
+        (self.web / 'vendor').mkdir(exist_ok=True)
+        (self.web / 'vendor' / 'lib.js').write_bytes(big_js)
+        status, head, data = self.raw('GET', '/app.js', headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual((status, head.get('Content-Encoding'), head.get('Vary')), (200, 'gzip', 'Accept-Encoding'))
+        self.assertEqual(gzip.decompress(data), big_js)
+        etag = head.get('ETag')
+        self.assertTrue(etag)
+        status304, head304, body304 = self.raw('GET', '/app.js', headers={'Accept-Encoding': 'gzip', 'If-None-Match': etag})
+        self.assertEqual((status304, body304, head304.get('Vary')), (304, b'', 'Accept-Encoding'))
+        status_v, head_v, data_v = self.raw('GET', '/vendor/lib.js', headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual((status_v, head_v.get('Content-Encoding'), head_v.get('Cache-Control')), (200, 'gzip', 'public, max-age=86400'))
+        self.assertEqual(gzip.decompress(data_v), big_js)
+        # GLB served compressed with model/gltf-binary; PNG left uncompressed
+        glb = self.root / 'models/one/j1/human_male/outfit/reduced/lod_error_0p2.glb'
+        glb.parent.mkdir(parents=True, exist_ok=True)
+        glb_bytes = b'glTF' + (b'\x00' * 4096)
+        glb.write_bytes(glb_bytes)
+        status_g, head_g, data_g = self.raw('GET', '/files/models/one/j1/human_male/outfit/reduced/lod_error_0p2.glb',
+                                            headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual((status_g, head_g.get('Content-Encoding'), head_g.get('Content-Type')), (200, 'gzip', 'model/gltf-binary'))
+        self.assertEqual(gzip.decompress(data_g), glb_bytes)
+        self.concept('one')
+        (self.root / 'concepts/one/human_male/outfit_front.png').write_bytes(b'\x89PNG' + b'x' * 4096)
+        status_p, head_p, _ = self.raw('GET', '/files/concepts/one/human_male/outfit_front.png', headers={'Accept-Encoding': 'gzip'})
+        self.assertEqual((status_p, head_p.get('Content-Encoding')), (200, None))
 
 
 class DecisionTests(V2Case):
