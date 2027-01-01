@@ -165,6 +165,7 @@ CONVERT_TRIPO_FLAGS = {
     'pixal3d': ['--backend', 'pixal3d'],            # Pixal3D only: free, local GPU, the Tripo balance is never read
     'auto_pixal3d': ['--fallback', 'pixal3d'],      # Tripo first, Pixal3D when the credits run out
     'pixal3d_colab': ['--backend', 'pixal3d_colab'],   # Pixal3D on Google Colab (the `colab` service submits, scales and downloads)
+    'formy3d': ['--backend', 'formy3d'],            # Formy3D Tripo3D H3.1 (tools/formy3d_pipeline)
 }
 BACKEND_FLAGS = ('--no-tripo', '--backend', '--fallback')
 

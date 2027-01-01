@@ -129,9 +129,10 @@ export const shownUnitsOf = item => Object.fromEntries(liveUnitsOf(item).map(u =
  * server refuses when a newer conversion, another LOD or another Mirror choice is current) and `lods` = the units whose LOD was never
  * saved (the server writes those with the approval).
  */
-export const approveArgs = shown => ({
+export const approveArgs = (shown, { autoJudge = storage.get('autoJudgeOnApprove', true) !== false } = {}) => ({
   lods: Object.fromEntries(Object.entries(shown).filter(([, v]) => !v.saved).map(([key, v]) => [key, v.lod])),
   units: Object.fromEntries(Object.entries(shown).map(([key, v]) => [key, { job: v.job, lod: v.lod, mirror: v.mirror ?? null }])),
+  auto_judge: !!autoJudge,
 });
 
 /**
@@ -354,7 +355,11 @@ export async function showModel3d(modal, host) {
   const gridBox = h('details', { class: 'lod-grid', open: !matchMedia('(max-width:650px)').matches });
   const notes = h('div', { class: 'viewer-notes' });
   const buildPanel = h('div', { class: 'build-panel', hidden: true });
-  wrap.append(message);
+  let feetOpposite = false;
+  const camBar = h('div', { class: 'viewer-cam-bar' },
+    button('Feet', () => { viewer.viewFeetSide({ opposite: feetOpposite }); feetOpposite = !feetOpposite; }, 'cam-btn', 'Side view of feet (tap again for opposite side)'),
+    button('Body', () => { feetOpposite = false; viewer.resetView(); }, 'cam-btn', 'Entire body view'));
+  wrap.append(message, camBar);
   // the faces / painted / marked line floats over the top of the viewer, out of the crowded bottom bar (user 2026-11-29)
   const facesText = h('span', { class: 'faces-text faces-overlay' });
   modal.body.append(h('div', { class: 'viewer-shell' }, wrap, buildPanel, gridBox, notes, facesText));
@@ -385,6 +390,16 @@ export async function showModel3d(modal, host) {
     + 'In Paint, the Knife (K) adds edges where you want a colour border: click a start and an end point on the model (each snaps to the nearest vertex; '
     + 'hold Ctrl for a point on the nearest edge); the cut is saved with the paint.');
   const approveButton = button('Approve', () => askApprove(), 'primary', 'Approve the whole set at the chosen LODs (A)');
+  const autoJudgeCheck = h('input', {
+    type: 'checkbox',
+    checked: storage.get('autoJudgeOnApprove', true) !== false,
+    onchange: () => storage.set('autoJudgeOnApprove', autoJudgeCheck.checked),
+  });
+  const autoJudgeLabel = h('label', {
+    class: 'auto-judge-check',
+    style: 'display:inline-flex;align-items:center;gap:4px;font-size:12px;margin:0 6px 0 4px;cursor:pointer;user-select:none;',
+    title: 'When ticked, automatically runs Gemini 4 Neon Medium visual judging (ankle vs knee joins, donor shoes for barefoot/malformed outfits, armour boot check) as soon as this set finishes building layers for Aligned.',
+  }, autoJudgeCheck, 'Auto judge');
   const reviewButton = button('Queue label review', () => queueReview(), '', '');
   reviewButton.classList.add('label-review');
   reviewButton.hidden = true;
@@ -415,7 +430,7 @@ export async function showModel3d(modal, host) {
       await pollItem();
     },
   });
-  const approveSlot = h('span', { class: 'approve-slot' }, approveButton, reviewButton, claudeLabel, rereviewButton, colourButton, cleanHems.button);
+  const approveSlot = h('span', { class: 'approve-slot' }, approveButton, autoJudgeLabel, reviewButton, claudeLabel, rereviewButton, colourButton, cleanHems.button);
   // Mirror: None / Left / Right as radio buttons + the centre snap slider (outfit units only; user 2026-11-29)
   const mirrorButtons = Object.fromEntries([['none', 'None', 'No mirror: the outfit as generated'],
     ['left', 'Left', 'The final outfit = its anatomical LEFT half + the reflection (the hands come from this half, the shoes still from the right)'],
@@ -582,7 +597,11 @@ export async function showModel3d(modal, host) {
     moduleField.hidden = allModules().length <= 1;
     const unit = current();
     const autoLv = unit?.auto_lod?.lod;
-    fillSelect(lodSelect, lodKeys(unit).map(l => [l, `${lodLabel(l)} · ${faceText(unit.lods[l].faces).replace(' faces', '')}${autoLv === l ? ' (auto)' : ''}`]), shownLod(unit));
+    const methodTag = l => {
+      const m = unit?.lods?.[l]?.method;
+      return m === 'new' ? ' [new]' : m === 'old' ? ' [old]' : '';
+    };
+    fillSelect(lodSelect, lodKeys(unit).map(l => [l, `${lodLabel(l)} · ${faceText(unit.lods[l].faces).replace(' faces', '')}${methodTag(l)}${autoLv === l ? ' (auto)' : ''}`]), shownLod(unit));
     lodSelect.disabled = !hasLods(unit);
     lodSelect.title = unit?.auto_lod?.reason ? `Level of detail · Auto suggestion: ${unit.auto_lod.reason}` : 'Level of detail kept by the Blender reduction';
     lodLabButton.hidden = !hasLods(unit);
@@ -628,6 +647,8 @@ export async function showModel3d(modal, host) {
     approveButton.disabled = !!block;
     approveButton.title = block || 'Approve the whole set at the chosen LODs (A)';
     const review = item?.label_review;
+    autoJudgeLabel.hidden = locked || (item?.stage ?? tab) !== '3d';
+    autoJudgeCheck.disabled = !!item?.error;
     reviewButton.hidden = locked || (item?.stage ?? tab) !== '3d' || !review;
     reviewButton.disabled = reviewBusy || !review?.can_queue || !!item?.error;
     claudeLabel.hidden = reviewButton.hidden;
@@ -861,8 +882,10 @@ export async function showModel3d(modal, host) {
         draw();
       } });
       const tag = id.slice(0, -1).replace('p', '.') + 'C';
+      const curMethod = current()?.lods?.[id]?.method;
+      const presentText = curMethod ? ` present (${curMethod})` : ' present';
       return h('label', { class: 'colour-level-opt', title: note },
-        cb, ` ${pct} (${tag})`, haveCur.has(id) ? h('span', { class: 'colour-present', text: ' present' }) : null);
+        cb, ` ${pct} (${tag})`, haveCur.has(id) ? h('span', { class: 'colour-present', text: presentText }) : null);
     }));
     const tick = h('input', { type: 'checkbox', checked: whole, onchange: () => { whole = tick.checked; draw(); } });
     draw();
@@ -1493,7 +1516,7 @@ export async function showModel3d(modal, host) {
       const drift = diffShown(mine.shown, shownUnits());
       if (drift.length) { renderConfirm(drift); return; }    // what the cells show changed behind the dialog: look again
       // (`mirror` = the choice shown, 'left:1.0' | null: the server refuses the approval when the unit's saved choice is another one)
-      const result = await api.action(item.id, 'approve', { rev: item.rev, args: approveArgs(mine.shown) });
+      const result = await api.action(item.id, 'approve', { rev: item.rev, args: approveArgs(mine.shown, { autoJudge: autoJudgeCheck.checked }) });
       done = true;
       closeConfirm();
       noteApproved(item.id, result);           // the toast with Undo; the 3D card changes at once
@@ -1573,7 +1596,7 @@ export async function showModel3d(modal, host) {
     buildPanel.hidden = false;
   }
 
-  const drawBadges = () => modal.setBadges([badge(item?.stage || card.stage || tab), ...((item?.card || card).badges || []).map(b => badge(b.text, b.tone))]);
+  const drawBadges = () => modal.setBadges([badge(item?.stage || card.stage || tab), ...((item?.card || card).badges || []).map(b => badge(b.text, b.tone, b.title))]);
 
   /** Re-read the item while layers are being built (no viewer reload): progress, errors, and the move to Aligned. */
   async function pollItem() {
@@ -1631,7 +1654,7 @@ export async function showModel3d(modal, host) {
     viewer.dispose();
     painter?.dispose();          // saves unsaved label edits first
   });
-  modal.setBadges([badge(card.stage || tab), ...(card.badges || []).map(b => badge(b.text, b.tone))]);
+  modal.setBadges([badge(card.stage || tab), ...(card.badges || []).map(b => badge(b.text, b.tone, b.title))]);
   setMessage('Loading...');
   try {
     item = adopt(await api.item(card.id));

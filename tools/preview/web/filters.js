@@ -4,7 +4,7 @@
 // body at Amount 0, DESIGN_PHASE3.md K; sets without a score last, by name) or Name (the server's order).
 import { h, pretty, storage, $ } from './util.js';
 
-const DEFAULTS = { characters: true, monsters: true, race: '', kind: '', search: '', alignedSort: 'worst' };
+const DEFAULTS = { characters: true, monsters: true, hidePending: false, race: '', kind: '', search: '', alignedSort: 'worst' };
 const SORTS = [['worst', 'Worst fit first'], ['name', 'Name']];
 const KINDS = [['', 'All kinds'], ['outfit', 'Outfit'], ['armour', 'Armour'], ['monster', 'Monster'], ['legacy', 'Legacy']];
 const GRID_MAX = 14;
@@ -13,14 +13,22 @@ export const filters = { ...DEFAULTS, ...(storage.get('filters') || {}) };
 let gridCols = Math.min(GRID_MAX, Math.max(0, parseInt(storage.get('gridCols'), 10) || 0));
 let onChange = () => {};
 
+export const hasPendingProcessing = card =>
+  Boolean(card?.pending_processing) || (card?.badges || []).some(b => {
+    const t = b?.text || '';
+    if (t === 'pending processing') return true;
+    return card?.stage === 'aligned' && /^(stale \d+|rebuilding\b|building\b)/i.test(t);
+  });
+
 export function matches(card, f = filters) {
   const monster = card.type === 'monster' || card.kind === 'monster';
   if (monster ? !f.monsters : !f.characters) return false;
+  if (f.hidePending && hasPendingProcessing(card)) return false;
   if (f.kind && card.kind !== f.kind) return false;
   if (f.race && !monster && !(card.races || []).includes(f.race)) return false;
   const words = f.search.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length) {
-    const hay = [card.title, card.name, card.kind, card.stage, ...(card.races || [])].join(' ').toLowerCase()
+    const hay = [card.title, card.name, card.kind, card.stage, ...(card.races || []), ...(card.badges || []).map(b => b?.text || '')].join(' ').toLowerCase()
       .replaceAll('_', ' ');
     if (!words.every(word => hay.includes(word.replaceAll('_', ' ')))) return false;
   }
@@ -41,7 +49,7 @@ function save() { storage.set('filters', filters); onChange(); }
 /** Build the filter row. `getRaces()` is read each time the race list is refreshed. */
 export function mountFilters(container, changed) {
   onChange = changed;
-  const checkbox = (key, label) => h('label', { class: 'check' },
+  const checkbox = (key, label, title = '') => h('label', { class: 'check', title },
     h('input', { type: 'checkbox', checked: filters[key], onchange: e => { filters[key] = e.target.checked; syncRace(); save(); } }),
     label);
   const raceSelect = h('select', { title: 'Race (characters only)', onchange: e => { filters.race = e.target.value; save(); } });
@@ -57,6 +65,7 @@ export function mountFilters(container, changed) {
   sortSelect.value = SORTS.some(([v]) => v === filters.alignedSort) ? filters.alignedSort : 'worst';
   const syncRace = () => { raceSelect.disabled = !filters.characters; };
   container.replaceChildren(checkbox('characters', 'Characters'), checkbox('monsters', 'Monsters'),
+    checkbox('hidePending', 'Hide pending', 'Hide cards with pending or running background processing'),
     raceSelect, kindSelect, search, sortSelect);
   syncRace();
   return {

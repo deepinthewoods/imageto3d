@@ -1015,5 +1015,60 @@ class BrowserTests(Base):
         self.assertEqual(lane.place_download(window / 'base_basic_pbr.glb', self.out('a')), (self.out('a') / 'glb_base_basic_pbr.glb', True))
 
 
+class MonsterTabTests(Base):
+    def test_monsters_run_in_parallel_tabs_while_characters_stay_gated_in_monsters_only_mode(self):
+        import sys
+        from PIL import Image
+        v2_dir = str(Path(__file__).resolve().parents[1] / 'preview' / 'v2')
+        if v2_dir not in sys.path:
+            sys.path.insert(0, v2_dir)
+        import modes  # noqa: PLC0415
+
+        (self.root / '.codex_jobs' / '_app').mkdir(parents=True, exist_ok=True)
+        (self.root / '.codex_jobs' / '_app' / 'settings.json').write_text(json.dumps({'hyper3d_parallel': 4}), encoding='utf-8')
+        modes.write_mode(self.root, 'monsters-only')
+
+        # Character request: MUST stay gated and never open a tab in monsters-only mode
+        c_views = make_views(self.root / 'processing' / 'set_a--job1' / 'human_male' / 'outfit')
+        c_out = self.root / 'models' / 'set_a' / 'job1' / 'human_male' / 'outfit'
+        lc.enqueue(self.root, c_out, c_views, key='set_a/outfit', job='job1', allow_paid=True, accept_preview=True)
+
+        # Two monster requests: 1-view + 2-view mixed resolution
+        m1_out = self.root / 'monsters' / 'Goblin' / 'models' / 'main' / 'hyper3d'
+        m1_views = m1_out / 'inputs_aaa'
+        m1_views.mkdir(parents=True, exist_ok=True)
+        Image.new('RGBA', (64, 64), (100, 200, 50, 255)).save(m1_views / 'front.png')
+        lc.enqueue(self.root, m1_out, m1_views, key='monster:Goblin/main', job='aaa', allow_paid=True, accept_preview=True,
+                   kind='monster', view_files=['front.png'])
+
+        m2_out = self.root / 'monsters' / 'Orc' / 'models' / 'main' / 'hyper3d'
+        m2_views = m2_out / 'inputs_bbb'
+        m2_views.mkdir(parents=True, exist_ok=True)
+        Image.new('RGBA', (64, 64), (50, 100, 200, 255)).save(m2_views / 'front.png')
+        Image.new('RGBA', (80, 60), (50, 150, 200, 255)).save(m2_views / 'back.png')
+        lc.enqueue(self.root, m2_out, m2_views, key='monster:Orc/main', job='bbb', allow_paid=True, accept_preview=True,
+                   kind='monster', view_files=['front.png', 'back.png'])
+
+        orig_init = FakeTab.__init__
+
+        def named_init(tab_self, browser, out):
+            orig_init(tab_self, browser, out)
+            tab_self.name = lc.rid_for(out)
+
+        with mock.patch.object(FakeTab, '__init__', named_init):
+            lane = ln.Lane(self.root, browser_factory=self.world.browser, clock=self.world.clock, sleep=self.world.sleep)
+            lane.run()
+
+        opened = [e[1] for e in self.world.log if e[0] == 'tab_open']
+        self.assertEqual(self.world.max_tabs, 2)
+        self.assertEqual(len(self.world.browsers), 1)
+        self.assertNotIn(lc.rid_for(c_out), opened)
+        self.assertIsNone(lc.result(c_out))
+        self.assertTrue(lc.waiting(self.root, c_out))
+        self.assertEqual(lc.result(m1_out)['state'], 'exported')
+        self.assertEqual(lc.result(m2_out)['state'], 'exported')
+        self.assertFalse((self.root / 'monsters' / 'Goblin' / 'models' / '.module_locks').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

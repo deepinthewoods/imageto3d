@@ -107,7 +107,7 @@ export function makeCard(card, tab, { onOpen, onAction }) {
   const monster = card.type === 'monster' || card.kind === 'monster';
   const tags = h('div', { class: 'badges' },
     h('span', { class: 'tag' + (monster ? ' tag-monster' : ''), text: monster ? 'Monster' : pretty(card.kind || '') }),
-    ...(card.badges || []).map(b => badge(b.text, b.tone)),
+    ...(card.badges || []).map(b => badge(b.text, b.tone, b.title)),
     ...(tab === 'approved' ? progressBadges(card.progress, card.badges || []) : []));
   const node = h('div', { class: 'card', tabIndex: 0, dataset: { id: card.id },
     onclick: () => onOpen(card),

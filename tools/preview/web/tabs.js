@@ -3,7 +3,7 @@ import { h, $ } from './util.js';
 
 export const GROUPS = [
   [['concepts', 'Concepts'], ['provisional', 'Provisional'], ['approved', 'Approved'],
-    ['3d', '3D'], ['aligned', 'Aligned'], ['completed', 'Completed']],
+    ['3d', '3D'], ['aligned', 'Aligned'], ['completed', 'Completed'], ['experiment_a', 'Experiment A']],
   [['mix', 'Mix'], ['lod_lab', 'LOD Lab'], ['queue', 'Queue'], ['review', 'Review'], ['archive', 'Archive'], ['trash', 'Trash']],
 ];
 

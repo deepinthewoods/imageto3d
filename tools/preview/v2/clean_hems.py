@@ -129,6 +129,12 @@ def propose(module_dir: Path, lod: str, rec: dict | None, params: dict | None = 
             bp = np.asarray(z['body_part_glb_order'], np.int64)
             if len(bp) == len(f):
                 part_names = np.array([names[i] if 0 <= i < len(names) else '' for i in bp], dtype=object)
+        off_body_mask = None
+        if 'face_off_body_distance' in z.files and 'face_off_body_threshold' in z.files:
+            od = np.asarray(z['face_off_body_distance'], float)[order]
+            ot = np.asarray(z['face_off_body_threshold'], float)[order]
+            if len(od) == len(f) and len(ot) == len(f):
+                off_body_mask = (od > ot) & (od > -1e10)
     default = [str(m).split(':')[0] for m in mats]
     faces = dict((rec or {}).get('faces') or {})
     current = list(default)
@@ -144,7 +150,8 @@ def propose(module_dir: Path, lod: str, rec: dict | None, params: dict | None = 
     fold = hem_rules.fold_angles(hem_rules.face_normals(v, f), a, b)
     p = hem_rules.params(params)
     p['enabled'] = True                                     # config.json `enabled` is about new reductions; this pass is the user's click
-    new, why, counts = hem_rules.apply(labels, source, source_names, share, conf, part_names, module_dir.name, a, b, fold, frozen, p)
+    new, why, counts = hem_rules.apply(labels, source, source_names, share, conf, part_names, module_dir.name, a, b, fold, frozen, p,
+                                       off_body_mask=off_body_mask)
     changed = np.flatnonzero(new != labels)
     return {'status': 'proposed', 'reason': None, 'sha': sha, 'face_count': int(len(f)),
             'faces': {str(int(i)): {'from': current[i], 'to': 'base', 'why': str(why[i])} for i in changed},

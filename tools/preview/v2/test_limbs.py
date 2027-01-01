@@ -155,9 +155,9 @@ class StitchTests(LimbCase):
         item = self.item()
         state = item['stitch']['human_male']
         self.assertEqual((state['unit'], state['method'], state['available'], state['shown'], state['status'], state['frozen']),
-                         (self.KEY, 'weld', ['weld'], False, 'none', None))
+                         (self.KEY, 'strip', ['weld'], False, 'none', None))
         self.assertEqual(state['methods'], ['weld', 'strip', 'socket', 'garment'])
-        self.assertNotIn('limbs', item['builds'][self.KEY])                                    # no choice: the record is what it always was
+        self.assertNotIn('limbs', item['builds'][self.KEY])                                    # pack not built yet: own pieces stay shown
         normal, own = item['builds'][self.KEY]['build_id'], dict(item['builds'][self.KEY]['slots'])
         # the reconcile step queues one pack per unit with limb pieces (not for the torso), behind every normal layer build
         self.assertTrue(orch._needs_work(catalog.derive_one(self.root, 'a')))
@@ -179,9 +179,11 @@ class StitchTests(LimbCase):
         self.assertEqual(self.stitch_post(race='elf_male')[0], 400)
         self.assertEqual(self.stitch_post(rev=rev + 5)[0], 409)
         self.assertEqual(self.item()['rev'], rev)
-        # a method before the pack is built: saved; the unit's own pieces stay shown, the state says the pack is on its way, Approve waits
+        # dwarf_male explicitly picks weld; human_male stays on default strip (pack queued, Approve waits)
+        status, body = self.stitch_post(race='dwarf_male', method='weld')
+        self.assertEqual((status, body['stitch'], body['rev']), (200, {'dwarf_male': 'weld'}, rev + 1), body)
         status, body = self.stitch_post()
-        self.assertEqual((status, body['stitch'], body['rev']), (200, {'human_male': 'strip'}, rev + 1), body)
+        self.assertEqual((status, body['stitch']), (200, {'dwarf_male': 'weld'}), body)
         self.assertIn(body['build'], ('waiting', 'running', 'current'))
         self.assertEqual(len(self.pack_tasks()), 2)
         item = self.item()
@@ -210,7 +212,7 @@ class StitchTests(LimbCase):
         self.assertEqual((state['shown'], state['status'], state['build_id'], sorted(state['slots']), state['available']),
                          (True, 'published', pack_id, sorted(GAUNTLET_SLOTS), ['weld', 'strip', 'socket', 'garment']))
         self.assertNotIn('limbs', item['builds']['human_male/body_armor'])                     # the torso is not a limb piece
-        self.assertNotIn('limbs', item['builds']['dwarf_male/right_gauntlet_boot'])            # the other race: its pack is built, nothing chosen
+        self.assertNotIn('limbs', item['builds']['dwarf_male/right_gauntlet_boot'])            # dwarf_male explicitly chose weld
         self.assertEqual((item['stitch']['dwarf_male']['method'], item['stitch']['dwarf_male']['status']), ('weld', 'published'))
         self.assertFalse(orch._needs_work(catalog.derive_one(self.root, 'a')))
         # Mix follows: the set's glove / boot rows are the pack's files, with the welded ones as `base_url`
@@ -231,7 +233,7 @@ class StitchTests(LimbCase):
         self.assertEqual((status, body['build'], body['state']['shown']), (200, 'current', True), body)
         self.assertEqual({self.file_of(self.item()['builds'][self.KEY]['slots'][s]) for s in GAUNTLET_SLOTS}, {f'{s}__socket.glb' for s in GAUNTLET_SLOTS})
         status, body = self.stitch_post(method='weld')
-        self.assertEqual((status, body['stitch'], body['build'], body['state']['shown']), (200, {}, None, False), body)
+        self.assertEqual((status, body['stitch'], body['build'], body['state']['shown']), (200, {'dwarf_male': 'weld', 'human_male': 'weld'}, None, False), body)
         item = self.item()
         self.assertEqual(item['builds'][self.KEY]['slots'], own)
         self.assertNotIn('limbs', item['builds'][self.KEY])
@@ -336,6 +338,7 @@ class StitchTests(LimbCase):
 class DecimateTests(LimbCase):
     def test_bake_saves_the_choice_and_bakes_outside_the_layer_queue(self):
         self.armour()
+        self.assertEqual(self.stitch_post(method='weld')[0], 200)                              # switch to weld to test baking from the plain build
         item = self.item()
         state = item['decimate']['human_male']
         normal = item['builds'][self.KEY]['build_id']
@@ -391,7 +394,7 @@ class DecimateTests(LimbCase):
         self.assertIsNone(builds.pointer_problem(self.layers_dir(), record, builds.build_expect(record), fresh=True))
         self.assertEqual(json.loads((folder / 'lower_arm.r.json').read_text())['decimate']['source_build_id'], normal)
         self.assertEqual(list(self.layers_dir().glob('.attempt-*')), [])
-        self.assertNotIn('limbs', item['builds']['dwarf_male/right_gauntlet_boot'])
+        self.assertIsNone(item['builds']['dwarf_male/right_gauntlet_boot']['limbs']['decimate'])
         # the layer builder's own business still reads the layer build: nothing stale
         self.assertEqual(orchestrator.scan_stale(self.root)['units'], {})
         # off: the pieces as built at once; the same settings again: the bake at once, nothing baked; other settings: a bake of their own
@@ -426,6 +429,7 @@ class DecimateTests(LimbCase):
 
     def test_the_bake_follows_the_stitch_method_and_is_made_again_when_its_source_changes(self):
         orch = self.armour(packs=True)
+        self.assertEqual(self.stitch_post(method='weld')[0], 200)                              # start on weld, then switch to strip / socket
         self.assertEqual(self.decimate_post()[0], 200)
         self.wait()
         plain_bake = self.item()['decimate']['human_male']['build_id']
@@ -473,6 +477,7 @@ class DecimateTests(LimbCase):
 
     def test_approve_freezes_the_stitch_pieces_and_the_bake_into_ready_json(self):
         self.armour(packs=True)
+        self.assertEqual(self.stitch_post(race='dwarf_male', method='weld')[0], 200)           # dwarf_male on weld, human_male on default strip
         self.assertEqual(self.stitch_post()[0], 200)
         self.assertEqual(self.decimate_post()[0], 200)
         self.wait()
@@ -545,6 +550,12 @@ class DecimateTests(LimbCase):
 
     def test_a_set_without_a_choice_is_what_it_was(self):
         self.armour(packs=True)
+        # Default for an unapproved set with limb pieces is now Transition strip ('strip'); explicit 'weld' restores the plain welded pieces
+        item = self.item()
+        self.assertEqual((item['stitch']['human_male']['method'], item['stitch']['human_male']['shown']), ('strip', True))
+        self.assertEqual((item['stitch']['dwarf_male']['method'], item['stitch']['dwarf_male']['shown']), ('strip', True))
+        for r in ('human_male', 'dwarf_male'):
+            self.assertEqual(self.stitch_post(race=r, method='weld')[0], 200)
         item = self.item()
         self.assertTrue(all('limbs' not in rec for rec in item['builds'].values()))
         info = catalog.derive_one(self.root, 'a')
@@ -552,7 +563,7 @@ class DecimateTests(LimbCase):
         self.assertTrue(all(part['base'] is info['builds'][key] and not part['decimate'] for key, part in info['limb_parts'].items()))
         rows = [r for r in self.get('/api/v2/layers?race=human_male')[1]['layers'] if r['set'] == 'a']
         self.assertTrue(all(not ({'base_url', 'bare_under', 'under_url'} & set(r)) and '__' not in r['url'].split('/')[-1] for r in rows))
-        status, body = self.approve_aligned(self.SET)                                          # a client from before the controls: no args for them
+        status, body = self.approve_aligned(self.SET)                                          # approve with weld; stays weld & unchanged in Completed
         self.assertEqual((status, body.get('stage')), (200, 'completed'), body)
         ready = json.loads((self.root / 'models/a/ready.json').read_text())
         for race in ready['races'].values():
@@ -560,6 +571,13 @@ class DecimateTests(LimbCase):
             self.assertTrue(all('limbs' not in unit and all('build_id' not in e for e in unit['slots'].values()) for unit in race['units'].values()))
         approval = json.loads((self.root / 'models/a/pipeline_v2.json').read_text())['aligned_approval']
         self.assertTrue('stitch' not in approval and 'decimate' not in approval)
+        # Even an older Completed set with empty `stitch: {}` stays weld without flagging stitch_changed
+        dec_path = self.root / 'models/a/pipeline_v2.json'
+        dec_raw = json.loads(dec_path.read_text())
+        dec_raw['stitch'] = {}
+        dec_path.write_text(json.dumps(dec_raw))
+        catalog.invalidate()
+        self.assertEqual((catalog.derive_one(self.root, 'a')['stitch_changed'], self.item()['stitch']['human_male']['method']), (False, 'weld'))
         self.assertEqual(self.bakes, [])
         # a missing pack never holds a set back that uses none of its pieces
         (self.layers_dir() / 'current_0p2__stitch.json').unlink()

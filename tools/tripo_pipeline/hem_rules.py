@@ -103,9 +103,11 @@ def face_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:
     return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20)
 
 
-def apply(labels, source, source_names, share, conf, part_names, module, a, b, fold, frozen=None, p: dict | None = None):
+def apply(labels, source, source_names, share, conf, part_names, module, a, b, fold, frozen=None, p: dict | None = None,
+          off_body_mask=None):
     """Run A + B on integer `labels` (0 = base, >0 garment roles). `source` = label source index per face into `source_names`;
     `part_names` = body part name per face (or None: no anchor rule); `a`, `b`, `fold` = manifold edge pairs and their fold angle (degrees).
+    `off_body_mask` (optional bool array): faces outside the fitted base body's clearance envelope (draping skirts/robes over `foot.l`).
     Returns (labels, reason, stats): reason per face '' | 'anchor_foot' | 'orphan' | 'offbody_veto' | 'riser_veto', stats = counts."""
     p = dict(DEFAULTS, **(p or {}))
     labels = np.asarray(labels).copy()
@@ -118,7 +120,32 @@ def apply(labels, source, source_names, share, conf, part_names, module, a, b, f
     names = [str(s) for s in source_names]
     source = np.asarray(source)
     if p.get('anchor_foot') and module == 'outfit' and part_names is not None:
-        m = (np.asarray(part_names, dtype=object) == ANCHOR_PART) & (labels != 0) & ~frozen
+        is_fl = np.asarray(part_names, dtype=object) == ANCHOR_PART
+        # Guard (2026-12-16): never overwrite a draping skirt/robe hem hanging over `foot.l`.
+        # Any `foot.l` garment face that is off-body OR smoothly connected (across non-extreme
+        # garment edges, stopping at bare skin) to non-`foot.l` garment above belongs to the
+        # draping garment, not a mistaken shoe on the bare left anchor foot.
+        is_g = labels != 0
+        drape = is_g & ~is_fl
+        if off_body_mask is not None and len(off_body_mask) == n:
+            drape = drape | (is_g & is_fl & np.asarray(off_body_mask, dtype=bool))
+        if drape.any() and (is_g & is_fl & ~drape).any():
+            a_arr = np.asarray(a, np.int64)
+            b_arr = np.asarray(b, np.int64)
+            f_arr = np.asarray(fold, float)
+            adj: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+            for ai, bi, ang in zip(a_arr, b_arr, f_arr):
+                adj[int(ai)].append((int(bi), float(ang)))
+                adj[int(bi)].append((int(ai), float(ang)))
+            from collections import deque
+            q = deque(int(i) for i in np.flatnonzero(drape))
+            while q:
+                u = q.popleft()
+                for nb, ang in adj[u]:
+                    if not drape[nb] and is_g[nb] and is_fl[nb] and ang < 85.0:
+                        drape[nb] = True
+                        q.append(nb)
+        m = is_fl & is_g & ~frozen & ~drape
         labels[m] = 0
         reason[m] = 'anchor_foot'
         stats['anchor_foot'] = int(m.sum())

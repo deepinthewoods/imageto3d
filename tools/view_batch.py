@@ -62,7 +62,7 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,7 +70,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import png_check  # noqa: E402  the one technical view validator (shared with the preview app; finding 15)
 MONSTERS_ENV = 'IMAGETO3D_MONSTERS'   # as tools/preview/monsters.py: the monster pipeline root (tests use a temp one)
 LAUNCHERS = ('imageto3d', 'monsters')
-IMAGE_BACKENDS = ('codex', 'gemini')
+IMAGE_BACKENDS = ('codex', 'gemini', 'both')
+CONCRETE_BACKENDS = ('codex', 'gemini')
 GEMINI_CAPACITY_BACKOFF = 60    # seconds; short cooldown on transient Gemini HTTP 503 capacity errors
 GEMINI_QUOTA_BACKOFF = 900      # seconds; pause on Gemini 429 / RESOURCE_EXHAUSTED / quota limits
 GEMINI_STAGGER_S = 6.0          # seconds between launching concurrent Gemini jobs to avoid burst 503s
@@ -516,7 +517,7 @@ def read_parallel(fallback):
 
 
 def read_image_backend(override=None):
-    """Active image-generation backend ('codex' | 'gemini'): CLI override > $VIEW_IMAGE_BACKEND > .codex_jobs/_app/settings.json > 'codex'."""
+    """Active image-generation backend ('codex' | 'gemini' | 'both'): CLI override > $VIEW_IMAGE_BACKEND > .codex_jobs/_app/settings.json > 'codex'."""
     for raw in (override, os.environ.get('VIEW_IMAGE_BACKEND')):
         if isinstance(raw, str) and raw in IMAGE_BACKENDS:
             return raw
@@ -528,6 +529,34 @@ def read_image_backend(override=None):
     except (OSError, ValueError):
         pass
     return 'codex'
+
+
+def pick_backend(mode, running_counts, pause_until_by_backend, now, next_turn=0, codex_ok=True):
+    """Choose the concrete backend ('codex' | 'gemini') for the next task launch, or None when paused/unavailable.
+
+    In `'both'` mode: balances toward whichever unpaused backend has fewer active running jobs, breaking ties
+    by alternating `codex` <-> `gemini`. If one backend is on a rate-limit cooldown, routes seamlessly to the other.
+    """
+    if mode in CONCRETE_BACKENDS:
+        if now < pause_until_by_backend.get(mode, 0):
+            return None, next_turn
+        if mode == 'codex' and not codex_ok:
+            return None, next_turn
+        return mode, next_turn
+    avail = [b for b in CONCRETE_BACKENDS
+             if now >= pause_until_by_backend.get(b, 0) and (b != 'codex' or codex_ok)]
+    if not avail:
+        return None, next_turn
+    if len(avail) == 1:
+        return avail[0], next_turn
+    c0, c1 = running_counts.get('codex', 0), running_counts.get('gemini', 0)
+    if c0 < c1:
+        chosen = 'codex'
+    elif c1 < c0:
+        chosen = 'gemini'
+    else:
+        chosen = CONCRETE_BACKENDS[next_turn % len(CONCRETE_BACKENDS)]
+    return chosen, (CONCRETE_BACKENDS.index(chosen) + 1) % len(CONCRETE_BACKENDS)
 
 
 def limit_reset(log, now=None):
@@ -550,11 +579,31 @@ def limit_reset(log, now=None):
             except ValueError:
                 continue
             return int(min(at, probe))
+        # Same-day clock time without a date (e.g. "try again at 1:44 PM")
+        for clock in reversed(re.findall(r'try again at (\d{1,2}:\d{2} ?[AP]M)\b', text)):
+            try:
+                t_obj = datetime.strptime(clock.replace(' ', ''), '%I:%M%p').time()
+                dt_now = datetime.fromtimestamp(base_now)
+                dt_at = datetime.combine(dt_now.date(), t_obj)
+                if dt_at.timestamp() < base_now - 300:
+                    dt_at += timedelta(days=1)
+                at = dt_at.timestamp()
+            except ValueError:
+                continue
+            return int(min(at, probe))
         return int(probe)
     low = text.lower()
     if 'no capacity available' in low or 'http 503 unavailable' in low or '503 unavailable' in low:
         return int(base_now + GEMINI_CAPACITY_BACKOFF)
+    if 'authentication required' in low or 'authentication failed or timed out' in low or 'authentication timed out' in low:
+        return int(base_now + GEMINI_QUOTA_BACKOFF)
     if 'resource_exhausted' in low or 'quota exceeded' in low or 'http 429' in low or 'five hour limit' in low:
+        # Exact reset duration (e.g. "Your quota will reset after 1h48m41s.")
+        for h_s, m_s, s_s in reversed(re.findall(r'reset after (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?', low)):
+            if h_s or m_s or s_s:
+                secs = int(h_s or 0) * 3600 + int(m_s or 0) * 60 + int(s_s or 0)
+                if secs > 0:
+                    return int(base_now + min(secs + 60, 6 * 3600))
         return int(base_now + GEMINI_QUOTA_BACKOFF)
     return None
 
@@ -631,8 +680,8 @@ def launcher_root(task):
 
 
 def job_alive(job, status, root=None):
-    """A job this runner did not start (runner restarted): pgrep on Linux; on Windows it counts as alive until its
-    .done marker appears or its timeout (CODEX_TIMEOUT 5400 s + 10 min) has passed since it started. `root` is the
+    """A job this runner did not start (runner restarted): pgrep on Linux; on Windows it checks the .done marker,
+    the launcher process (after a 30 s grace period when psutil is available) and the timeout. `root` is the
     launcher's project (ROOT by default)."""
     if os.name != 'nt':
         return subprocess.run(['pgrep', '-f', f'codex_imagegen.sh {job} '], capture_output=True).returncode == 0
@@ -642,7 +691,16 @@ def job_alive(job, status, root=None):
         started = datetime.fromisoformat(status['jobs'][-1]['started'])
     except (KeyError, IndexError, ValueError):
         return False
-    return (datetime.now() - started).total_seconds() < 5400 + 600
+    elapsed = (datetime.now() - started).total_seconds()
+    if elapsed >= 5400 + 600:
+        return False
+    if elapsed >= 30:
+        try:
+            import psutil  # noqa: F401
+        except ImportError:
+            return True
+        return launcher_alive(job)
+    return True
 
 
 VALIDATORS = ('rgba_png',)
@@ -864,7 +922,9 @@ def run(args):
 
 def _run_loop(args):
     procs = {}
-    pause_until, idle_reported, low_disk, paused = 0, False, False, False
+    backend_pause = {'codex': 0.0, 'gemini': 0.0}
+    next_turn = 0
+    idle_reported, low_disk, paused = False, False, False
     while True:
         tasks = sorted((t for t in (load(p) for p in TASKS.glob('*.json')) if t), key=lambda t: (t['priority'], t['name']))
         statuses = {t['name']: load(STATUS / f'{t["name"]}.json') or {'state': 'pending', 'attempts': 0, 'jobs': []}
@@ -893,12 +953,14 @@ def _run_loop(args):
             status['jobs'][-1]['exit'] = exit_code
             if missing and reset:
                 used_backend = status['jobs'][-1].get('backend') or 'codex'
+                if used_backend not in CONCRETE_BACKENDS:
+                    used_backend = 'codex'
                 pad = 0 if used_backend == 'gemini' else 120
-                pause_until = max(pause_until, reset + pad)
+                backend_pause[used_backend] = max(backend_pause[used_backend], reset + pad)
                 status['state'] = 'pending'
                 label = 'Gemini/Antigravity capacity/limit' if used_backend == 'gemini' else 'Codex usage limit'
-                emit(f'LIMIT {name}: {label}, paused until '
-                     f'{datetime.fromtimestamp(pause_until):%Y-%m-%d %H:%M}')
+                emit(f'LIMIT {name}: {label}, {used_backend} paused until '
+                     f'{datetime.fromtimestamp(backend_pause[used_backend]):%Y-%m-%d %H:%M}')
             elif missing:
                 status['attempts'] += 1
                 status['state'] = 'failed' if status['attempts'] >= task['max_attempts'] else 'pending'
@@ -945,25 +1007,40 @@ def _run_loop(args):
             if not low_disk:
                 emit(f'LOW DISK: {free / 2**30:.1f} GB free (minimum {MIN_FREE // 2**30} GB); not starting jobs')
             low_disk = True
-        elif time.time() >= pause_until:
+        elif pending:
             low_disk = False
-            backend = read_image_backend(getattr(args, 'backend', None))
+            now = time.time()
+            mode = read_image_backend(getattr(args, 'backend', None))
             parallel = read_parallel(args.parallel)
+            running_counts = {'codex': 0, 'gemini': 0}
+            for rt in running:
+                rjobs = statuses[rt['name']].get('jobs') or []
+                rb = (rjobs[-1].get('backend') if rjobs else None) or 'codex'
+                if rb in running_counts:
+                    running_counts[rb] += 1
             batch_to_launch = pending[:max(0, parallel - len(running))]
             launched_gemini = 0
             for task in batch_to_launch:
-                if backend == 'gemini' and launched_gemini > 0:
-                    time.sleep(GEMINI_STAGGER_S)
                 status = statuses[task['name']]
                 try:
                     root = launcher_root(task)
-                    if backend == 'codex' and task.get('launcher', 'imageto3d') != 'imageto3d' and not (root / 'tools' / 'codex_imagegen.sh').is_file():
-                        raise ValueError(f'launcher script missing: {root / "tools" / "codex_imagegen.sh"}')
                 except ValueError as exc:   # a misspelt launcher or a missing monster root must not crash the runner
                     status['state'] = 'failed'
                     save(STATUS / f'{task["name"]}.json', status)
                     emit(f'FAILED {task["name"]}: {exc}')
                     continue
+                codex_ok = (task.get('launcher', 'imageto3d') == 'imageto3d') or (root / 'tools' / 'codex_imagegen.sh').is_file()
+                if mode == 'codex' and not codex_ok:
+                    status['state'] = 'failed'
+                    save(STATUS / f'{task["name"]}.json', status)
+                    emit(f'FAILED {task["name"]}: launcher script missing: {root / "tools" / "codex_imagegen.sh"}')
+                    continue
+                backend, next_turn = pick_backend(mode, running_counts, backend_pause, now, next_turn, codex_ok=codex_ok)
+                if backend is None:
+                    continue
+                if backend == 'gemini' and launched_gemini > 0:
+                    time.sleep(GEMINI_STAGGER_S)
+                    now = time.time()
                 if task.get('validate') == 'rgba_png':   # an invalid existing output is generated again, never kept (finding 17)
                     invalid = [(Path(o), r) for o in task['outputs'] if Path(o).exists() and (r := png_problem(o))]
                     if invalid:
@@ -1027,7 +1104,8 @@ def _run_loop(args):
                 status.pop('job', None)
                 status.pop('started', None)
                 save(STATUS / f'{task["name"]}.json', status)
-                emit(f'START {job}' + (f' [{backend}]' if backend != 'codex' else ''))
+                running_counts[backend] += 1
+                emit(f'START {job}' + (f' [{backend}]' if (backend != 'codex' or mode == 'both') else ''))
                 if backend == 'gemini':
                     launched_gemini += 1
         time.sleep(10)
@@ -1066,7 +1144,7 @@ def main():
     concepts.add_argument('--priority', type=int, default=5)
     runner = sub.add_parser('run')
     runner.add_argument('--parallel', type=int, default=4)
-    runner.add_argument('--backend', choices=IMAGE_BACKENDS, default=None, help='override settings.json image_backend (codex | gemini)')
+    runner.add_argument('--backend', choices=IMAGE_BACKENDS, default=None, help='override settings.json image_backend (codex | gemini | both)')
     runner.add_argument('--exit-when-idle', action='store_true')
     sub.add_parser('status')
     args = parser.parse_args()

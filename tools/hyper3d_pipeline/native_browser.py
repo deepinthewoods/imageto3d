@@ -33,7 +33,8 @@ def _appx_firefox():
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command",
                               "(Get-AppxPackage Mozilla.Firefox | Select-Object -First 1).InstallLocation"],
-                             capture_output=True, text=True, timeout=30).stdout.strip()
+                             capture_output=True, text=True, timeout=30,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
     return Path(out) / "VFS/ProgramFiles/Firefox Package Root/firefox.exe" if out else None
@@ -69,7 +70,10 @@ else:
 def firefox_service(**kwargs):
     """Selenium geckodriver Service: the pinned GECKODRIVER, or on Windows Selenium Manager's cached download."""
     from selenium.webdriver.firefox.service import Service
-    return Service(GECKODRIVER, **kwargs) if GECKODRIVER else Service(**kwargs)
+    svc = Service(GECKODRIVER, **kwargs) if GECKODRIVER else Service(**kwargs)
+    if WINDOWS and not os.environ.get("PIPELINE_SHOW_WINDOWS") == "1" and hasattr(svc, "creation_flags"):
+        svc.creation_flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return svc
 
 
 def firefox_extra_args():

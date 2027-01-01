@@ -258,6 +258,9 @@ def task_argv(root, task: dict, app_url: str | None = None) -> list[str]:
     units = [u for u in args.get('units') or [] if isinstance(u, dict) and u.get('race') and u.get('module')]
     if units:                                  # a review of some units only: full_pass.py --units race/module:lod,...
         argv += ['--units', ','.join(f"{u['race']}/{u['module']}" + (f":{u['lod']}" if u.get('lod') else '') for u in units)]
+    else:
+        argv.append('--auto-lod')              # Stage 1 (2026-12-16): pick 0p4c vs 0p2c based on yellow detail
+    argv.append('--yellow-stage')              # Stage 2 (2026-12-16): dedicated yellow refinement (Neon Medium, independent of Claude)
     return argv
 
 

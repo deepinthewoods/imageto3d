@@ -321,10 +321,10 @@ class Diag:
 # --------------------------------------------------------------------------- the witness (Windows)
 
 def _detached(command, folder, stdout=subprocess.DEVNULL):
-    """Popen without a console (a console event that kills the lane does not reach it), in its own process group and, when the
-    caller's job allows it, outside that job (a job that is closed or terminated does not take it along)."""
+    """Popen with its own hidden console (a console event that kills the lane does not reach it, and Windows Terminal never
+    opens a visible tab), in its own process group and, when the caller's job allows it, outside that job."""
     env = {k: v for k, v in os.environ.items() if k != '__PYVENV_LAUNCHER__'}
-    base = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    base = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000)
     last = None
     for flags in (base | breakaway, base):

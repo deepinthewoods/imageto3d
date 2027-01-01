@@ -46,3 +46,26 @@ def test_missing_destination_drive_is_skipped(tmp_path):
     module = make(tmp_path)
     result = om.offload([tmp_path / 'models' / 'set_a' / 'job1'], tmp_path, Path('Q:/nowhere/models'), apply=True)
     assert result['skipped'] and result['files'] == 0 and (module / 'source.glb').is_file()
+
+
+def test_offloads_source_geometry_downloads_uploads_and_debug_screenshots_only(tmp_path):
+    module = make(tmp_path)
+    (module / 'reduced' / 'source_geometry.npz').write_bytes(b'srcgeo')
+    (module / 'downloads').mkdir()
+    (module / 'downloads' / 'rodin.zip').write_bytes(b'zipdata')
+    (module / 'upload_inputs').mkdir()
+    (module / 'upload_inputs' / 'front.png').write_bytes(b'uploadpng')
+    (module / 'before_submit.png').write_bytes(b'shot')
+    (module / 'layers' / '0p4-abc').mkdir(parents=True)
+    (module / 'layers' / '0p4-abc' / 'torso.glb').write_bytes(b'layer')
+    dest = tmp_path / 'archive'
+    result = om.offload([tmp_path / 'models' / 'set_a' / 'job1'], tmp_path, dest, apply=True)
+    assert not result['errors'] and result['files'] == 7
+    moved = dest / 'set_a' / 'job1' / 'human_male' / 'outfit'
+    assert (moved / 'reduced' / 'source_geometry.npz').read_bytes() == b'srcgeo'
+    assert (moved / 'downloads' / 'rodin.zip').read_bytes() == b'zipdata'
+    assert (moved / 'upload_inputs' / 'front.png').read_bytes() == b'uploadpng'
+    assert (moved / 'before_submit.png').read_bytes() == b'shot'
+    assert not (module / 'reduced' / 'source_geometry.npz').exists()
+    assert not (module / 'downloads' / 'rodin.zip').exists()
+    assert (module / 'layers' / '0p4-abc' / 'torso.glb').read_bytes() == b'layer'   # layers stay on SSD!

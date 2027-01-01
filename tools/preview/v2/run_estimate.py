@@ -46,13 +46,14 @@ import settings as app_settings  # noqa: E402
 CACHE_TTL = 60.0                  # seconds a scan is served before a background rescan starts
 TRIPO_RESERVE = 0                 # convert_queue's `--reserve` default: the app starts the worker without it (services.Service.command)
 HYPER3D_CONFIG = TOOLS / 'hyper3d_pipeline' / 'config.json'
+FORMY3D_CONFIG = TOOLS / 'formy3d_pipeline' / 'config.json'
 PIXAL3D_CONFIG = TOOLS / 'pixal3d_pipeline' / 'config.json'
 PIXAL3D_SECONDS_DEFAULT = 270     # about 4.5 min of local GPU time per module (tools/pixal3d_pipeline/README.md), unless the config says otherwise
 COLAB_CONFIG = TOOLS / 'pixal3d_colab_pipeline' / 'config.json'
 COLAB_SECONDS_DEFAULT = 207       # one module on an L4 (tools/pixal3d_colab_pipeline/DESIGN.md, trial 2026-11-26)
 COLAB_CU_DEFAULT = 0.13           # compute units per module on an L4 (2.33 CU/h * 207 s)
 COLAB_INSTANCES_DEFAULT = 2       # `max_instances` when the config does not say
-MODES = ('off', 'auto', 'pixal3d', 'auto_pixal3d', 'pixal3d_colab')      # settings.TRIPO_MODES
+MODES = ('off', 'auto', 'pixal3d', 'auto_pixal3d', 'pixal3d_colab', 'formy3d')      # settings.TRIPO_MODES
 _STATE: dict[str, dict] = {}      # root -> {scan, at (monotonic), thread}
 _LOCK = threading.Lock()
 
@@ -89,6 +90,15 @@ def hyper3d_cost() -> float | None:
     except (OSError, ValueError, KeyError, AttributeError):
         return None
     return round(sum(values), 6) if values and len(values) == len(costs) else None
+
+
+def formy3d_cost() -> float | None:
+    """Formy3D credits per module: `expected_costs.generate` in tools/formy3d_pipeline/config.json (100 for Standard)."""
+    try:
+        value = json.loads(FORMY3D_CONFIG.read_text(encoding='utf-8-sig'))['expected_costs']['generate']
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+    return round(float(value), 6) if _number(value) else None
 
 
 def pixal3d_seconds() -> int:
@@ -143,8 +153,8 @@ def scan(root) -> dict:
     root = Path(root)
     out: dict = {'computed_at': None, 'ready': None, 'coming': None, 'monsters': None, 'errors': [], 'costs': None}
     try:
-        out['costs'] = {'tripo': tripo_cost(), 'hyper3d': hyper3d_cost(), 'monster': monster_cost(), 'pixal3d_seconds': pixal3d_seconds(),
-                        'colab': colab_params()}   # (imports convert_queue: not on a request)
+        out['costs'] = {'tripo': tripo_cost(), 'hyper3d': hyper3d_cost(), 'formy3d': formy3d_cost(), 'monster': monster_cost(),
+                        'pixal3d_seconds': pixal3d_seconds(), 'colab': colab_params()}   # (imports convert_queue: not on a request)
     except Exception as exc:  # noqa: BLE001
         out['errors'].append(f'prices: {type(exc).__name__}: {exc}')
     for key, work in (('ready', lambda: _group(convert_list.eligible_jobs(root), 'free')),
@@ -185,15 +195,18 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
     mode = tripo.get('mode') if tripo.get('mode') in MODES else 'off'
     pixal = mode in ('pixal3d', 'auto_pixal3d')            # the modules Tripo does not take are generated locally, for free
     colab = mode == 'pixal3d_colab'                        # every module is generated on Colab: compute units, no Tripo / Hyper3D credits
+    formy = mode == 'formy3d'                              # every module is generated on Formy3D (Tripo3D H3.1)
     c_par = {**colab_params(), **(costs.get('colab') or {})} if colab else None
     if colab and isinstance(colab_instances, int) and not isinstance(colab_instances, bool) and colab_instances >= 1:
         c_par['instances'] = colab_instances               # the Queue setting colab_max_instances (the manager's own cap) wins over the config file
     uses_tripo = mode in ('auto', 'auto_pixal3d')
     p_seconds = costs.get('pixal3d_seconds') or PIXAL3D_SECONDS_DEFAULT
+    f_cost = costs.get('formy3d') if 'formy3d' in costs else formy3d_cost()
     balance = tripo.get('credits') if _number(tripo.get('credits')) else None
     out: dict = {
         'pending': scan_ is None, 'stale': bool(stale), 'computed_at': (scan_ or {}).get('computed_at'), 'error': None, 'tripo_mode': mode,
-        'costs': {'tripo_per_module': costs['tripo'], 'hyper3d_per_module': costs['hyper3d'], 'monster_per_task': costs['monster'],
+        'costs': {'tripo_per_module': costs['tripo'], 'hyper3d_per_module': costs['hyper3d'], 'formy3d_per_module': f_cost,
+                  'monster_per_task': costs['monster'],
                   'tripo_reserve': TRIPO_RESERVE, 'pixal3d_per_module': 0, 'pixal3d_seconds_per_module': p_seconds,
                   'colab_cu_per_module': c_par['cu'] if colab else None, 'colab_seconds_per_module': c_par['seconds'] if colab else None,
                   'colab_instances': c_par['instances'] if colab else None},
@@ -204,25 +217,27 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
     if scan_ is None:
         return out
     problems = list(scan_.get('errors') or [])
-    if costs['hyper3d'] is None and not problems and not pixal and not colab:
+    if costs['hyper3d'] is None and not problems and not pixal and not colab and not formy:
         problems.append('the Hyper3D price per module cannot be read from tools/hyper3d_pipeline/config.json')
+    if formy and f_cost is None and not problems:
+        problems.append('the Formy3D price per module cannot be read from tools/formy3d_pipeline/config.json')
     if uses_tripo and costs['tripo'] is None:
         problems.append('the Tripo price per module (TRIPO_COST) cannot be read from tools/convert_queue.py')
     out['error'] = '; '.join(problems) or None
     t_cost = costs['tripo']
-    h_cost = 0 if pixal or colab else costs['hyper3d']   # the credits of one fallback module: Pixal3D (local or Colab) is free of credits
+    h_cost = 0 if pixal or colab or formy else costs['hyper3d']   # the credits of one fallback module
     if mode == 'off':
         slots: int | None = 0
-    elif mode in ('pixal3d', 'pixal3d_colab'):
+    elif mode in ('pixal3d', 'pixal3d_colab', 'formy3d'):
         slots = 0
     elif balance is None or t_cost is None:
         slots = None
     else:
         slots = max(0, int((balance - TRIPO_RESERVE) // t_cost))
     split_known = slots is not None
-    t_sum = h_sum = 0.0
+    t_sum = h_sum = f_sum = 0.0
     low = high = 0.0              # the range while the Tripo balance is unknown: all Hyper3D .. all Tripo
-    modules_total = pixal_modules = colab_modules = 0
+    modules_total = pixal_modules = colab_modules = formy_modules = 0
     for key in ('ready', 'coming'):
         part = scan_.get(key)
         if part is None:
@@ -231,13 +246,20 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
         t_mod, h_mod = _split(n, slots)
         if slots is not None and t_mod is not None:
             slots -= t_mod                                   # the ready modules are converted first; "coming" ones take what is left
-        entry = {'jobs': part['jobs'], 'modules': n, 'tripo_modules': t_mod, 'hyper3d_modules': None if pixal or colab else h_mod,
+        entry = {'jobs': part['jobs'], 'modules': n, 'tripo_modules': t_mod, 'hyper3d_modules': None if pixal or colab or formy else h_mod,
                  'pixal3d_modules': h_mod if pixal else 0, 'pixal3d_seconds': h_mod * p_seconds if pixal and h_mod is not None else None,
                  'colab_modules': h_mod if colab else 0,
                  'colab_compute_units': _money(h_mod * c_par['cu']) if colab and h_mod is not None else None,
                  'colab_seconds': round(h_mod * c_par['seconds'] / c_par['instances']) if colab and h_mod is not None else None,
+                 'formy3d_modules': h_mod if formy else 0,
+                 'formy3d_credits': _money(h_mod * f_cost) if formy and h_mod is not None and f_cost is not None else None,
                  'tripo_credits': None, 'hyper3d_credits': None, 'credits': None}
-        if h_cost is not None and split_known:
+        if formy and f_cost is not None and split_known:
+            entry['tripo_credits'] = 0.0
+            entry['hyper3d_credits'] = 0.0
+            entry['credits'] = entry['formy3d_credits']
+            f_sum += entry['formy3d_credits']
+        elif h_cost is not None and split_known:
             entry['tripo_credits'] = _money(t_mod * (t_cost or 0))
             entry['hyper3d_credits'] = _money(h_mod * h_cost)
             entry['credits'] = _money(entry['tripo_credits'] + entry['hyper3d_credits'])
@@ -251,6 +273,8 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
             pixal_modules += h_mod
         if colab and h_mod is not None:
             colab_modules += h_mod
+        if formy and h_mod is not None:
+            formy_modules += h_mod
         out[key] = entry
     monsters = scan_.get('monsters')
     if monsters is not None:
@@ -265,8 +289,13 @@ def build(scan_: dict | None, tripo: dict | None, hyper3d: dict | None, stale: b
              'colab_modules': colab_modules if colab else 0,
              'colab_compute_units': _money(colab_modules * c_par['cu']) if colab else None,
              'colab_seconds': round(colab_modules * c_par['seconds'] / c_par['instances']) if colab else None,
-             'colab_download': "not included: the download time depends on this PC's connection" if colab else None}
-    if h_cost is not None and split_known:
+             'colab_download': "not included: the download time depends on this PC's connection" if colab else None,
+             'formy3d_modules': formy_modules if formy else 0,
+             'formy3d_credits': _money(f_sum) if formy and f_cost is not None else None}
+    if formy and f_cost is not None and split_known:
+        total.update(tripo_credits=0.0, hyper3d_credits=_money(h_sum), credits=_money(f_sum + h_sum))
+        total['min'] = total['max'] = total['credits']
+    elif h_cost is not None and split_known:
         total.update(tripo_credits=_money(t_sum), hyper3d_credits=_money(h_sum), credits=_money(t_sum + h_sum))
         total['min'] = total['max'] = total['credits']
     elif h_cost is not None and t_cost is not None:

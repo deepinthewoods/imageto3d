@@ -19,10 +19,14 @@ import math
 
 AUTO_DEPTH_MM = 10          # garment counts as "inside" when it is more than this deep inside the game body (must be a recorded depth)
 AUTO_SHARE = 0.08           # ... and the auto Amount is the smallest one with at most this share of the garment inside (above the floor)
+SHOES_DEPTH_MM = 10         # outfit shoes (`shoes` group; recalibrated 2026-12-17 on 51 edited shoes: bias +14.1 -> +0.9, MAE 19.9 -> 13.1)
+SHOES_SHARE = 0.15          # ... shoes have smaller area and dedicated shoe_fit/toe_point/sole_level sliders, so 0.08 over-expanded them
 ROUND_TO = 5                # the auto Amount is rounded up to a multiple of this (the curve's own step is 5 already)
 BOOT_TOPS_DEPTH_MM = 2      # the Boot tops slider (user 2026-12-05, DESIGN_PHASE3.md S): its automatic value is the same rule on the curve of the
                             # boot shaft above the knee along the slider's weight (build.json metrics.boot_top[slot].inside), but at this depth:
                             # there the thigh showing through at all is the fault (must be one of limb_morphs.CURVE_DEPTHS_MM)
+BOOT_TOPS_SHARE = 0.04      # recalibrated 2026-12-16 on 41 approved boots (tighter than 0.08: cuts edited MAE 18.5 -> 13.5)
+BOOT_TOPS_FALLBACK_DEPTH_MM = 4.0   # fallback when an older knee-high boot has `inside: null` on a bare thigh (colonial_warm_15 human_female)
 FROM_FLOOR = True           # count the share ABOVE the curve's own minimum: garment the Amount never moves out (slab inner walls, garment the
                             # morph keeps hidden inside the body, the taper at the rings) does not push the Amount to 100
 
@@ -89,6 +93,30 @@ def group_auto(metrics: dict, slots: list[str], depth: int = None, share: float 
         if isinstance(p, list) and p and isinstance(p[0], (int, float)):
             p90 = max(p90, float(p[0]))
     return {'value': best[0], 'share_at_0': round(weighted / total, 4), 'p90_at_0': round(p90, 1), 'from_slot': best[1]}
+
+
+def boot_top_fallback(meta: dict | None, slots: list[str], gain: float = 2) -> dict | None:
+    """Fallback auto Boot tops when an existing knee-high boot has `boot_top[slot].inside == None` (built before the cuff `any(1)` fix)
+    on a bare thigh: estimates the slider value from `deepest_before_mm` and `move_mm_max` so narrow cuffs under bare thighs flare cleanly."""
+    if not isinstance(meta, dict) or not slots:
+        return None
+    best = None
+    for slot in slots:
+        st = meta.get(slot)
+        if not isinstance(st, dict) or st.get('status') != 'ok':
+            continue
+        inside_before = st.get('inside_before') or 0
+        deepest = st.get('deepest_before_mm') or 0.0
+        move_max = st.get('move_mm_max') or 0.0
+        if inside_before <= 0 or deepest <= BOOT_TOPS_FALLBACK_DEPTH_MM or move_max <= 0:
+            continue
+        w = min(1.0, (float(deepest) + 4.0) / max(float(move_max), 1.0))
+        val = min(50, _units(w * 100.0, gain))
+        if best is None or val > best[0]:
+            best = (val, slot, float(deepest))
+    if best is None:
+        return None
+    return {'value': best[0], 'share_at_0': 0.0, 'p90_at_0': round(best[2], 1), 'from_slot': best[1], 'fallback': True}
 
 
 def race_score(metric_slots: list[dict], depth: int = None, raw: bool = False) -> float | None:

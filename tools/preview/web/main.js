@@ -4,7 +4,7 @@
 //   the 3D modal starts on that race (module) in Paint mode (user 2026-12-04: Aligned's Back to 3D opens the set there). The dialog's own
 //   hash has no parameters (a reload opens it plainly).
 import { onConflict } from './api.js';
-import { state, refresh, startPolling, subscribe } from './state.js';
+import { state, loadArtists, refresh, startPolling, subscribe } from './state.js';
 import { TAB_NAMES, isPlaceholder, isPage, PLACEHOLDERS, renderTabs, GROUPS } from './tabs.js';
 import { applyFilters, applySize, mountFilters, sortCards, stepSize } from './filters.js';
 import { renderGrid } from './cards.js';
@@ -21,6 +21,8 @@ import { mountMix } from './mix.js';
 import { mountLodLab } from './lod_lab.js';
 import { mountQueue } from './queue.js';
 import { mountReleaseAll } from './release_all.js';
+import { mountApprovedBulk } from './approved_bulk_ui.js';
+import { mountJudgeAll } from './judge_all.js';
 import { saveStashedPaint } from './paint_stash.js';
 import { showMonster3d } from './monster3d.js';
 import { showReview } from './review.js';
@@ -28,7 +30,7 @@ import { drawChip } from './status.js';
 import { monsterAction, monsterView } from './monster_ui.js';   // PHASE 5: the monster dialogs (monster_concept.js / monster_views.js)
 
 const TABS = GROUPS.flat().map(([key]) => key);
-const MODEL_TABS = ['3d', 'aligned', 'completed'];
+const MODEL_TABS = ['3d', 'aligned', 'completed', 'experiment_a'];
 const BASE_MODES = ['under', 'over', 'off'];
 
 let active = 'concepts';
@@ -38,7 +40,9 @@ let lastIndex = 0;           // its position, for when it leaves the list
 let pushed = false;          // a history entry belongs to the open modal
 let replaceNext = false;     // the next openCard reuses the current history entry (deep link on load)
 let filterUi = null;
-let releaseAll = null;          // the Approved tab's "Release all views-only" button
+let releaseAll = null;
+let approvedBulk = null;      // the Approved tab's "Regenerate all failed" and "Regenerate all held" buttons
+let judgeAll = null;          // the Aligned tab's "Queue auto judging" button
 let page = null;               // {tab, unmount} of the mounted Mix / Queue page
 let handoff = null;            // {tab, id, card}: host.openIn's card, for when the refreshed tab does not list it (yet)
 
@@ -98,6 +102,8 @@ function render() {
   filterUi?.setRaces(state.races);
   filterUi?.setTab(active);
   releaseAll?.update(active, state.tabs.approved || []);
+  approvedBulk?.update(active, state.tabs.approved || []);
+  judgeAll?.update(active, state.tabs.aligned || []);
   statusLine();
   const grid = $('grid');
   const placeholder = $('placeholder');
@@ -150,7 +156,7 @@ function viewFor(tab, card) {
   if (tab === 'review') return { show: showReview, info: false };
   if (MODEL_TABS.includes(tab)) {
     if (isMonster(card)) return { show: showMonster3d, info: false };
-    if (card.id.startsWith('set:')) return { show: tab === 'aligned' ? showAligned : tab === 'completed' ? showCompleted : showModel3d, info: false };
+    if (card.id.startsWith('set:')) return { show: tab === 'aligned' ? showAligned : (tab === 'completed' || tab === 'experiment_a') ? showCompleted : showModel3d, info: false };
   }
   if (tab === 'approved' && card.id.startsWith('set:')) return { show: showApproved, info: false };
   return { show: showConcept, info: true };
@@ -183,7 +189,7 @@ function openCard(card, open = null) {
   const modal = openModal({
     title: card.title || pretty(card.name),
     badges: [badge(isMonster(card) ? 'Monster' : pretty(card.kind || ''), isMonster(card) ? 'info' : ''),
-      ...(card.badges || []).map(b => badge(b.text, b.tone))],
+      ...(card.badges || []).map(b => badge(b.text, b.tone, b.title))],
     info: view.info,
     onPrev: () => go(-1),
     onNext: () => go(1),
@@ -280,11 +286,13 @@ function init() {
   initModal();
   filterUi = mountFilters($('filters'), render);
   releaseAll = mountReleaseAll($('filters'));
+  approvedBulk = mountApprovedBulk($('filters'));
+  judgeAll = mountJudgeAll($('filters'));
   $('size-down').onclick = () => stepSize(-1);
   $('size-up').onclick = () => stepSize(1);
   $('base-toggle').onclick = cycleBase;
   $('status-chip').onclick = event => { event.preventDefault(); selectTab('queue'); };   // the header status chip opens the Queue tab
-  $('refresh').onclick = () => refresh().then(() => toast('Refreshed', { ms: 1500 })).catch(error => toast(error.message));
+  $('refresh').onclick = () => Promise.all([refresh(), loadArtists()]).then(() => toast('Refreshed', { ms: 1500 })).catch(error => toast(error.message));
   document.addEventListener('keydown', event => {
     if (event.key.toLowerCase() === 'b' && shortcutKey(event)) cycleBase();
   });
@@ -298,6 +306,7 @@ function init() {
   if (!TABS.includes(active)) active = 'concepts';
   subscribe(render);
   render();
+  loadArtists();                               // the Claude / Gemini tags of the Experiment A cards
   refresh().then(async () => {
     await saveStashedPaint().catch(() => {});    // paint whose save failed earlier (e.g. an app restart) is saved first, then the card opens
     if (!hash.id) return;

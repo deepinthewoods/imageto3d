@@ -53,10 +53,10 @@ export function button(label, onclick, cls = '', title = '') {
   return h('button', { text: label, onclick, class: cls, title, type: 'button' });
 }
 
-export function badge(text, tone = '') {
-  // "building n/m" pulses so a set that is still working is not mistaken for a finished one
-  const busy = /^building/i.test(text) ? ' busy' : '';
-  return h('span', { class: 'badge' + (tone ? ' tone-' + tone : '') + busy, text, title: text });
+export function badge(text, tone = '', title = '') {
+  // "building n/m" / "pending processing" pulses so a set that is still working is not mistaken for a finished one
+  const busy = /^(building |pending processing$)/i.test(text) ? ' busy' : '';
+  return h('span', { class: 'badge' + (tone ? ' tone-' + tone : '') + busy, text, title: title || text });
 }
 
 /** An <img> that does not take part in layout until loaded. */

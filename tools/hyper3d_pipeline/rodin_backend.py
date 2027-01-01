@@ -935,22 +935,60 @@ def parse_wallet(info):
 
 
 ANNOUNCEMENT_LABEL = re.compile(r"what'?s new|announcement|changelog|release notes|new feature", re.I)
+PROMO_CLASS = re.compile(r'\bh3d-promo\b', re.I)
 ANNOUNCEMENT_ACK = 'got it'      # the acknowledge button of the site's announcement dialog (seen 2026-11-26)
+PROMO_CLOSE_ARIAS = frozenset(('close', 'close promotion'))
+PROMO_DISMISS_TEXTS = frozenset(("don't show this again",))
+
+# Gen-2.5 Thinking Effort slider (seen live 2026-12-26: button.rodin-tier-trigger + #rodin-thinking-effort popover)
+EFFORT_SHORT = {'Extreme-Low': 'xLow', 'Low': 'Low', 'Medium': 'Med', 'High': 'High', 'Extreme-High': 'xHigh', 'Max': 'Max'}
+EFFORT_BY_SHORT = {short.lower(): full for full, short in EFFORT_SHORT.items()}
+
+
+def parse_effort_label(aria, text, levels=()):
+    """Canonical effort level name (e.g. 'Medium', 'Max') from the new rodin-tier-trigger's aria-label
+    ('Gen-2.5 Thinking Effort — Medium') or button text ('Gen-2.5\\nMed'), else None."""
+    known = list(levels) + [k for k in EFFORT_SHORT if k not in levels]
+    by_lower = {k.lower(): k for k in known}
+    for raw in (aria or '',):
+        for sep in ('\u2014', '\u2013', ' - '):
+            if sep in raw:
+                tail = raw.rsplit(sep, 1)[-1].strip().lower()
+                if tail in by_lower:
+                    return by_lower[tail]
+                if tail in EFFORT_BY_SHORT:
+                    return EFFORT_BY_SHORT[tail]
+    for token in reversed(re.split(r'[\s\u2014\u2013/]+', (text or '').strip())):
+        low = token.lower()
+        if low in by_lower:
+            return by_lower[low]
+        if low in EFFORT_BY_SHORT:
+            return EFFORT_BY_SHORT[low]
+    return None
 
 
 def announcement_button(dialog):
-    """Index of the button that closes an announcement dialog, or None when `dialog` is not one (it is then left alone).
+    """Index of the button that closes an announcement or promotional dialog, or None when `dialog` is not one (it is then left alone).
 
-    `dialog` = {'label': aria-label, 'buttons': [{'text', 'aria'}]} of a visible `aria-modal` dialog. An announcement
-    (seen 2026-11-26: aria-label "What's New", a video, `Got it`, a `Close` X) is a dialog whose label says so or that has a
-    `Got it` button. Only two kinds of button are ever chosen: one whose whole text is `Got it`, else one without text whose
-    aria-label is `Close`. Nothing else is clicked, so a button that buys, confirms or generates can never be hit, and a
-    dialog of any other kind (a purchase, a confirmation) is never touched."""
+    `dialog` = {'label': aria-label, 'title': heading, 'cls': className, 'buttons': [{'text', 'aria'}]} of a visible `aria-modal`
+    or native `<dialog open>` overlay. Recognized overlays:
+    - an announcement (seen 2026-11-26: aria-label "What's New", `Got it`, `Close` X);
+    - a promotional offer popup (seen 2026-12-26: `<dialog open class="h3d-promo">` Christmas Offer with `Close promotion` X and
+      `Don’t show this again`).
+    Only safe dismiss controls are ever chosen (`Got it`, empty-text `Close` / `Close promotion` X, or `Don't show this again` inside
+    a promo overlay). Nothing that buys, confirms or generates can ever be hit, and any other dialog (purchase, confirmation) is untouched."""
     buttons = dialog.get('buttons') or []
-    texts = [((b.get('text') or '').strip().lower(), (b.get('aria') or '').strip().lower()) for b in buttons]
+    texts = [(re.sub(r'[\u2018\u2019]', "'", (b.get('text') or '').strip().lower()), (b.get('aria') or '').strip().lower())
+             for b in buttons]
     ack = next((i for i, (text, _) in enumerate(texts) if text == ANNOUNCEMENT_ACK), None)
     if ack is not None:
         return ack
+    is_promo = bool(PROMO_CLASS.search(dialog.get('cls') or '')) or any(not text and aria == 'close promotion' for text, aria in texts)
+    if is_promo:
+        close = next((i for i, (text, aria) in enumerate(texts) if not text and aria in PROMO_CLOSE_ARIAS), None)
+        if close is not None:
+            return close
+        return next((i for i, (text, _) in enumerate(texts) if text in PROMO_DISMISS_TEXTS), None)
     if not ANNOUNCEMENT_LABEL.search(dialog.get('label') or ''):
         return None
     return next((i for i, (text, aria) in enumerate(texts) if not text and aria == 'close'), None)
@@ -1427,9 +1465,12 @@ class SeleniumRodin:
 
     DIALOGS_JS = """
     const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
-    return [...document.querySelectorAll('[role=dialog][aria-modal=true]')].filter(vis).map(d => {
+    return [...document.querySelectorAll('[role=dialog][aria-modal=true], dialog[open]')].filter(vis).map(d => {
         const buttons = [...d.querySelectorAll('button')].filter(vis);
-        return {label: d.getAttribute('aria-label') || '', title: ((d.querySelector('h1,h2,h3') || {}).innerText || '').trim().slice(0, 120),
+        const head = d.querySelector('h1,h2,h3,.h3d-promo-sr-only');
+        return {label: d.getAttribute('aria-label') || '',
+                title: ((head || {}).innerText || (head || {}).textContent || '').trim().slice(0, 120),
+                cls: typeof d.className === 'string' ? d.className : '',
                 buttons: buttons.map(b => ({text: (b.innerText || '').trim(), aria: b.getAttribute('aria-label') || ''})),
                 elements: buttons};
     });
@@ -1528,11 +1569,42 @@ class SeleniumRodin:
         self.dismiss_announcements(wait=ANNOUNCEMENT_WAIT_S)
 
     def _pick_effort(self, wanted, levels):
-        """Open the effort dropdown (current level next to the timer icon) and choose `wanted`."""
+        """Choose `wanted` in the Thinking Effort selector. Supports both the redesigned 6-stop slider popover
+        (`button.rodin-tier-trigger` + `#rodin-thinking-effort`, live 2026-12-26) and the legacy inline text dropdown."""
         wf, driver = self.wf, self.driver
+        triggers = [e for e in driver.find_elements('css selector', 'button.rodin-tier-trigger') if e.is_displayed()]
+        if triggers:
+            trigger = triggers[0]
+            if parse_effort_label(trigger.get_attribute('aria-label'), trigger.text, levels) == wanted:
+                return
+            self.dismiss_announcements()
+            trigger.click()
+            time.sleep(1)
+            short = EFFORT_SHORT.get(wanted, wanted)
+            option = next((e for e in driver.find_elements('css selector', f'#rodin-thinking-effort button[aria-label="Select {wanted}"]')
+                           if e.is_displayed()), None)
+            if option is None:
+                option = next((e for e in driver.find_elements('css selector', '#rodin-thinking-effort button')
+                               if e.is_displayed() and (e.text or '').strip() == short), None)
+            if option is None:
+                self.screenshot('effort_missing')
+                raise Stop(f'Effort {wanted!r} not offered')
+            option.click()
+            time.sleep(0.8)
+            closer = next((e for e in driver.find_elements('css selector', '#rodin-thinking-effort button[aria-label="Close tier selector"]')
+                           if e.is_displayed()), None)
+            if closer is not None:
+                closer.click()
+                time.sleep(0.8)
+            after = next((e for e in driver.find_elements('css selector', 'button.rodin-tier-trigger') if e.is_displayed()), None)
+            shown = parse_effort_label(after.get_attribute('aria-label'), after.text, levels) if after is not None else None
+            if shown != wanted:
+                self.screenshot('effort_failed')
+                raise Stop(f'Effort did not change to {wanted!r} (now {shown!r})')
+            return
         current = next((wf.exact(driver, t) for t in levels if wf.exact(driver, t)), None)
         if current is None:
-            raise Stop('Cannot locate effort control')
+            raise Stop('Cannot locate effort control' + self._covering_dialogs())
         if current.text.strip() == wanted:
             return
         current.click()
@@ -1584,9 +1656,10 @@ class SeleniumRodin:
         """Gen-2.5 + effort, Multi-view mode, then upload all views at once and (best effort) set directions."""
         wf, driver = self.wf, self.driver
         from selenium.webdriver.common.by import By
+        self.dismiss_announcements()
         if not wf.exact(driver, config['model']):
-            raise Stop(f'Select {config["model"]} in the browser before proceeding')
-        self._pick_effort(config['effort'], config.get('effort_levels', ['Extreme-Low', 'Low', 'Medium', 'High', 'Extreme-High']))
+            raise Stop(f'Select {config["model"]} in the browser before proceeding' + self._covering_dialogs())
+        self._pick_effort(config['effort'], config.get('effort_levels', ['Extreme-Low', 'Low', 'Medium', 'High', 'Extreme-High', 'Max']))
         wants_multiple = bool(config.get('multi_view'))
         if wants_multiple:
             self._select_multiview_tab()
@@ -1645,7 +1718,11 @@ class SeleniumRodin:
         if free is None:
             self.screenshot('free_preview_guard_failed')
             raise Stop('Generate does not explicitly say Free Preview; stopping')
-        free.click()
+        # The inner `<span>Free Preview</span>` sits inside `<button class="newrodin_generateText__...">` whose hit target
+        # intercepts direct clicks on the child span (live 2026-12-26). Click the enclosing button when present.
+        buttons = free.find_elements('xpath', './ancestor-or-self::button[1]') if hasattr(free, 'find_elements') else []
+        target = buttons[0] if buttons else free
+        target.click()
 
     def wait_model_url(self, timeout):
         deadline = time.monotonic() + timeout

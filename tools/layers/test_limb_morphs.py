@@ -380,6 +380,63 @@ class BootTopTest(unittest.TestCase):
         self.assertIsNone(M.weight_curve(V, G, F[:0], self.body))
 
 
+class BootTopFitTest(unittest.TestCase):
+    """Localized face-aware above-knee boot clearance morph ('boot_top_fit', user 2026-12-19)."""
+
+    def setUp(self):
+        self.body = leg_body()
+
+    def test_only_poking_side_moves_and_clears_at_weight_1(self):
+        """A boot above the knee where +x pokes 10 mm inside the thigh and -x is already 15 mm outside:
+        only the poking +x side moves (clean -x side stays 0), every face clears >= BOOT_FIT_CLEAR_MM at weight 1, and 0 folds at w=1,2."""
+        V, F = cylinder([0, 0, 0.05], [0, 0, 0.65], 0.085, n=24, rings=16, caps=False)
+        # Dent only the +x upper cuff 10 mm inside the 70 mm cylinder leg (r = 0.060); -x stays at r = 0.085 (15 mm outside)
+        top_pos = (V[:, 2] > 0.50) & (V[:, 0] > 0.03)
+        r_xy = np.linalg.norm(V[top_pos, :2], axis=1, keepdims=True)
+        V[top_pos, :2] *= 0.060 / np.maximum(r_xy, 1e-12)
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        G, notes = M.boot_top_fit_morph(V, F, role, prov, None, self.body, HIP, KNEE, KNEE)
+        self.assertEqual(notes['status'], 'ok', notes)
+        self.assertLess(np.abs(G @ UP).max(), 1e-9)                    # purely radial across the thigh bone
+        mv = np.linalg.norm(G, axis=1) * 1000
+        clean_far = (V[:, 0] < -0.05) & (V[:, 2] > 0.50)               # opposite clean side above the knee
+        self.assertEqual(float(mv[clean_far].max()), 0.0, notes)       # clean side stays strictly untouched!
+        self.assertEqual(float(mv[V[:, 2] < 0.25].max()), 0.0, notes)  # lower shin stays strictly untouched!
+        self.assertEqual(notes['inside_faces_after'], 0, notes)
+        self.assertEqual(notes['poking_after'], 0, notes)
+        self.assertEqual(notes['folds'], 0, notes)
+
+    def test_low_poly_face_chord_clears_even_when_vertices_are_outside(self):
+        """A coarse 6-sided boot where vertices sit just outside the 70 mm thigh (r = 76 mm, d = +6 mm),
+        so ONLY the triangle edge midpoints chord inside the curved leg (r_mid = 76*cos(30deg) = 65.8 mm < 70 mm):
+        face-level sampling must push the corners out so the chord clears BOOT_FIT_CLEAR_MM at weight 1."""
+        V, F = cylinder([0, 0, 0.35], [0, 0, 0.65], 0.076, n=6, rings=7, caps=False)
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        # Verify vertices start >= +5 mm outside while edge midpoints start inside!
+        d_verts = self.body.measure(V[V[:, 2] > 0.5])['d'] * 1000
+        self.assertGreater(float(d_verts.min()), 4.5)
+        G, notes = M.boot_top_fit_morph(V, F, role, prov, None, self.body, HIP, KNEE, KNEE)
+        self.assertEqual(notes['status'], 'ok', notes)
+        self.assertGreater(notes['poking_before'], 0, notes)
+        self.assertEqual(notes['inside_faces_after'], 0, notes)
+        self.assertEqual(notes['poking_after'], 0, notes)
+        self.assertEqual(notes['folds'], 0, notes)
+
+    def test_below_knee_and_pinned_vertices(self):
+        V, F = cylinder([0, 0, 0.05], [0, 0, 0.45], 0.062, n=16, rings=8, caps=False)
+        role, prov = np.full(len(F), 'primary'), np.full(len(F), 'tripo')
+        G, notes = M.boot_top_fit_morph(V, F, role, prov, None, self.body, HIP, KNEE, KNEE)
+        self.assertEqual((notes['status'], float(np.abs(G).max())), ('skipped', 0.0))
+        V2, F2 = cylinder([0, 0, 0.35], [0, 0, 0.65], 0.062, n=16, rings=7, caps=False)
+        r2, p2 = np.full(len(F2), 'primary'), np.full(len(F2), 'tripo')
+        pinned = np.isclose(V2[:, 2], V2[V2[:, 2] > 0.5, 2].min())
+        G2, notes2 = M.boot_top_fit_morph(V2, F2, r2, p2, None, self.body, HIP, KNEE, KNEE, pinned=pinned)
+        self.assertEqual(notes2['status'], 'ok', notes2)
+        self.assertEqual(float(np.abs(G2[pinned]).max()), 0.0)
+
+
 def knee_module(welded=True, with_label=True, n=16):
     """A thigh plate (green, rows 0.50 .. 0.17 above the knee at z = 0) with a knee cop below it (blue, down to -0.12): one surface when
     `welded` (the cop hangs from the plate's bottom row), else two tubes. Returns a load_shell-like Mesh with `knee_cop` = 1 on the faces of
@@ -524,23 +581,197 @@ class KneeCopTest(unittest.TestCase):
         self.assertGreater(float(np.abs(glbread2.read(d / 'torso.glb', morph='knee_cop')[0] - glbread2.read(d / 'torso.glb')[0]).max()), 0.03)
 
 
+class ShoeFitTest(unittest.TestCase):
+    """shoe_fit_morph (user 2026-12-12): directional local foot fit stretches ONLY the ends/sides that fall short of the game foot."""
+
+    @staticmethod
+    def _box(x0, x1, y0, y1, z0, z1, nx=6, ny=10, nz=5):
+        """A closed triangulated box (V, F) with outward normals (Z-up, -Y forward toward toes, +Y back toward heel)."""
+        xs = np.linspace(x0, x1, nx)
+        ys = np.linspace(y0, y1, ny)
+        zs = np.linspace(z0, z1, nz)
+        verts = []
+        idx = {}
+        def vid(i, j, k):
+            key = (i, j, k)
+            if key not in idx:
+                idx[key] = len(verts)
+                verts.append([xs[i], ys[j], zs[k]])
+            return idx[key]
+        faces = []
+        def quad(a, b, c, d):
+            faces.append((a, b, c))
+            faces.append((a, c, d))
+        for j in range(ny - 1):
+            for k in range(nz - 1):
+                quad(vid(0, j, k), vid(0, j, k + 1), vid(0, j + 1, k + 1), vid(0, j + 1, k))           # -X
+                quad(vid(nx - 1, j, k), vid(nx - 1, j + 1, k), vid(nx - 1, j + 1, k + 1), vid(nx - 1, j, k + 1))  # +X
+        for i in range(nx - 1):
+            for k in range(nz - 1):
+                quad(vid(i, 0, k), vid(i + 1, 0, k), vid(i + 1, 0, k + 1), vid(i, 0, k + 1))           # -Y (toe)
+                quad(vid(i, ny - 1, k), vid(i, ny - 1, k + 1), vid(i + 1, ny - 1, k + 1), vid(i + 1, ny - 1, k))  # +Y (heel)
+        for i in range(nx - 1):
+            for j in range(ny - 1):
+                quad(vid(i, j, 0), vid(i, j + 1, 0), vid(i + 1, j + 1, 0), vid(i + 1, j, 0))           # -Z (sole)
+                quad(vid(i, j, nz - 1), vid(i + 1, j, nz - 1), vid(i + 1, j + 1, nz - 1), vid(i, j + 1, nz - 1))  # +Z (top)
+        return np.array(verts, np.float64), np.array(faces, np.int64)
+
+    def _foot_body(self):
+        # Game foot: x in [-0.05, 0.05], y in [-0.18, +0.06] (-Y = toes, +Y = heel), z in [0.0, 0.08]
+        # Attach a small leg_stretch stub above z=0.08 so ankle joint sits at (0, 0, 0.08)
+        Vf, Ff = self._box(-0.05, 0.05, -0.18, 0.06, 0.0, 0.08, nx=4, ny=6, nz=3)
+        body = gd.bf.Body(Vf, Ff, np.zeros(len(Ff), np.int64), ['foot.r'])
+        return body
+
+    def test_toe_short_stretches_only_toe_forward(self):
+        body = self._foot_body()
+        # Shoe toe stops at y = -0.10 (80 mm short of game toe at -0.18); heel already covers (+0.075 > +0.06)
+        V, F = self._box(-0.065, 0.065, -0.10, 0.075, -0.01, 0.095)
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        G, nt = M.shoe_fit_morph(V, F, role, prov, None, body, 'r', gd)
+        self.assertEqual(nt['status'], 'ok')
+        self.assertGreater(nt['d_toe_mm'], 75.0)
+        self.assertEqual(nt['d_heel_mm'], 0.0)
+        V1 = V + G
+        self.assertLess(V1[:, 1].min(), -0.18)                         # toe now reaches past game toe (-0.18)
+        heel_mask = V[:, 1] > 0.05
+        self.assertLess(float(np.linalg.norm(G[heel_mask], axis=1).max()) * 1000, 1.0)   # heel stayed put!
+
+    def test_heel_forward_stretches_only_heel_backward(self):
+        body = self._foot_body()
+        # Shoe heel stops at y = -0.01 (70 mm too far forward of game heel +0.06); toe already covers (-0.20 < -0.18)
+        V, F = self._box(-0.065, 0.065, -0.20, -0.01, -0.01, 0.095)
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        G, nt = M.shoe_fit_morph(V, F, role, prov, None, body, 'r', gd)
+        self.assertEqual(nt['status'], 'ok')
+        self.assertEqual(nt['d_toe_mm'], 0.0)
+        self.assertGreater(nt['d_heel_mm'], 65.0)
+        V1 = V + G
+        self.assertGreater(V1[:, 1].max(), 0.06)                       # heel now reaches past game heel (+0.06)
+        toe_mask = V[:, 1] < -0.16
+        self.assertLess(float(np.linalg.norm(G[toe_mask], axis=1).max()) * 1000, 1.0)    # toe stayed put!
+
+    def test_already_clear_shoe_moves_nothing(self):
+        body = self._foot_body()
+        V, F = self._box(-0.07, 0.07, -0.20, 0.08, -0.02, 0.10)        # 20 mm clear everywhere
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        G, nt = M.shoe_fit_morph(V, F, role, prov, None, body, 'r', gd)
+        self.assertEqual(nt['status'], 'ok')
+        self.assertEqual(nt['moved'], 0)
+        self.assertEqual(float(np.abs(G).max()), 0.0)
+
+    def test_laterally_offset_shoe_expands_only_short_side(self):
+        body = self._foot_body()
+        # Shoe shifted to -X: outer side (-0.08 < -0.058) already clears, medial side (+0.01 < +0.05) falls 40 mm short
+        V, F = self._box(-0.08, 0.01, -0.20, 0.08, -0.01, 0.095)
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        G, nt = M.shoe_fit_morph(V, F, role, prov, None, body, 'r', gd)
+        self.assertEqual(nt['status'], 'ok')
+        self.assertGreater(nt['d_lat_max_mm'], 40.0)
+        V1 = V + G
+        self.assertGreater(V1[:, 0].max(), 0.05 + 0.005)               # medial side now clears game foot (+0.05)
+        outer = V[:, 0] < -0.075
+        self.assertLess(float(np.abs(G[outer, 0]).max()) * 1000, 1.0)  # already-clear outer side stayed put!
+        self.assertEqual(nt['folds'], 0)
+
+    def _pointy_foot_body(self):
+        # Tapered pointy game foot: wide at heel/mid (x in [-0.05, 0.05]), tapers to a sharp point at y = -0.20 (x = 0)
+        Vf, Ff = self._box(-0.05, 0.05, -0.20, 0.06, 0.0, 0.08, nx=5, ny=8, nz=3)
+        s = np.clip((0.06 - Vf[:, 1]) / 0.26, 0.0, 1.0)
+        taper = np.where(s > 0.4, 1.0 - (s - 0.4) / 0.6, 1.0)
+        Vf[:, 0] *= np.maximum(taper, 0.04)
+        return gd.bf.Body(Vf, Ff, np.zeros(len(Ff), np.int64), ['foot.r'])
+
+    def test_toe_point_narrows_and_extends_blunt_shoe_on_pointy_foot(self):
+        body = self._pointy_foot_body()
+        # Blunt rectangular shoe: wide at the front ([-0.06, 0.06]) and 50 mm short of the pointy tip (-0.15 vs -0.20)
+        V, F = self._box(-0.06, 0.06, -0.15, 0.07, -0.005, 0.085)
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        G, nt = M.toe_point_morph(V, F, role, prov, None, body, 'r', gd)
+        self.assertEqual(nt['status'], 'ok')
+        self.assertGreater(nt['pointiness'], 0.8)
+        self.assertEqual(nt['folds'], 0)
+        V1 = V + G
+        # Front tip extends past -0.20 and narrows dramatically compared to the original 120 mm front width
+        front = V[:, 1] < -0.13
+        self.assertLess(V1[front, 1].min(), -0.20)
+        w_before = float(V[front, 0].max() - V[front, 0].min())
+        w_after = float(V1[front, 0].max() - V1[front, 0].min())
+        self.assertLess(w_after, 0.55 * w_before)
+        # Heel stays untouched
+        heel = V[:, 1] > 0.04
+        self.assertLess(float(np.linalg.norm(G[heel], axis=1).max()) * 1000, 1.0)
+
+    def test_sole_level_moves_bottom_up_and_down_uniformly_without_folds(self):
+        body = self._foot_body()
+        V, F = self._box(-0.06, 0.06, -0.18, 0.06, 0.0, 0.085)
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        G, nt = M.sole_level_morph(V, F, role, prov, None, body, 'r', gd)
+        self.assertEqual((nt['status'], nt['folds']), ('ok', 0))
+        bot = V[:, 2] < 0.005
+        top = V[:, 2] > 0.080
+        # +100% raises bottom ~45 mm, -100% lowers bottom ~45 mm, top barely moves
+        self.assertGreater(float(G[bot, 2].mean()) * 1000, 35.0)
+        self.assertLess(float(np.abs(G[top, 2]).max()) * 1000, 5.0)
+        self.assertLess(float((V - G)[bot, 2].mean()) * 1000, -35.0)
+
+    def test_shoe_fit_is_horizontal_only_and_shoe_height_is_vertical_only(self):
+        body = self._foot_body()
+        # Low-instep, narrow shoe: short in X and short in Z
+        V, F = self._box(-0.03, 0.03, -0.15, 0.05, 0.0, 0.055)
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        Gf, ntf = M.shoe_fit_morph(V, F, role, prov, None, body, 'r', gd)
+        self.assertEqual((ntf['status'], ntf['folds']), ('ok', 0))
+        self.assertAlmostEqual(float(np.abs(Gf[:, 2]).max()), 0.0, places=6)       # strictly XY only!
+        self.assertGreater(ntf['d_lat_max_mm'], 20.0)
+        Gh, nth = M.shoe_height_morph(V, F, role, prov, None, body, 'r', gd)
+        self.assertEqual((nth['status'], nth['folds']), ('ok', 0))
+        self.assertAlmostEqual(float(np.abs(Gh[:, :2]).max()), 0.0, places=6)     # strictly Z only!
+        self.assertGreater(nth['d_up_max_mm'], 25.0)
+        bot = V[:, 2] < 0.005
+        self.assertLess(float(np.abs(Gh[bot, 2]).max()) * 1000, 1.0)              # sole stays grounded!
+
+    def test_shoe_pitch_lifts_toe_and_lowers_heel_without_folds(self):
+        body = self._foot_body()
+        V, F = self._box(-0.06, 0.06, -0.18, 0.06, 0.0, 0.085)
+        role = np.full(len(F), 'primary')
+        prov = np.full(len(F), 'tripo')
+        G, nt = M.shoe_pitch_morph(V, F, role, prov, None, body, 'r', gd)
+        self.assertEqual((nt['status'], nt['folds']), ('ok', 0))
+        toe = V[:, 1] < -0.16
+        heel = V[:, 1] > 0.04
+        self.assertGreater(float(G[toe, 2].mean()) * 1000, 35.0)       # toe lifts clearly upward
+        self.assertLess(float(G[heel, 2].mean()) * 1000, -5.0)         # heel drops slightly downward around ankle pivot
+
+
 class HookTest(unittest.TestCase):
     def test_which_layers_get_which_morph(self):
         w = M.wants
-        self.assertEqual([w('right_gauntlet_boot', s) for s in ('lower_arm.r', 'lower_arm.l', 'lower_arm_handfit.r', 'lower_arm_handfit.l')], [['glove_size']] * 4)
-        self.assertEqual([w('right_gauntlet_boot', s) for s in ('lower_leg.r', 'lower_leg.l', 'lower_leg_footfit.r', 'lower_leg_footfit.l')], [['boot_top']] * 4)
+        shoe_set = ['shoe_fit', 'shoe_height', 'toe_point', 'sole_level', 'shoe_pitch']
+        self.assertEqual([w('right_gauntlet_boot', s) for s in ('lower_arm.r', 'lower_arm.l', 'lower_arm_handfit.r', 'lower_arm_handfit.l')], [['glove_size', 'hand_shape']] * 4)
+        self.assertEqual([w('right_gauntlet_boot', s) for s in ('lower_leg.r', 'lower_leg.l', 'lower_leg_footfit.r', 'lower_leg_footfit.l')], [['boot_top', 'boot_top_fit'] + shoe_set] * 4)
         self.assertEqual(w('body_armor', 'torso'), [])                 # body armour is not changed (restamp.py relies on it)
         self.assertEqual([w('bare', s) for s in ('lower_arm.r', 'lower_leg.r', 'torso', 'head')], [[]] * 4)
         self.assertTrue(M.BOOT_TOP_OUTFITS)                            # user 2026-12-05: outfit knee shoes too
-        self.assertEqual([w('outfit', s) for s in ('lower_leg.r', 'lower_leg.l')], [['boot_top']] * 2)
-        self.assertEqual([w('outfit', s) for s in ('outfit', 'outfit_above_knee', 'outfit_above_ankle', 'foot.r', 'foot.l', 'forearm_gen.r', 'hand_gen.l')], [[]] * 7)
+        self.assertTrue(M.SHOE_FIT)                                    # user 2026-12-12: directional foot fit
+        self.assertEqual([w('outfit', s) for s in ('lower_leg.r', 'lower_leg.l')], [['boot_top', 'boot_top_fit'] + shoe_set] * 2)
+        self.assertEqual([w('outfit', s) for s in ('foot.r', 'foot.l')], [shoe_set] * 2)
+        self.assertEqual([w('outfit', s) for s in ('outfit', 'outfit_above_knee', 'outfit_above_ankle', 'forearm_gen.r', 'hand_gen.l')], [[]] * 5)
         self.assertFalse(M.BOOT_SIZE)
-        old = M.BOOT_TOP_OUTFITS
+        old = (M.BOOT_TOP_OUTFITS, M.SHOE_FIT, M.SHOE_HEIGHT, M.TOE_POINT, M.SOLE_LEVEL, M.SHOE_PITCH)
         try:
-            M.BOOT_TOP_OUTFITS = False
+            M.BOOT_TOP_OUTFITS = M.SHOE_FIT = M.SHOE_HEIGHT = M.TOE_POINT = M.SOLE_LEVEL = M.SHOE_PITCH = False
             self.assertEqual(w('outfit', 'lower_leg.r'), [])
+            self.assertEqual(w('outfit', 'foot.r'), [])
         finally:
-            M.BOOT_TOP_OUTFITS = old
+            M.BOOT_TOP_OUTFITS, M.SHOE_FIT, M.SHOE_HEIGHT, M.TOE_POINT, M.SOLE_LEVEL, M.SHOE_PITCH = old
 
     def test_bones(self):
         bones = {'forearm.r': (ELBOW, WRIST), 'hand.r': (WRIST, HAND), 'thigh.l': (HIP, KNEE)}

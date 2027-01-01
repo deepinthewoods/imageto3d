@@ -178,14 +178,42 @@ export function createNavigation(canvas, { fov = 40, size, request = () => {}, h
     changed();
   }
 
-  // ---- pointer --------------------------------------------------------------------------------------------
+  // ---- pointer (mouse + touch) ---------------------------------------------------------------------------
   const local = event => {
     const r = canvas.getBoundingClientRect();
     return { x: event.clientX - r.left, y: event.clientY - r.top };
   };
   const navButton = button => button === 1 || button === 2 || (leftNavigates && button === 0);
+  const touches = new Map();       // active touch pointers: pointerId -> {x, y}
+  let pinch = null;                // {mid: {x, y}, dist: number} while 2+ touches are down
+
+  function twoTouches() {
+    const pts = [...touches.values()];
+    if (pts.length < 2) return null;
+    const [a, b] = pts;
+    return { mid: { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }, dist: Math.hypot(b.x - a.x, b.y - a.y) };
+  }
 
   function down(event) {
+    if (event.pointerType === 'touch') {
+      if (!leftNavigates) return;                        // painter owns touch when leftNavigates is false
+      event.preventDefault();
+      const p = local(event);
+      touches.set(event.pointerId, p);
+      canvas.setPointerCapture?.(event.pointerId);
+      if (touches.size === 1) {
+        if (state.autoOrtho) { state.ortho = false; state.autoOrtho = false; }
+        if (!fixedPivot) repivot(p.x, p.y);
+        drag = { kind: 'orbit', last: p, start: p, pointer: event.pointerId, point: null,
+          from: { target: state.target.clone(), dist: state.dist } };
+        pinch = null;
+      } else if (touches.size === 2) {
+        drag = null;
+        pinch = twoTouches();
+        if (pinch && !fixedPivot) repivot(pinch.mid.x, pinch.mid.y);
+      }
+      return;
+    }
     if (!navButton(event.button) || drag) return;
     if (event.button !== 0) event.preventDefault();      // no middle-click autoscroll
     const p = local(event);
@@ -200,6 +228,33 @@ export function createNavigation(canvas, { fov = 40, size, request = () => {}, h
     canvas.setPointerCapture?.(event.pointerId);
   }
   function move(event) {
+    if (event.pointerType === 'touch') {
+      if (!touches.has(event.pointerId)) return;
+      event.preventDefault();
+      const p = local(event);
+      touches.set(event.pointerId, p);
+      if (touches.size >= 2) {
+        const cur = twoTouches();
+        if (cur && pinch) {
+          const dx = cur.mid.x - pinch.mid.x;
+          const dy = cur.mid.y - pinch.mid.y;
+          if (dx || dy) pan(dx, dy);
+          if (pinch.dist > 4 && cur.dist > 4) {
+            const factor = pinch.dist / cur.dist;
+            if (Math.abs(factor - 1) > 1e-4) zoomAbout(fixedPivot ? null : surfacePoint(cur.mid.x, cur.mid.y), factor);
+          }
+        }
+        pinch = cur;
+        return;
+      }
+      if (drag && event.pointerId === drag.pointer) {
+        const dx = p.x - drag.last.x;
+        const dy = p.y - drag.last.y;
+        drag.last = p;
+        orbit(dx * ORBIT_SENS, dy * ORBIT_SENS);
+      }
+      return;
+    }
     if (!drag || event.pointerId !== drag.pointer) return;
     const p = local(event);
     const dx = p.x - drag.last.x;
@@ -210,6 +265,18 @@ export function createNavigation(canvas, { fov = 40, size, request = () => {}, h
     else zoomAbout(drag.point, Math.max(0.02, 2 * (Math.max(p.y, 0) / Math.max(drag.start.y, 1) - 1) + 1), drag.from);
   }
   function up(event) {
+    if (event.pointerType === 'touch') {
+      touches.delete(event.pointerId);
+      if (touches.size < 2) pinch = null;
+      if (touches.size === 1) {
+        const [[id, pt]] = touches.entries();
+        drag = { kind: 'orbit', last: pt, start: pt, pointer: id, point: null,
+          from: { target: state.target.clone(), dist: state.dist } };
+      } else if (touches.size === 0) {
+        drag = null;
+      }
+      return;
+    }
     if (drag && event.pointerId === drag.pointer) drag = null;
   }
   function wheel(event) {

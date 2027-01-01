@@ -120,17 +120,21 @@ def waiting(root, out):
     return request_path(root, out).exists()
 
 
-def enqueue(root, out, views, key=None, job=None, allow_paid=False, accept_preview=False):
+def enqueue(root, out, views, key=None, job=None, allow_paid=False, accept_preview=False, **extra):
     """Queue the module output `out` for the lane (idempotent: an existing request is kept as it is). Any earlier result of the
     module is removed first, so a reader that finds no request finds the result of THIS request or none. Returns (rid, created)."""
     path = request_path(root, out)
     if path.exists():
         return path.stem, False
     clear_result(out)
-    write_json(path, {'rid': path.stem, 'key': key, 'job': job, 'out': str(Path(out).resolve()),
-                      'views': str(Path(views).resolve()) if views is not None else None,
-                      'allow_paid': bool(allow_paid), 'accept_preview': bool(accept_preview),
-                      'queued_at': time.time(), 'queued': stamp(), 'by_pid': os.getpid(), 'interrupted': 0})
+    payload = {'rid': path.stem, 'key': key, 'job': job, 'out': str(Path(out).resolve()),
+               'views': str(Path(views).resolve()) if views is not None else None,
+               'allow_paid': bool(allow_paid), 'accept_preview': bool(accept_preview),
+               'queued_at': time.time(), 'queued': stamp(), 'by_pid': os.getpid(), 'interrupted': 0}
+    for k, v in extra.items():
+        if v is not None:
+            payload[k] = v
+    write_json(path, payload)
     return path.stem, True
 
 
@@ -343,7 +347,9 @@ def spawn(python, root=None, env=None):
     The caller checked `lane_alive` first; a second lane would only find the lock held and leave. Returns the pid."""
     folder = lane_dir(root)
     folder.mkdir(parents=True, exist_ok=True)
-    kwargs = ({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS} if os.name == 'nt'
+    # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, NOT DETACHED_PROCESS: the lane gets its own hidden console that its
+    # console children (witness, geckodriver, powershell) inherit instead of Windows Terminal opening tabs for each one.
+    kwargs = ({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt'
               else {'start_new_session': True})
     with open(folder / 'lane.log', 'ab') as log:
         log.write(f'=== {stamp()} lane started by pid {os.getpid()}\n'.encode())

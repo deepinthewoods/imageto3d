@@ -95,19 +95,26 @@ export async function runAction(card, verb, { tab, rev, args, removes = true, su
   const sent = serverVerb(verb, args);
   inflight.add(card.id);
   const edit = removes ? optimistic.remove(tab, card.id) : null;
+  const withTag = (text, tone, title) => ({
+    badges: [{ text, tone, title }, ...(card.badges || []).filter(b => b.text !== 'Approving...' && b.text !== 'Approved')],
+  });
+  const badgeEdit = !removes && verb === 'approve' ? optimistic.patch(tab, card.id, withTag('Approving...', 'info', 'Approval in progress')) : null;
   let result;
   try {
     result = await api.action(card.id, sent.verb, { rev, args: sent.args, quiet });
   } catch (error) {
     edit?.revert();
+    badgeEdit?.revert();
     onError?.(error);
     if (!error.conflict) toast(`${verbLabel(verb)} failed: ${error.message}`); // a 409 is reported by the conflict handler
     return null;
   } finally {
     inflight.delete(card.id);
   }
+  badgeEdit?.revert();
   // accepted: the removal stays until a state answer asked for from now on is applied (never an older one, never a failed refresh)
-  if (edit) edit.settle(); else cardSettled(tab, card.id, result);
+  const settledPatch = verb === 'approve' ? withTag('Approved', 'ok', 'Approved') : null;
+  if (edit) edit.settle(); else cardSettled(tab, card.id, result, settledPatch);
   refresh().catch(() => { /* the poll will catch up */ });
   const warning = result?.warning ? ` · Warning: ${result.warning}` : '';
   const named = typeof subject === 'function' ? subject(result || {}) : subject;     // a function: the text may use the response (phase 5)

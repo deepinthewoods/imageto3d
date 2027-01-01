@@ -108,13 +108,40 @@ export async function showMonsterViews(modal, host) {
     const retry = button('Retry', () => retryView(name), '', 'Make this view again');
     retry.dataset.action = 'retry';
     retry.hidden = true;
+    const regen = button('Regenerate', () => regenerateView(name), '', 'Draw this view again (current picture is kept aside)');
+    regen.dataset.action = 'regenerate';
+    regen.hidden = true;
     // a good picture whose record (provenance) is missing or broken: the record is written again, the picture is NOT drawn again
     const repair = button('Repair provenance', () => repairView(name), '', 'Write the missing record of this picture again; the picture itself is kept');
     repair.dataset.action = 'repair';
     repair.hidden = true;
     const node = h('figure', { class: 'mv-fig', dataset: { view: name } },
-      holder, h('figcaption', null, h('strong', { text: pretty(name) }), label, state, retry, repair), error);
-    const fig = { node, img, holder, tick, state, error, retry, repair, label, shownUrl: null };
+      holder, h('figcaption', null, h('strong', { text: pretty(name) }), label, state, retry, regen, repair), error);
+    const fig = { node, img, holder, tick, state, error, retry, regen, repair, label, shownUrl: null,
+      loaded: false, failed: false, retries: 0, retryTimer: null };
+    img.onload = () => {
+      fig.loaded = true;
+      fig.failed = false;
+      fig.retries = 0;
+      clearTimeout(fig.retryTimer);
+      fig.retryTimer = null;
+    };
+    img.onerror = () => {
+      if (!fig.shownUrl || !host.isCurrent()) return;
+      fig.loaded = false;
+      fig.failed = true;
+      if (fig.retries < 4) {
+        const delay = 1000 * (2 ** fig.retries);
+        fig.retries += 1;
+        clearTimeout(fig.retryTimer);
+        fig.retryTimer = setTimeout(() => {
+          fig.retryTimer = null;
+          if (!host.isCurrent() || !fig.shownUrl || fig.loaded) return;
+          const sep = fig.shownUrl.includes('?') ? '&' : '?';
+          fig.img.src = `${fig.shownUrl}${sep}_r=${Date.now()}`;
+        }, delay);
+      }
+    };
     figs.set(name, fig);
     return fig;
   }
@@ -123,14 +150,25 @@ export async function showMonsterViews(modal, host) {
     const fig = figs.get(name) || makeFigure(name);
     const view = viewOf(name) || { name, url: null, enabled: false, task: null };
     if (hasFile(view)) {
-      if (fig.shownUrl !== view.url) {
-        fig.img.src = view.url;
-        fig.img.onclick = () => showImage(view.url);
+      const broken = fig.shownUrl === view.url && (fig.failed || (fig.img.complete && fig.img.naturalWidth === 0)) && !fig.retryTimer;
+      if (fig.shownUrl !== view.url || broken) {
+        clearTimeout(fig.retryTimer);
+        fig.retryTimer = null;
         fig.shownUrl = view.url;
+        fig.loaded = false;
+        fig.failed = false;
+        if (!broken) fig.retries = 0;
+        const sep = view.url.includes('?') ? '&' : '?';
+        fig.img.src = broken ? `${view.url}${sep}_r=${Date.now()}` : view.url;
+        fig.img.onclick = () => showImage(view.url);
       }
       if (fig.img.parentNode !== fig.holder) fig.holder.replaceChildren(fig.img);
     } else {
+      clearTimeout(fig.retryTimer);
+      fig.retryTimer = null;
       fig.shownUrl = null;
+      fig.loaded = false;
+      fig.failed = false;
       const task = view.task;
       const text = importing() ? 'Drawn after Import' : !task ? (view.retry ? 'Not queued (Retry writes the task)' : 'Not started')
         : task.state === 'failed' ? 'Failed' : task.state === 'running' ? 'Being drawn...' : 'Waiting in the queue';
@@ -155,6 +193,9 @@ export async function showMonsterViews(modal, host) {
     fig.error.dataset.problem = view.repair === 'provenance' ? 'provenance' : unusable ? 'invalid' : '';
     fig.retry.hidden = !view.retry || damaged();
     fig.retry.disabled = retrying.has(name);
+    fig.regen.hidden = !(view.regenerate || view.regenerate_blocked) || damaged();
+    fig.regen.disabled = !view.regenerate || retrying.has(name);
+    fig.regen.title = view.regenerate_blocked || 'Draw this view again (current picture is kept aside)';
     fig.repair.hidden = view.repair !== 'provenance' || damaged();
     fig.repair.disabled = retrying.has(name);
     fig.node.classList.toggle('disabled', hasFile(view) && !ticked(view));
@@ -189,6 +230,30 @@ export async function showMonsterViews(modal, host) {
       toast(`Drawing the ${name} view again`, { ms: 3000 });
     } catch (error) {
       if (!error.conflict) toast(`Retry failed: ${error.message}`);
+    } finally {
+      retrying.delete(name);
+    }
+    refresh().catch(() => {});
+    await load();
+  }
+
+  /** Regenerate an existing extra view (left / back / right): verb `view_regenerate` (args.view). */
+  async function regenerateView(name) {
+    if (!viewOf(name)?.regenerate || retrying.has(name)) return;
+    const title = `${item?.monster || card.title} ${item?.variant ?? ''}`.trim();
+    const ok = await confirmDialog({
+      title: `Regenerate the ${pretty(name)} view of ${title}?`,
+      lines: ['The current picture is kept aside as a backup and a new view generation job is queued.'],
+      confirm: 'Regenerate',
+    });
+    if (!ok || !host.isCurrent()) return;
+    retrying.add(name);
+    syncAll();
+    try {
+      await api.action(card.id, 'view_regenerate', { args: { view: name } });
+      toast(`Regenerating the ${name} view (previous picture kept aside)`, { ms: 3500 });
+    } catch (error) {
+      if (!error.conflict) toast(`Regenerate failed: ${error.message}`);
     } finally {
       retrying.delete(name);
     }
@@ -475,7 +540,10 @@ export async function showMonsterViews(modal, host) {
     }
   }
 
-  modal.setTeardown(() => clearTimeout(timer));
+  modal.setTeardown(() => {
+    clearTimeout(timer);
+    for (const fig of figs.values()) clearTimeout(fig.retryTimer);
+  });
   await load();
   if (host.isCurrent()) schedule();
 }

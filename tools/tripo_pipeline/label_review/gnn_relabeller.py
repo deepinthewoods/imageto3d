@@ -30,7 +30,17 @@ import common as C  # noqa: E402
 import mesh_features as MF  # noqa: E402
 
 MODELS_DIR = HERE / 'models'
-DEFAULT_MODEL = (MODELS_DIR / 'mesh_gnn_v2.pt') if (MODELS_DIR / 'mesh_gnn_v2.pt').is_file() else (MODELS_DIR / 'mesh_gnn_v1.pt')
+
+
+def latest_model_path() -> Path:
+    for name in ('mesh_gnn_v4.pt', 'mesh_gnn_v3.pt', 'mesh_gnn_v2.pt', 'mesh_gnn_v1.pt'):
+        p = MODELS_DIR / name
+        if p.is_file():
+            return p
+    return MODELS_DIR / 'mesh_gnn_v1.pt'
+
+
+DEFAULT_MODEL = latest_model_path()
 CACHE_DIR = ROOT / '.codex_jobs' / 'label_review' / '_gnn_cache'
 CHAR_MODULES = {'body_armor', 'right_gauntlet_boot', 'outfit'}
 
@@ -81,7 +91,7 @@ class EdgeGatedLayer(nn.Module):
             m = self.msg_proj(h).view(n, self.heads, self.head_dim)                  # (N, heads, head_dim)
             msg = (m[src] * gate.unsqueeze(-1)).reshape(-1, self.hidden)             # (2E, hidden)
             agg = torch.zeros_like(h)
-            agg.index_add_(0, dst, msg)
+            agg.index_add_(0, dst, msg.to(agg.dtype))
             if inv_deg is None:
                 deg = torch.zeros(n, 1, device=h.device, dtype=h.dtype)
                 deg.index_add_(0, dst, torch.ones((dst.shape[0], 1), device=h.device, dtype=h.dtype))
@@ -236,20 +246,30 @@ def collect_aligned_graphs(include_chain: bool = False, cache_path: Path | None 
 
 
 def _norm_stats(graphs: list[dict]) -> tuple[np.ndarray, np.ndarray]:
-    xs = np.concatenate([g['x'] for g in graphs], axis=0)
-    mu = xs.mean(axis=0).astype(np.float32)
-    sd = xs.std(axis=0).astype(np.float32)
+    """Streaming mean/std over graphs without concatenating a multi-GB array in RAM."""
+    in_dim = graphs[0]['x'].shape[1]
+    s1 = np.zeros(in_dim, dtype=np.float64)
+    s2 = np.zeros(in_dim, dtype=np.float64)
+    n_tot = 0
+    for g in graphs:
+        x = np.asarray(g['x'], dtype=np.float64)
+        s1 += x.sum(axis=0)
+        s2 += (x * x).sum(axis=0)
+        n_tot += len(x)
+    mu = (s1 / max(n_tot, 1)).astype(np.float32)
+    var = np.maximum(s2 / max(n_tot, 1) - mu.astype(np.float64) ** 2, 0.0)
+    sd = np.sqrt(var).astype(np.float32)
     sd[sd < 1e-5] = 1.0
     return mu, sd
 
 
 def _to_tensors(g: dict, mu: np.ndarray, sd: np.ndarray, device: torch.device):
-    x = torch.from_numpy((g['x'] - mu) / sd).to(device)
-    ei = torch.from_numpy(g['edge_index']).to(device)
-    ea = torch.from_numpy(g['edge_attr']).to(device)
-    ci = torch.from_numpy(g['cur_idx']).to(device)
-    vr = torch.from_numpy(g['valid_roles']).to(device)
-    y = torch.from_numpy(g['y']).to(device) if 'y' in g else None
+    x = torch.from_numpy((np.asarray(g['x'], dtype=np.float32) - mu) / sd).to(device)
+    ei = torch.from_numpy(np.asarray(g['edge_index'], dtype=np.int64)).to(device)
+    ea = torch.from_numpy(np.asarray(g['edge_attr'], dtype=np.float32)).to(device)
+    ci = torch.from_numpy(np.asarray(g['cur_idx'], dtype=np.int64)).to(device)
+    vr = torch.from_numpy(np.asarray(g['valid_roles'])).to(device)
+    y = torch.from_numpy(np.asarray(g['y'], dtype=np.int64)).to(device) if 'y' in g else None
     return x, ei, ea, ci, vr, y
 
 
@@ -266,43 +286,59 @@ def _fit_one(train_graphs: list[dict], val_graphs: list[dict] | None, *, epochs:
     opt = torch.optim.AdamW(model.parameters(), lr=lr_rate, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1))
 
-    # Pre-convert tensors once for fast CPU epochs
-    tr_data = [_to_tensors(g, mu, sd, device) for g in train_graphs]
     rng = np.random.default_rng(seed)
-
-    # Batch graphs together (concatenated disjoint graphs = 16 units per step -> very fast on CPU!)
     batch_size = 16
+    use_bf16 = device.type == 'cuda' and torch.cuda.is_bf16_supported()
+    # Keep compact arrays in CPU RAM and convert/transfer only 16 graphs per step (< 1.2 GB VRAM/RAM)
     for ep in range(epochs):
         model.train()
-        order = rng.permutation(len(tr_data))
+        order = rng.permutation(len(train_graphs))
         for s0 in range(0, len(order), batch_size):
             idxs = order[s0:s0 + batch_size]
-            xs, eis, eas, cis, vrs, ys = [], [], [], [], [], []
+            xs, eis, eas, cis, vrs, ys, cavs = [], [], [], [], [], [], []
             offset = 0
             for idx in idxs:
-                x, ei, ea, ci, vr, y = tr_data[idx]
-                xs.append(x)
-                eis.append(ei + offset)
-                eas.append(ea)
-                cis.append(ci)
-                vrs.append(vr.unsqueeze(0).expand(x.shape[0], -1))
-                ys.append(y)
-                offset += x.shape[0]
-            bx = torch.cat(xs, dim=0)
-            bei = torch.cat(eis, dim=1)
-            bea = torch.cat(eas, dim=0)
-            bci = torch.cat(cis, dim=0)
-            bvr = torch.cat(vrs, dim=0)
-            by = torch.cat(ys, dim=0)
-            logits = model(bx, bei, bea, bci, bvr)
-            loss_per = F.cross_entropy(logits, by, reduction='none')
+                g = train_graphs[idx]
+                nx = g['x'].shape[0]
+                xs.append((np.asarray(g['x'], dtype=np.float32) - mu) / sd)
+                eis.append(np.asarray(g['edge_index'], dtype=np.int64) + offset)
+                eas.append(np.asarray(g['edge_attr'], dtype=np.float32))
+                cis.append(np.asarray(g['cur_idx'], dtype=np.int64))
+                vr = np.asarray(g['valid_roles'])
+                vrs.append(np.broadcast_to(vr[None, :], (nx, len(vr))))
+                ys.append(np.asarray(g['y'], dtype=np.int64))
+                cav = g.get('cavity')
+                cavs.append(np.asarray(cav, dtype=bool) if cav is not None else np.zeros(nx, dtype=bool))
+                offset += nx
+            bx = torch.from_numpy(np.concatenate(xs, axis=0)).to(device, non_blocking=True)
+            bei = torch.from_numpy(np.concatenate(eis, axis=1)).to(device, non_blocking=True)
+            bea = torch.from_numpy(np.concatenate(eas, axis=0)).to(device, non_blocking=True)
+            bci = torch.from_numpy(np.concatenate(cis, axis=0)).to(device, non_blocking=True)
+            bvr = torch.from_numpy(np.concatenate(vrs, axis=0)).to(device, non_blocking=True)
+            by = torch.from_numpy(np.concatenate(ys, axis=0)).to(device, non_blocking=True)
+            bcav = torch.from_numpy(np.concatenate(cavs, axis=0)).to(device, non_blocking=True)
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=use_bf16):
+                logits = model(bx, bei, bea, bci, bvr)
+                logits_f = logits.float()
+                loss_per = F.cross_entropy(logits_f, by, reduction='none')
+                # Inside covered under-skirt / crotch cavities, garment-vs-skin (`base` vs non-`base`)
+                # is >98% consistent while primary-vs-secondary is an arbitrary user judgment call.
+                # Keep full gradient pushing non-base vs base, while downweighting inter-garment CE 4x.
+                cav_garment = bcav & (by != 0)
+                if cav_garment.any():
+                    log_p_c = F.log_softmax(logits_f[cav_garment], dim=-1)
+                    loss_nonbase = -torch.logsumexp(log_p_c[:, 1:], dim=-1)
+                    loss_per = loss_per.clone()
+                    loss_per[cav_garment] = 0.25 * loss_per[cav_garment] + 0.75 * loss_nonbase
             w = torch.where(by != bci, torch.tensor(change_weight, device=device), torch.tensor(1.0, device=device))
             loss = (loss_per * w).sum() / w.sum()
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
         sched.step()
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
     return model, mu, sd
 
 
@@ -524,8 +560,7 @@ def predict_lod(lod: C.Lod, lab: np.ndarray | None = None, module: str | None = 
     """Fast CPU/GPU inference on one LOD. Returns probabilities, per-face suspicion `1 - P(current)`,
     and high-confidence `auto_edits {face: role}`."""
     if model_path is None:
-        v2 = MODELS_DIR / 'mesh_gnn_v2.pt'
-        model_path = v2 if v2.is_file() else (MODELS_DIR / 'mesh_gnn_v1.pt')
+        model_path = latest_model_path()
     model, ckpt = load_model(model_path)
     device = resolve_device(device_name)
     model = model.to(device)

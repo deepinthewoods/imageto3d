@@ -61,7 +61,7 @@ class LayersManager(reduce_manager.ReduceManager):
     transport_class = LayersTransport
     rb = lb
     code = layers_code
-    worker_files = (reduce_manager.WORKER, HERE / 'remote' / 'layers_worker.py')
+    worker_files = (reduce_manager.GDRIVE_IO, reduce_manager.WORKER, HERE / 'remote' / 'layers_worker.py')
     STATUS, EVENTS, STATE_FILE, LOCK_FILE = lb.STATUS, 'colab_layers_events.log', 'colab_layers_manager_state.json', 'colab_layers_manager.lock'
     STOP_FILE = 'colab_layers_manager.stop'
     default_prefix, remote_base, tag, label = 'l3dc-', '/content/l3d', 'L3DC', 'layers'
@@ -120,13 +120,19 @@ class LayersManager(reduce_manager.ReduceManager):
     def wanted(self, setting):
         return setting != 'local'
 
-    def worker_config(self, name):
+    def gate(self):
+        return cm().gate(self.root)
+
+    def worker_config(self, name, drive_creds=None):
         config, transport = self.config, self.transport
-        return {'vm': name, 'base': self.remote_base, 'queue': transport.path('queue'), 'workers': transport.path('workers'),
-                'cache': f'{transport.remote}/cache', 'slots': config.get('worker_slots', 'auto'),
-                'slot_cpus': config.get('slot_cpus', 1), 'slot_ram_gb': config.get('slot_ram_gb', 4), 'max_slots': config.get('max_slots', 8),
-                'heartbeat_s': config.get('heartbeat_s', 30), 'poll_s': config.get('poll_s', 10),
-                'job_timeout_s': config.get('job_timeout_s', 2400), 'pip': config.get('pip') or [], 'apt': config.get('apt') or []}
+        out = {'vm': name, 'base': self.remote_base, 'queue': transport.path('queue'), 'workers': transport.path('workers'),
+               'cache': f'{transport.remote}/cache', 'slots': config.get('worker_slots', 'auto'),
+               'slot_cpus': config.get('slot_cpus', 1), 'slot_ram_gb': config.get('slot_ram_gb', 4), 'max_slots': config.get('max_slots', 8),
+               'heartbeat_s': config.get('heartbeat_s', 30), 'poll_s': config.get('poll_s', 10),
+               'job_timeout_s': config.get('job_timeout_s', 2400), 'pip': config.get('pip') or [], 'apt': config.get('apt') or []}
+        if drive_creds:
+            out['drive_creds'] = f'{self.remote_base}/drive_creds.json'
+        return out
 
     # ------------------------------------------------------------------ jobs
     def entries(self):

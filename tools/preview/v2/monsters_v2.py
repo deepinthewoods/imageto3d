@@ -75,7 +75,7 @@ CONCEPT_ACTIONS = {'concepts': ['provisional', 'approve', 'reject'], 'provisiona
 CONCEPT_VERBS = {'provisional': ('concepts', 'archive'), 'approve': ('concepts', 'provisional', 'archive'),
                  'reject': ('concepts', 'provisional'), 'archive': ('concepts', 'provisional'), 'unarchive': ('archive',),
                  'unapprove': ('provisional', 'approved'), 'restore': ('trash',)}
-MONSTER_VERBS = ('convert', 'views', 'approve', 'unapprove', 'reconvert', 'view_retry', 'view_repair', 'import')
+MONSTER_VERBS = ('convert', 'views', 'approve', 'unapprove', 'reconvert', 'view_retry', 'view_repair', 'view_regenerate', 'import')
 ALLOWED = frozenset({('mconcept', v) for v in CONCEPT_VERBS} | {('monster', v) for v in MONSTER_VERBS})
 PROMPT_FIELDS = ('design', 'notes', 'colour_variant', 'job', 'date', 'attempts', 'size', 'mode', 'prompt')   # item.prompt (the dialog)
 INTENT_FIELDS = ('adjective', 'direction', 'local_description', 'user_guidance', 'set')                     # prompt json -> item.intent
@@ -2418,6 +2418,58 @@ def view_retry(root: Path, item_id: str, view: object) -> dict:
     return {'ok': True, 'name': name, 'state': 'pending', 'attempts_before': before, 'moved_aside': aside, 'problem': problem, 'undo': None}
 
 
+def view_regenerate(root: Path, item_id: str, view: object) -> dict:
+    """Verb `view_regenerate` (args.view): the USER wants an existing extra view (left / back / right) drawn again.
+    The current PNG and its provenance record are renamed aside (`<file>.regenerated-<stamp>`, never deleted) and the
+    view task goes back to `pending` (attempts 0) — or is written if none existed yet. Refused for `front` (the picked
+    concept), while the view is frozen for conversion, while a task is already queued/running, or when no file exists."""
+    mroot, monster, variant, vdir, _mdir = _variant_paths(root, item_id)
+    if view not in EXTRA_VIEWS:
+        raise ValueError(f'view must be one of {list(EXTRA_VIEWS)}')
+    if not (vdir / 'front.png').is_file():
+        raise not_found(f'{monster}/{variant} has no front view')
+    with monster_lock(root, monster):
+        vj = read_views_json(vdir)
+        if vj is None:
+            raise ValueError(f'{monster}/{variant} has no {VIEWS_JSON} (a legacy variant has no view tasks)')
+        frozen = vj.get('frozen')
+        if isinstance(frozen, dict) and view_file(view) in (frozen.get('files') or []):
+            raise Frozen(f'{view}.png is frozen for conversion; Reconvert is in the 3D tab')
+        name = view_task_name(monster, variant, view)
+        st = view_task_state(root, name, (monster, variant))
+        if st['foreign']:
+            raise guard.Conflict(f'{name}.json belongs to another monster / variant')
+        if st['exists'] and st['state'] not in TERMINAL_VIEW_STATES:
+            raise ValueError(f'{name} is {st["state"]}; wait for it to finish before regenerating')
+        if not (vdir / view_file(view)).is_file():
+            raise ValueError(f'{view}.png does not exist yet; use Retry to draw a missing view')
+        aside = []
+        ts = stamp()
+        for fname in (view_file(view), monster_prompts.record_name(view)):
+            path = vdir / fname
+            if path.exists():
+                dst = vdir / f'{fname}.regenerated-{ts}'
+                contained(mroot, path, dst)
+                os.rename(path, dst)
+                aside.append(dst.name)
+        planned = list(vj.get('planned') or [])
+        if view not in planned:
+            vj['planned'] = [v for v in EXTRA_VIEWS if v in planned or v == view]
+            write_views_json(vdir, vj)
+        if not st['exists']:
+            written = queue_view_tasks(root, mroot, monster, variant, (view,))
+            return {'ok': True, 'name': name, 'state': 'pending', 'written': bool(written), 'moved_aside': aside, 'undo': None}
+        _ensure_pick_gen(vdir)
+        path = batch_dir(root) / 'status' / f'{name}.json'
+        status = read_obj(path)
+        before = status.get('attempts')
+        status.update(state='pending', attempts=0)
+        status.pop('error', None)
+        status.pop('reason', None)
+        guard.write_atomic(path, dump(status))
+    return {'ok': True, 'name': name, 'state': 'pending', 'attempts_before': before, 'moved_aside': aside, 'undo': None}
+
+
 def _task_prompt(root: Path, name: str, st: dict) -> tuple[str | None, str | None]:
     """(prompt text, where it came from) of a view task: the descriptor's `prompt`, else the last job's `.codex_jobs/<job>/prompt.md`."""
     desc = read_obj(batch_dir(root) / 'tasks' / f'{name}.json')
@@ -2603,6 +2655,8 @@ def variant_action(root: Path, verb: str, item_id: str, args: dict) -> dict:
         return view_retry(root, item_id, args.get('view'))
     if verb == 'view_repair':
         return view_repair(root, item_id, args.get('view'))
+    if verb == 'view_regenerate':
+        return view_regenerate(root, item_id, args.get('view'))
     if verb == 'approve':
         result = write_choice(root, item_id, True, args.get('lod'), args.get('glb_sha256'), args.get('approval_rev'))
         # the Undo names the approval it reverses (blocker 5): it never clears a later one
@@ -3044,6 +3098,50 @@ def view_task_info(root: Path, st: dict | None) -> dict | None:
             'job': st['job'], 'started': st['started']}
 
 
+def variant_raw(root: Path, monster: str, variant: str) -> dict | None:
+    """One raw card for a single `(monster, variant)` (exact match to `variant_raws`, without scanning every other monster)."""
+    mroot = mroot_of(root)
+    if monster not in pipeline_monsters(mroot):
+        return None
+    folder = mroot / 'pipeline' / monster
+    item_id = f'monster:{monster}/{variant}'
+    raw = None
+    if variant in (set(_dirs(folder / 'views')) | set(_dirs(folder / 'models'))):
+        try:
+            card = monsters._card(mroot, monster, variant)
+            if card:
+                raw = _verify_raw(mroot, card)
+        except Exception as exc:  # noqa: BLE001
+            raw = {'id': item_id, 'kind': 'monster', 'name': f'{monster} {variant}', 'monster': monster, 'variant': variant,
+                   'lods': {}, 'image': murl(mroot, views_dir(mroot, monster, variant) / 'front.png'),
+                   'stage_hint': '3d' if (folder / 'models' / variant / 'reduced').is_dir() else 'approved',
+                   'damaged': f'{type(exc).__name__}: {exc}'}
+    if raw is None:
+        try:
+            sources = import_sources(mroot, monster)
+            manual = manual_picks(mroot, monster)
+        except Exception:  # noqa: BLE001
+            return None
+        if variant in sources:
+            source = sources[variant]
+            raw = {'id': item_id, 'kind': 'monster', 'name': f'{monster} {variant}', 'monster': monster,
+                   'variant': variant, 'status': 'picked', 'image': murl(mroot, source['files']['front.png']), 'lods': {}, 'lod': None,
+                   'approved': False, 'importable': True, 'import_how': source['how'], 'roles': [], 'record': {}}
+        elif variant in manual:
+            info = manual[variant]
+            raw = {'id': item_id, 'kind': 'monster', 'name': f'{monster} {variant}', 'monster': monster,
+                   'variant': variant, 'status': 'picked', 'image': murl(mroot, mroot / info['source']), 'lods': {}, 'lod': None,
+                   'approved': False, 'manual': info, 'roles': [], 'record': {}}
+    if raw is None:
+        return None
+    if not raw.get('damaged'):
+        problem = journal_problem(root, monster)
+        blocked = journal_blocks(root, monster, variant, problem) if problem else None
+        if blocked:
+            raw = raw | {'damaged': f'Unreadable: {blocked}', 'stage_hint': monster_stage(raw)}
+    return raw
+
+
 def variant_item(root: Path, item_id: str) -> dict:
     """The item of a monster variant, whatever its stage (web/monster_views.js, web/monster3d.js): the raw card plus views [{name, file,
     exists, valid, problem, url, enabled, planned, task, retry, repair}] (always front, left, back, right), views_rev, phase (legacy | generating |
@@ -3051,7 +3149,7 @@ def variant_item(root: Path, item_id: str) -> dict:
     reduce (reduce_status), library_hint / library and the pick record. A damaged variant is a read-only item with `damaged` (F16)."""
     mroot = mroot_of(root)
     monster, variant = parse_monster_id(item_id)
-    raw = next((r for r in variant_raws(root) if r['id'] == item_id), None)
+    raw = variant_raw(root, monster, variant)
     if raw is None:
         raise not_found(f'Unknown monster {item_id}')
     tasks = _tasks_by_variant(root)
@@ -3076,6 +3174,8 @@ def _variant_item(root: Path, mroot: Path, monster: str, variant: str, raw: dict
     states = view_states(root, mroot, monster, variant)
     planned = planned_views(vj)
     importing = bool(raw.get('importable'))
+    frozen_raw = (vj or {}).get('frozen')
+    frozen_files = set(frozen_raw.get('files') or []) if isinstance(frozen_raw, dict) else set()
     views = []
     for name in VIEW_ORDER:
         path = vdir / view_file(name)
@@ -3086,13 +3186,25 @@ def _variant_item(root: Path, mroot: Path, monster: str, variant: str, raw: dict
         url = murl(mroot, path) or (raw.get('image') if importing and name == 'front' else None)
         # a valid image with a missing / invalid provenance record is REPAIRED (verb view_repair), never drawn again (finding 15)
         repairable = name != 'front' and not importing and vj is not None and settled and view_repairable(vdir, name)
+        regen_ok = False
+        regen_blocked = None
+        if name != 'front' and not importing and vj is not None and path.is_file():
+            if view_file(name) in frozen_files:
+                regen_blocked = 'views are frozen for conversion'
+            elif st and st.get('foreign'):
+                regen_blocked = 'view task belongs to another variant'
+            elif not settled:
+                regen_blocked = 'this view is already queued or running'
+            else:
+                regen_ok = True
         views.append({'name': name, 'file': view_file(name), 'exists': path.is_file(), 'valid': path.is_file() and problem is None,
                       'problem': problem, 'url': url, 'enabled': ticks.get(name, False), 'planned': name in planned,
                       'task': view_task_info(root, st), 'repair': 'provenance' if repairable else None,
+                      'regenerate': regen_ok, 'regenerate_blocked': regen_blocked,
                       'retry': name != 'front' and not importing and vj is not None and settled and not repairable and
                                (problem is not None or not path.is_file()) and (name in planned or bool(st and st['exists'])) and
                                (unwritten or task_terminal(st) or problem is not None)})
-    frozen = (vj or {}).get('frozen')
+    frozen = frozen_raw
     frozen = frozen | {'names': [str(f)[:-4] for f in frozen.get('files') or []]} if isinstance(frozen, dict) else None
     chosen = [n for n in VIEW_ORDER if ticks.get(n)]
     rec = read_variant_names(mroot, monster)['variants'].get(variant)

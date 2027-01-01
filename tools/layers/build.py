@@ -148,13 +148,14 @@ MODULE_KINDS = ('outfit', 'body_armor', 'right_gauntlet_boot')
 LEG_SLOTS = ('lower_leg.l', 'lower_leg.r')
 FOOT_SLOTS = ('foot.l', 'foot.r')
 ABOVE_KNEE, ABOVE_ANKLE = 'outfit_above_knee', 'outfit_above_ankle'   # the outfit above each shoe join (layers.ABOVE)
-CONTRACT = 4                                                        # what a build written now holds (see CONTRACT in the module doc)
-CONTRACTS = (1, 2, 3, 4)
+CONTRACT = 5                                                        # what a build written now holds (see CONTRACT in the module doc)
+CONTRACTS = (1, 2, 3, 4, 5)
 SLOT_MIN = {'outfit': ('outfit',), 'body_armor': ('torso',), 'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r'),
             'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r')}
 HANDFIT_SLOTS = ('lower_arm_handfit.r', 'lower_arm_handfit.l')       # a gauntlet module's optional hand-fitted gloves (layers.HANDFIT, geodiv.fit_glove_hand)
 FOOTFIT_SLOTS = ('lower_leg_footfit.r', 'lower_leg_footfit.l')       # ... and foot-fitted boots, only where the race has legs (layers.FOOTFIT, geodiv.fit_boot_foot)
 HAND_SLOTS = ('hand.l', 'hand.r')                                    # the bare game hands (contract 3: the outfit hand joins' Game hands at the wrist)
+SHIN_SLOTS = ('shin.l', 'shin.r')                                    # the bare game shins, no foot (contract 5: toggleable bare shins under donor knee shoes)
 ARM_END_SLOTS = ('forearm_gen.r', 'forearm_gen.l', 'hand_gen.r', 'hand_gen.l')   # an outfit's generated arm ends (layers.ARM_END_SLOTS, contract 3), each on its own
 ARM_END_FROM_RIGHT = ('forearm_gen_fromr.l', 'hand_gen_fromr.l')    # the arm ends of the other side (layers.ARM_END_MIRRORED, contract 4): the right arm's reflected
 ARM_END_FROM_LEFT = ('forearm_gen_froml.r', 'hand_gen_froml.r')     # onto the left, the left arm's onto the right; each on its own
@@ -162,9 +163,9 @@ ARM_END_MIRROR_SLOTS = ARM_END_FROM_RIGHT + ARM_END_FROM_LEFT
 ARM_END_LIMBS = ('forearm_gen', 'hand_gen', 'forearm_gen_fromr', 'hand_gen_fromr', 'forearm_gen_froml', 'hand_gen_froml')   # (no left / right pair rule: a long sleeve can leave one forearm with nothing of its own)
 SLOT_ALLOWED = {'outfit': ('outfit', ABOVE_KNEE, ABOVE_ANKLE), 'body_armor': ('torso',),
                 'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r') + LEG_SLOTS + HANDFIT_SLOTS + FOOTFIT_SLOTS,
-                'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r') + LEG_SLOTS + FOOT_SLOTS + HAND_SLOTS}
+                'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r') + LEG_SLOTS + FOOT_SLOTS + HAND_SLOTS + SHIN_SLOTS}
 SLOT_PROTOTYPE = {'outfit': ('outfit',), 'right_gauntlet_boot': ('lower_arm.l', 'lower_arm.r') + LEG_SLOTS, 'bare': ('head', 'torso', 'lower_arm.l', 'lower_arm.r') + LEG_SLOTS}   # what the prototype built (parity)
-SLOT_LABEL = {'outfit': 'outfit', 'torso': 'armour', 'lower_arm': 'glove', 'lower_leg': 'boot', 'head': 'head', 'foot': 'shoe',
+SLOT_LABEL = {'outfit': 'outfit', 'torso': 'armour', 'lower_arm': 'glove', 'lower_leg': 'boot', 'head': 'head', 'foot': 'shoe', 'shin': 'shin',
               'lower_arm_handfit': 'glove (hand fitted)', 'lower_leg_footfit': 'boot (foot fitted)', ABOVE_KNEE: 'outfit above the knee', ABOVE_ANKLE: 'outfit above the ankle',
               'hand': 'hand', 'forearm_gen': 'outfit forearm', 'hand_gen': 'outfit hand',
               'forearm_gen_fromr': 'outfit forearm (from the right)', 'hand_gen_fromr': 'outfit hand (from the right)',
@@ -587,7 +588,8 @@ def _body_sides(race):
     used = set(part)
     sides = tuple(tuple(s for s in 'lr' if any(i in used for i, n in enumerate(names) if n in parts[s])) for parts in (LEG_PARTS, FOOT_PARTS))
     has = lambda want: any(i in used for i, n in enumerate(names) if n == want)   # noqa: E731
-    sides += (tuple(s for s in 'lr' if has(f'hand.{s}')), tuple(s for s in 'lr' if all(has(want) for want in ARM_PARTS[s])))
+    sides += (tuple(s for s in 'lr' if has(f'hand.{s}')), tuple(s for s in 'lr' if all(has(want) for want in ARM_PARTS[s])),
+              tuple(s for s in 'lr' if has(f'leg_stretch.{s}')))
     _LEGS[key] = sides
     return sides
 
@@ -624,11 +626,12 @@ def required_slots(kind, race, contract=CONTRACT):
         raise ValueError(f'unknown contract {contract!r}')
     if kind == 'body_armor' or (kind == 'outfit' and contract == 1):
         return list(SLOT_MIN[kind])
-    legs, feet, hands, _arms = _body_sides(_race_checked(race))
+    legs, feet, hands, _arms, shins = _body_sides(_race_checked(race))
     if kind == 'outfit':
         return list(SLOT_MIN[kind]) + ([ABOVE_KNEE] if legs else []) + ([ABOVE_ANKLE] if feet else [])
     return list(SLOT_MIN[kind]) + [f'lower_leg.{s}' for s in legs] + ([f'foot.{s}' for s in feet] if kind == 'bare' and contract >= 2 else []) + \
-        ([f'hand.{s}' for s in hands] if kind == 'bare' and contract >= 3 else [])
+        ([f'hand.{s}' for s in hands] if kind == 'bare' and contract >= 3 else []) + \
+        ([f'shin.{s}' for s in shins] if kind == 'bare' and contract >= 5 else [])
 
 
 def optional_slots(kind, race, contract=CONTRACT):
@@ -645,7 +648,7 @@ def optional_slots(kind, race, contract=CONTRACT):
         return list(HANDFIT_SLOTS) + (list(FOOTFIT_SLOTS) if 'l' in legs and 'r' in legs else [])
     if kind != 'outfit':
         return []
-    legs, feet, _hands, arms = _body_sides(_race_checked(race))
+    legs, feet, _hands, arms, _shins = _body_sides(_race_checked(race))
     return [f'lower_leg.{s}' for s in legs] + [f'foot.{s}' for s in feet] + (list(ARM_END_SLOTS) if contract >= 3 and len(arms) == 2 else []) +         (list(ARM_END_MIRROR_SLOTS) if contract >= 4 and len(arms) == 2 else [])
 
 
@@ -1015,7 +1018,7 @@ def _record(res, build_id, job, seconds, gpu_used, folder):
     # 'boot_top' with their stats (the presence of a slot is what the app reads as "this slot has the slider"; a boot's entry carries the
     # `inside` curve of its Boot tops auto value), and why a slot that should have one has none
     # ('knee_cop': the Knee size morph of a knee-cop plate set's torso, the same record)
-    for name in ('glove_size', 'boot_top', 'knee_cop'):
+    for name in ('glove_size', 'hand_shape', 'boot_top', 'boot_top_fit', 'knee_cop', 'shoe_fit', 'shoe_height', 'toe_point', 'sole_level', 'shoe_pitch'):
         made = {k: st[name] for k, st in sorted(res['slots'].items()) if isinstance(st.get(name), dict) and st[name].get('status') == 'ok'}
         if made:
             metrics[name] = made
@@ -1421,8 +1424,6 @@ def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_s
         return _fail_early(out_root, mp_, lod, f'mirror is for outfit modules only, not {kind!r}', tag)
     if arm_align and kind != 'outfit':
         return _fail_early(out_root, mp_, lod, f'arm_align is for outfit modules only, not {kind!r}', tag, write=False)
-    if arm_align and mirror:
-        return _fail_early(out_root, mp_, lod, 'arm_align is for unmirrored units only (a mirrored unit has its Mirror hand join)', tag, write=False)
     if (stitch or stitch_pack) and kind not in STITCH_KINDS:
         return _fail_early(out_root, mp_, lod, f'stitch is for modules with limb pieces only ({", ".join(STITCH_KINDS)}), not {kind!r}', tag, write=False)
     missing = [str(module_dir / x) for x in (f'reduced/lod_error_{lod}.glb', 'reduced/manifest.json', 'fit/align.json') if not (module_dir / x).is_file()]
@@ -1442,12 +1443,8 @@ def build_module(module_dir, lod, out_root=None, gpu=True, force=False, expect_s
                 return False
         if not source_ok():
             return _fail_early(out_root, mp_, lod, SOURCE_CHANGED, tag, write=False)
-    fp_fn = (lambda: fingerprint_module(module_dir, lod, mirror)) if mirror else (lambda: fingerprint_module(module_dir, lod))   # (no choice: the call it was)
-    if arm_align:
-        fp_fn = lambda: fingerprint_module(module_dir, lod, arm_align=arm_align)   # noqa: E731
-    if stitch:                                                        # (weld: the calls above, as they were)
-        fp_kw = ({'mirror': mirror} if mirror else {}) | ({'arm_align': arm_align} if arm_align else {})
-        fp_fn = lambda: fingerprint_module(module_dir, lod, **fp_kw, stitch=stitch)   # noqa: E731
+    fp_kw = ({'mirror': mirror} if mirror else {}) | ({'arm_align': arm_align} if arm_align else {}) | ({'stitch': stitch} if stitch else {})
+    fp_fn = (lambda: fingerprint_module(module_dir, lod, **fp_kw)) if fp_kw else (lambda: fingerprint_module(module_dir, lod))   # (no choice: the call it was)
     if stitch_pack:                                                   # the pack: the unit's normal fingerprint + 'stitch-pack'
         unit_fp = fp_fn
         fp_fn = lambda: stitch_pack_fingerprint(unit_fp())   # noqa: E731

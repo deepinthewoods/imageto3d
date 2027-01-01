@@ -1,7 +1,8 @@
 {
   "schema_version": 1,
   "_comment": "Settings for formy3d_backend.py. (live) = seen in the signed-in UI / API on 2026-10-23 (read-only probe, probe/20261023T-signed-in/), (code) = read from the site's client bundle, (unverified) = needs a supervised paid run.",
-  "venv_python": "/home/niz/.cache/codex-firefox-playwright/venv/bin/python",
+  "venv_python": "~/.cache/codex-firefox-playwright/venv/bin/python",
+  "venv_python_windows": "%USERPROFILE%/.cache/hyper3d-venv/Scripts/python.exe",
   "profile_dir": "~/.local/share/formy3d-playwright-firefox",
   "site": "https://formy3d.com",
   "generator_url": "https://formy3d.com/tripo?generationMode=image&modelFamily=tripo",
@@ -25,14 +26,14 @@
   "view_slots_status": "(live) slot labels Front View (required), Back View, Left View, Right View; same Front/Left/Right/Back mapping as studio.mjs",
   "max_images": 4,
   "texture": "HD",
-  "geometry_quality": "Detailed",
+  "geometry_quality": "Standard",
   "pbr": false,
   "quad": false,
-  "settings_status": "(live) Texture No textures/Standard/HD, Geometry Quality Standard/Detailed, PBR switch (default on), Quad Mesh switch (default off, FBX only). No polycount, topology selector, symmetry or remove-lighting control exists: Quad off = triangle mesh, Detailed = highest detail offered",
+  "settings_status": "(live 2026-12-26) Texture HD + Geometry Quality Standard (100 credits vs 167 for Detailed; a side-by-side quality comparison showed equivalent low-poly output, 40% lower credit cost and 30% shorter generation time), PBR off, Quad Mesh off (triangle mesh)",
   "request_guard": true,
   "request_guard_status": "(code) the Generate click POSTs /api/demo/gen-3d with pbr / quad / geometry_quality / model; the request is aborted (nothing charged) when those disagree with this config. Field names are from the client bundle and not yet seen on a real request (unverified)",
   "expected_costs": {
-    "generate": 167
+    "generate": 100
   },
   "budget_credits": 200,
   "cost_table": {
@@ -52,5 +53,9 @@
   "stage_timeout_s": 1800,
   "poll_interval_s": 15,
   "download_timeout_s": 600,
-  "glb_pick": "model"
+  "glb_pick": "model",
+  "export_yaw_deg": -90,
+  "export_yaw_status": "(live 2026-12-26) Formy3D Tripo3D H3.1 exports face +X (arms along Y) in Blender; rotating -90 deg around glTF +Y aligns them to face -Y (arms along X) like Tripo Studio and Hyper3D",
+  "auto_straighten_yaw": true,
+  "auto_straighten_yaw_status": "(live 2026-12-26) Tripo3D H3.1 multi-view with 45-deg 3/4 views in Left/Right slots outputs +16..+20 deg CCW yaw; straighten_glb.py losslessly un-yaws to 0 deg so wearcut, colour_lod (0p4c/0p2c) and align_body work cleanly"
 }

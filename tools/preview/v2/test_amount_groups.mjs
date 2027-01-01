@@ -1,6 +1,6 @@
 // node tools/preview/v2/test_amount_groups.mjs : the Amount groups of the Aligned modal (tools/preview/web/amount_groups.js).
 import assert from 'node:assert/strict';
-import { approvedBefore, approvedOf, groupOfSlot, groupRows, legacyServer, limbGroup, savedOf, LIMB_MORPH_GROUP, MORPH_GAIN, MORPH_GROUPS, NO_AUTO, TITLES, morphWeight } from '../web/amount_groups.js';
+import { approvedBefore, approvedOf, groupMax, groupMin, groupOfSlot, groupRows, legacyServer, limbGroup, savedOf, LIMB_MORPH_GROUP, MORPH_GAIN, MORPH_GROUPS, NO_AUTO, SIGNED_GROUPS, TITLES, morphWeight } from '../web/amount_groups.js';
 
 const ids = rows => rows.map(([g]) => g);
 let n = 0;
@@ -32,10 +32,13 @@ test('an old server keeps its one limbs group', () => {
   assert.equal(limbGroup(['body', 'gloves', 'boots'], 'lower_arm'), 'gloves');
   assert.equal(limbGroup(null, 'lower_leg'), 'boots');
 });
-test('outfit rows: Boot tops only when the server lists it', () => {
+test('outfit rows: shoe morph sliders and Boot tops only when the server lists them', () => {
   assert.deepEqual(groupRows('outfit', { shoes: false, groups: ['outfit', 'shoes'] }), [['outfit', 'Amount']]);
   assert.deepEqual(ids(groupRows('outfit', { shoes: true, groups: ['outfit', 'shoes'] })), ['outfit', 'shoes']);
-  assert.deepEqual(ids(groupRows('outfit', { shoes: true, groups: ['outfit', 'shoes', 'shoulders', 'boot_tops'] })), ['outfit', 'shoulders', 'shoes', 'boot_tops']);
+  assert.deepEqual(ids(groupRows('outfit', { shoes: true, groups: ['outfit', 'shoes', 'shoulders', 'boot_tops', 'boot_top_fit', 'shoe_fit', 'shoe_height', 'toe_point', 'sole_level', 'shoe_pitch'] })),
+    ['outfit', 'shoulders', 'shoes', 'shoe_fit', 'shoe_height', 'toe_point', 'sole_level', 'shoe_pitch', 'boot_tops', 'boot_top_fit']);
+  assert.deepEqual(ids(groupRows('armour', { groups: ['body', 'gloves', 'boots', 'shoe_fit', 'shoe_height', 'toe_point', 'sole_level', 'shoe_pitch', 'boot_tops', 'boot_top_fit'] })),
+    ['body', 'gloves', 'boots', 'shoe_fit', 'shoe_height', 'toe_point', 'sole_level', 'shoe_pitch', 'boot_tops', 'boot_top_fit']);
 });
 test('slots', () => {
   assert.equal(groupOfSlot('lower_arm.r'), 'gloves');
@@ -45,8 +48,11 @@ test('slots', () => {
   assert.equal(groupOfSlot('torso'), 'body');
   assert.equal(groupOfSlot('lower_leg.r', 'outfit'), 'shoes');
   assert.deepEqual(LIMB_MORPH_GROUP, { lower_arm: 'glove_size', lower_leg: 'boot_tops' });
-  assert.deepEqual(MORPH_GROUPS, { glove_size: 'glove_size', boot_tops: 'boot_top', knee_size: 'knee_cop' });
-  assert.deepEqual(NO_AUTO, ['glove_size', 'knee_size']);
+  assert.deepEqual(MORPH_GROUPS, {
+    glove_size: 'glove_size', hand_shape: 'hand_shape', boot_tops: 'boot_top', boot_top_fit: 'boot_top_fit', knee_size: 'knee_cop',
+    shoe_fit: 'shoe_fit', shoe_height: 'shoe_height', toe_point: 'toe_point', sole_level: 'sole_level', shoe_pitch: 'shoe_pitch',
+  });
+  assert.deepEqual(NO_AUTO, ['knee_size', 'boot_top_fit']);
 });
 test('a saved limbs value counts for gloves and boots until one has its own', () => {
   assert.equal(savedOf({ body: 40, limbs: 25 }, 'gloves'), 25);
@@ -78,13 +84,33 @@ test('an approval older than a group', () => {
   assert.equal(approvedBefore(undefined, 'gloves'), false);
 });
 test('morph weights: Boot tops has twice the range (user 2026-12-06), the other radial sliders keep gain 1', () => {
-  assert.deepEqual(MORPH_GAIN, { glove_size: 1, boot_tops: 2, knee_size: 1 });
+  assert.deepEqual(MORPH_GAIN, { glove_size: 1, hand_shape: 1, boot_tops: 2, boot_top_fit: 2, knee_size: 1, shoe_fit: 1, shoe_height: 1, toe_point: 1, sole_level: 1, shoe_pitch: 1 });
   assert.deepEqual(Object.keys(MORPH_GAIN).sort(), Object.keys(MORPH_GROUPS).sort());
   assert.equal(morphWeight('boot_tops', 0), 0);
   assert.equal(morphWeight('boot_tops', 50), 1);          // the old 100
   assert.equal(morphWeight('boot_tops', 100), 2);
+  assert.equal(morphWeight('boot_top_fit', 0), 0);
+  assert.equal(morphWeight('boot_top_fit', 50), 1);       // cleared at 50%
+  assert.equal(morphWeight('boot_top_fit', 100), 2);
   assert.equal(morphWeight('glove_size', 100), 1);
   assert.equal(morphWeight('knee_size', 60), 0.6);
+  assert.equal(morphWeight('shoe_fit', 80), 0.8);
+  assert.equal(morphWeight('shoe_height', -40), -0.4);
+  assert.equal(morphWeight('toe_point', 70), 0.7);
+  assert.equal(morphWeight('sole_level', -50), -0.5);
+  assert.equal(morphWeight('shoe_pitch', -30), -0.3);
+  assert.deepEqual(SIGNED_GROUPS, ['shoe_height', 'sole_level', 'shoe_pitch']);
+  assert.equal(groupMin('shoe_height'), -100);
+  assert.equal(groupMax('shoe_height'), 100);
+  assert.equal(groupMin('shoe_pitch'), -200);
+  assert.equal(groupMax('shoe_pitch'), 200);
+  assert.equal(groupMin('sole_level'), -100);
+  assert.equal(groupMax('sole_level'), 100);
+  assert.equal(groupMin('toe_point'), 0);
+  assert.equal(groupMax('toe_point'), 100);
+  assert.equal(groupMin('outfit'), 0);
+  assert.equal(groupMax('outfit'), 100);
+  assert.equal(morphWeight('shoe_pitch', 130), 1.3);
   assert.equal(morphWeight('something_else', 40), 0.4);
   assert.match(TITLES.boot_tops, /50 = clear of the thigh.*100 = twice that/);
 });

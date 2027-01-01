@@ -20,6 +20,8 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / 'tools' / 'preview' / 'v2'))
 import apply as ap  # noqa: E402
+import common as C  # noqa: E402
+import geo_prepass as GP  # noqa: E402
 import lips_reference as lr  # noqa: E402
 
 PART = 'foot.l'
@@ -46,8 +48,24 @@ def run(set_id, write=False, app=None, races=None):
         cur = ap.app_edits(sj)
         e = cur['edits']
         faces = dict(e.get('faces') or {})
-        ids = [i for i in range(len(f)) if names[order[i]] == PART and faces.get(str(i), orig[i]) != 'base']
+        cur_lab = np.array([faces.get(str(i), orig[i]) for i in range(len(f))], dtype=object)
+        ids = [i for i in range(len(f)) if names[order[i]] == PART and cur_lab[i] != 'base']
+        skirt_kept = 0
+        if ids:
+            try:
+                lod = C.Lod(red.parent, u['lod'])
+                geo = GP.compute_base_geometry(lod, lab=cur_lab, race=u['race'], compute_back_rays=True)
+                if geo.get('base_aligned'):
+                    kept = [i for i in ids if GP.is_skirt_over_left_foot(i, geo)]
+                    skirt_kept = len(kept)
+                    if kept:
+                        kept_set = set(kept)
+                        ids = [i for i in ids if i not in kept_set]
+            except Exception:
+                pass
         row = {'race': u['race'], 'lod': u['lod'], 'faces': len(ids)}
+        if skirt_kept:
+            row['skirt_over_foot_kept'] = skirt_kept
         if ids and write:
             if cur.get('locked'):
                 row['posted'] = 'skipped: locked'

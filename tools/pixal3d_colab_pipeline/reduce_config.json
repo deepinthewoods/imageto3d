@@ -3,6 +3,15 @@
   "remote_root": "pixal3d_colab/reduce",
   "session_prefix": "r3dc-",
   "runtime": "CPU-HM",
+  "fallback_runtime": "CPU",
+  "extra_runtimes": ["L4"],
+  "runtime_profiles": {
+    "CPU-HM": {"cu_per_hour": 0.26, "expected_slots": 4, "max_instances": 1},
+    "CPU": {"cu_per_hour": 0.08, "expected_slots": 1, "max_instances": 1},
+    "L4": {"cu_per_hour": 2.33, "expected_slots": 6, "max_instances": 1}
+  },
+  "fallback_early_deaths": 2,
+  "fallback_backoff_s": 1800,
   "cu_per_hour": 0.26,
   "max_instances": 4,
   "start_parallel": 3,

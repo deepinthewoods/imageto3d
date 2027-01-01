@@ -195,6 +195,25 @@ class SingleSet(V2Case):
             catalog.STATE_TTL = 0
             catalog.invalidate()
 
+    def test_invalidate_sets_refreshes_only_dirty_sets(self):
+        catalog.STATE_TTL = 60
+        try:
+            catalog.invalidate()
+            derived = catalog.derive_all(self.root)
+            derived['sets']['s_arm'] = dict(derived['sets']['s_arm'], modules=['untouched_cache'])
+            derived['sets']['s_3d'] = dict(derived['sets']['s_3d'], modules=['stale_cache'])
+            catalog.invalidate_sets(self.root, ['s_3d'])
+            self.assertIsNone(catalog._peek('derive', self.root))
+            refreshed = catalog.derive_all(self.root)
+            self.assertEqual(refreshed['sets']['s_3d']['modules'], ['outfit'])
+            self.assertEqual(refreshed['sets']['s_arm']['modules'], ['untouched_cache'])
+            catalog.invalidate()
+            full = catalog.derive_all(self.root)
+            self.assertEqual(full['sets']['s_arm']['modules'], ['body_armor', 'right_gauntlet_boot'])
+        finally:
+            catalog.STATE_TTL = 0
+            catalog.invalidate()
+
     def test_trashed_set(self):
         status, body = self.act('set:s_views', 'trash')
         self.assertEqual(status, 200, body)

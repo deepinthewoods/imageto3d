@@ -61,6 +61,7 @@ HOOKS for the orchestrator / actions (DESIGN_PHASE5.md H.1): `tick`, `plan_start
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -94,6 +95,10 @@ PRIORITY = 4
 MAX_ATTEMPTS = 1
 BUSY_DELAY = 300.0                 # "Hyper3D profile busy" / another driver of the variant: try again after 5 min
 WAIT_DELAY = 60.0                  # the gate closed during the run: look again after 1 min
+LANE_WAIT_DELAY = 10.0             # re-check interval while a variant is queued / running in the Hyper3D multi-tab lane
+LANE_RESPAWN_S = 120.0             # minimum interval between spawning the Hyper3D multi-tab lane process
+_HYPER3D_LANE_MOD = None
+_LAST_LANE_SPAWN = 0.0
 PAID_LOG = 'paid_log.jsonl'
 PAID_ERRORS = 'paid_log_errors.json'
 CREDITS_PER_MODEL = 0.5            # what the confirmations SAY a conversion costs; never substituted for an unobserved amount (F5)
@@ -118,6 +123,36 @@ class ConfirmPaused(guard.Conflict):
 
 
 # ------------------------------------------------------------------------------------------------------------------ queue
+
+def _hyper3d_lane():
+    """Load tools/hyper3d_pipeline/lane_client.py by path (stdlib-only file protocol of the Hyper3D multi-tab lane)."""
+    global _HYPER3D_LANE_MOD
+    if _HYPER3D_LANE_MOD is None:
+        path = HERE.parents[1] / 'hyper3d_pipeline' / 'lane_client.py'
+        spec = importlib.util.spec_from_file_location('monster_hyper3d_lane_client', path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _HYPER3D_LANE_MOD = mod
+    return _HYPER3D_LANE_MOD
+
+
+def _ensure_hyper3d_lane(root: Path, python: str | None = None) -> int | None:
+    """Start tools/hyper3d_pipeline/lane.py detached when requests wait, no lane is alive, and the respawn window elapsed."""
+    global _LAST_LANE_SPAWN
+    lc = _hyper3d_lane()
+    if lc.parallel(root) <= 1 or lc.lane_alive(root) or lc.pending_count(root) <= 0:
+        return None
+    now_m = time.monotonic()
+    if now_m - _LAST_LANE_SPAWN < LANE_RESPAWN_S:
+        return None
+    py = python or hyper3d_python()
+    if not Path(py).is_file():
+        return None
+    lc.clear_stale_stop(root)
+    _LAST_LANE_SPAWN = now_m
+    env = dict(os.environ) | paid_gate.env_for(root)
+    return lc.spawn(py, root, env=env)
+
 
 def queue(root: Path) -> taskqueue.TaskQueue:
     return taskqueue.for_root(Path(root))
@@ -440,6 +475,11 @@ def cancel_task(root: Path, task: dict, detail: str = 'manual') -> bool:
             raise changed(f'the conversion of this choice is {durable} now, not cancelled')   # (not runnable either: it has a disposition)
         last = row_now()                                        # NO runnable row may be left (the queue may have been rebuilt)
         if last is None or last['state'] == 'cancelled':
+            if gen:
+                try:
+                    _hyper3d_lane().cancel(root, mv.models_dir(mv.mroot_of(root), gen[0], gen[1]) / 'hyper3d')
+                except Exception:  # noqa: BLE001
+                    pass
             return True
     take_back()
     raise changed('the conversion task keeps changing')
@@ -642,7 +682,7 @@ def gate(root: Path, args: dict | None = None, idle: float | None = None, idle_k
     pause = modes.public_pause(snap)
     hold = read_hold(root)
     drain = read_drain(root)
-    manual = modes.manual_pause(root, mode_rec, snap, own)  # ALL independent manual pauses in force, as one identity (row 5)
+    manual = modes.manual_pause(root, mode_rec, snap, own, for_monsters=True)  # ALL independent manual pauses in force for monsters (row 5)
     key = manual['pause_id'] if manual else None
     if idle is None and not idle_known:
         idle, _source = modes.idle_seconds()
@@ -703,7 +743,27 @@ def plan_starts(root: Path, now: float | None = None, idle: float | None = None,
         idle, _source = modes.idle_seconds()
         idle_known = True
     rows = q.next_queued(LANE, 100000, now)
-    rows.sort(key=lambda t: (not (t.get('args') or {}).get('run_now'), t.get('priority') or 0, t['id']))
+    lc = _hyper3d_lane()
+    parallel = lc.parallel(root)
+    lane_active = parallel > 1 or lc.lane_alive(root)
+    mroot = mv.mroot_of(root) if lane_active else None
+
+    def _lane_priority(task: dict) -> int:
+        if not lane_active:
+            return 0
+        g_info = _generation_of(task)
+        if not g_info:
+            return 1
+        mdir = mv.models_dir(mroot, g_info[0], g_info[1])
+        odir = mdir / 'hyper3d'
+        if lc.result(odir) is not None or (mv.record_of(mdir) or {}).get('status') == 'exported':
+            return 0
+        return 1
+
+    rows.sort(key=lambda t: (not (t.get('args') or {}).get('run_now'), _lane_priority(t), t.get('priority') or 0, t['id']))
+    need_lane = False
+    pending_now = lc.pending_count(root) if parallel > 1 else 0
+    cap = lc.backlog_cap(parallel) if parallel > 1 else 0
     for task in rows:
         check = task_check(root, task)
         if check['damaged']:
@@ -712,10 +772,16 @@ def plan_starts(root: Path, now: float | None = None, idle: float | None = None,
         if not check['wanted']:
             out['cancel'].append((task, check['why']))
             continue
+        gen = _generation_of(task)
+        odir = (mv.models_dir(mroot, gen[0], gen[1]) / 'hyper3d') if (lane_active and gen) else None
+        if odir is not None and lc.waiting(root, odir):
+            out['waiting'][task['id']] = 'converting in Hyper3D multi-tab lane'
+            if gate(root, task.get('args'), idle, idle_known)['open']:
+                need_lane = True
+            continue
         if out['active'] + len(out['start']) >= LIMIT:
             out['waiting'][task['id']] = 'another monster conversion is running'
             continue
-        gen = _generation_of(task)
         held = tree_hold(root, gen[0], gen[1]) if gen else None
         if held:
             out['waiting'][task['id']] = held
@@ -724,10 +790,20 @@ def plan_starts(root: Path, now: float | None = None, idle: float | None = None,
             out['waiting'][task['id']] = 'the outcome of the last attempt is not recorded yet'
             continue
         g = gate(root, task.get('args'), idle, idle_known)
-        if g['open']:
-            out['start'].append(task)
-        else:
+        if not g['open']:
             out['waiting'][task['id']] = g['reason']
+            continue
+        if parallel > 1 and odir is not None and lc.result(odir) is None and (mv.record_of(odir.parent) or {}).get('status') != 'exported':
+            if pending_now >= cap:
+                out['waiting'][task['id']] = 'Hyper3D multi-tab lane backlog is full'
+                need_lane = True
+                continue
+        out['start'].append(task)
+    if need_lane and parallel > 1 and not lc.lane_alive(root):
+        try:
+            _ensure_hyper3d_lane(root)
+        except Exception:  # noqa: BLE001
+            pass
     return out
 
 
@@ -754,7 +830,9 @@ def finish_outcome(root: Path, task: dict, result: dict) -> dict:
     if status == 'busy':
         return {'outcome': 'requeue', 'error': (last or {}).get('error') or 'Hyper3D profile busy', 'delay': BUSY_DELAY}
     if status == 'waiting':
-        return {'outcome': 'requeue', 'error': (last or {}).get('error') or 'waiting for the gate', 'delay': WAIT_DELAY}
+        raw_delay = (last or {}).get('delay')
+        delay = float(raw_delay) if isinstance(raw_delay, (int, float)) and raw_delay > 0 else WAIT_DELAY
+        return {'outcome': 'requeue', 'error': (last or {}).get('error') or 'waiting for the gate', 'delay': delay}
     if status == 'ok' and result.get('exit') == 0:
         gen = _generation_of(task)
         if gen is None:
@@ -1130,7 +1208,10 @@ def lane_status(root: Path) -> dict:
     """HOOK (GET /api/v2/queue `monsters`): the lane's gate, counts and the paid log summary."""
     q = queue(root)
     totals = {s: n for s in taskqueue.STATES if (n := q.count(s, lanes=[LANE]))}
-    return {'lane': LANE, 'limit': LIMIT, 'gate': {k: v for k, v in gate(root).items() if k not in ('pause', 'hold')}, 'totals': totals,
+    lc = _hyper3d_lane()
+    par = lc.parallel(root)
+    return {'lane': LANE, 'limit': LIMIT, 'hyper3d_parallel': par, 'multi_tab': par > 1,
+            'gate': {k: v for k, v in gate(root).items() if k not in ('pause', 'hold')}, 'totals': totals,
             'paid': paid_summary(root), 'hold': read_hold(root)}
 
 
@@ -2043,7 +2124,7 @@ def _drive(root: Path, mroot: Path, monster: str, variant: str, base: dict, trac
             accounting['error'] = reconcile_paid(root, monster, variant, files, record_path, record)
 
     env = dict(os.environ) | paid_gate.env_for(root, override_pause=bool(run_now or override_pause),
-                                               cmd=gate_command(root, args, idle, idle_known))
+                                               cmd=gate_command(root, args, idle, idle_known), monsters=True)
     frozen = None
     blocked = unsafe('check')
     if blocked:
@@ -2066,6 +2147,21 @@ def _drive(root: Path, mroot: Path, monster: str, variant: str, base: dict, trac
     script = mroot / 'tools' / ('hyper3d_single.py' if len(files) == 1 else 'hyper3d_multiview.py')
     py = python or hyper3d_python()
     snap = snapshot_dir(out_dir, frozen)
+
+    lc = _hyper3d_lane()
+    use_lane = lc.parallel(root) > 1
+    if lc.waiting(root, out_dir):
+        if lc.active(root):
+            steps.append('waiting in hyper3d_lane')
+            return verdict('waiting', 'lane', 'converting in Hyper3D multi-tab lane', delay=LANE_WAIT_DELAY)
+        lc.cancel(root, out_dir)
+    lane_res = lc.result(out_dir)
+    if lane_res is not None:
+        lc.clear_result(out_dir)
+        account(files)
+        steps.append(f'hyper3d_lane {lane_res.get("state")}')
+        if lane_res.get('state') == 'failed':
+            return verdict('failed', 'lane', lane_res.get('error') or 'Hyper3D multi-tab lane failed')
 
     record = mv.record_of(mdir)
     if mv.proven_unsubmitted(record):
@@ -2101,6 +2197,13 @@ def _drive(root: Path, mroot: Path, monster: str, variant: str, base: dict, trac
         blocked = unsafe('submit')                              # again, with the folders that exist now
         if blocked:
             return blocked
+        if use_lane:
+            lc.enqueue(root, out_dir, snap, key=set_name(monster, variant), job=generation, allow_paid=True,
+                       accept_preview=True, kind='monster', view_files=files,
+                       gate_cmd=gate_command(root, args, idle, idle_known),
+                       override_pause=bool(run_now or override_pause))
+            steps.append('queued in hyper3d_lane')
+            return verdict('waiting', 'lane', 'queued in Hyper3D multi-tab lane', delay=LANE_WAIT_DELAY)
         plan = ['--view', files[0]] if len(files) == 1 else ['--views', ','.join(files)]
         code, err = _run([py, '-X', 'utf8', str(script), 'submit', str(snap), str(out_dir), *plan], mroot, say, env, tracker)
         steps.append(f'submit exit {code}')
@@ -2144,6 +2247,13 @@ def _drive(root: Path, mroot: Path, monster: str, variant: str, base: dict, trac
         blocked = gated('collect') or unsafe('collect')
         if blocked:
             return blocked
+        if use_lane:
+            lc.enqueue(root, out_dir, snap if snap.is_dir() else None, key=set_name(monster, variant), job=generation,
+                       allow_paid=True, accept_preview=True, kind='monster', view_files=files,
+                       gate_cmd=gate_command(root, args, idle, idle_known),
+                       override_pause=bool(run_now or override_pause))
+            steps.append('queued in hyper3d_lane')
+            return verdict('waiting', 'lane', 'queued in Hyper3D multi-tab lane', delay=LANE_WAIT_DELAY)
         code, err = _run([py, '-X', 'utf8', str(script), 'collect', str(out_dir), '--allow-paid', '--accept-preview'], mroot, say, env,
                          tracker)
         steps.append(f'collect exit {code}')

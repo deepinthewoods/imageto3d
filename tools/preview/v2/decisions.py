@@ -61,7 +61,8 @@ def set_lock(root: Path, set_name: str) -> guard.OsLock:
 
 def defaults(set_name: str) -> dict:
     return {'schema': SCHEMA, 'set': set_name, 'rev': 0, 'dropped': {}, 'lod_approval': None, 'amount': {}, 'shoes': {}, 'hand_fit': {}, 'foot_fit': {},
-            'hands': {}, 'hand_align': {}, 'aligned_mirror': {}, 'stitch': {}, 'decimate': {}, 'aligned_approval': None, 'history': []}
+            'hands': {}, 'hand_align': {}, 'aligned_mirror': {}, 'stitch': {}, 'decimate': {}, 'blender_edit': {}, 'aligned_approval': None,
+            'auto_judge': None, 'auto_judge_pending': False, 'tags': [], 'remake_races': {}, 'experiment_tab': None, 'history': []}
 
 
 def _is_int(value: object) -> bool:
@@ -70,6 +71,15 @@ def _is_int(value: object) -> bool:
 
 LIMB_GROUPS = ('gloves', 'boots')      # an armour set's two limb Amount groups (user 2026-12-05) ...
 LEGACY_LIMBS = 'limbs'                 # ... and the one group both had before: still read (catalog.saved_amount), never written again
+SIGNED_GROUPS = ('shoe_height', 'sole_level', 'shoe_pitch')  # bipolar shoe morph sliders (0 = as built; user 2026-12-13)
+WIDE_GROUPS = {'shoe_pitch': (-200, 200)}  # +/-200% (+/-40 deg, linear extrapolation verified fold-free; user 2026-12-16)
+
+
+def group_bounds(group: str | None) -> tuple[int, int]:
+    """(min, max) slider integer range for an Amount group."""
+    if group in WIDE_GROUPS:
+        return WIDE_GROUPS[group]
+    return (-100, 100) if group in SIGNED_GROUPS else (0, 100)
 
 
 def _amount_problem(where: str, amount: object) -> str | None:
@@ -79,19 +89,26 @@ def _amount_problem(where: str, amount: object) -> str | None:
         if not isinstance(race, str) or not isinstance(groups, dict):
             return f'{where}.{race} is not an object'
         for group, value in groups.items():
-            if not isinstance(group, str) or not _is_int(value) or not 0 <= value <= 100:
-                return f'{where}.{race}.{group} is not an integer from 0 to 100'
+            lo, hi = group_bounds(group)
+            if not isinstance(group, str) or not _is_int(value) or not lo <= value <= hi:
+                return f'{where}.{race}.{group} is not an integer from {lo} to {hi}'
     return None
 
 
 def shoe_choice_problem(choice: object) -> str | None:
-    """Why `choice` is not a shoe choice `{"join": "knee" | "ankle", "source": "own" | "bare" | "set:<name>"}` (None = it is one)."""
-    if not isinstance(choice, dict) or sorted(choice) != ['join', 'source']:
+    """Why `choice` is not a shoe choice `{"join": "knee" | "ankle", "source": "own" | "bare" | "set:<name>"}` (optionally with
+    `"bare_shin": true` at the knee join with donor shoes; off = no key) (None = it is one)."""
+    if not isinstance(choice, dict) or sorted(set(choice) - {'bare_shin'}) != ['join', 'source']:
         return 'is not {join, source}'
     if choice['join'] not in SHOE_JOINS:
         return f'join {choice["join"]!r} is not one of {", ".join(SHOE_JOINS)}'
     if not isinstance(choice['source'], str) or not SHOE_SOURCE.match(choice['source']):
         return f'source {choice["source"]!r} is not own, bare or set:<name>'
+    if 'bare_shin' in choice:
+        if choice['bare_shin'] is not True:
+            return 'bare_shin must be true (off = no key)'
+        if choice['join'] != 'knee' or not choice['source'].startswith('set:'):
+            return 'bare_shin is only allowed at the knee join with donor shoes'
     return None
 
 
@@ -138,20 +155,35 @@ MIRROR_SNAP_MAX = 3.0                  # tools/layers/layer_mirror.py SNAP_MAX (
 
 
 def _mirror_problem(where: str, mirror: object, build_id: bool = False) -> str | None:
-    """`aligned_mirror` = {race: {side: 'left' | 'right', snap: 0..3}} (Mirror in Aligned of an outfit race, user 2026-12-10; an absent race =
-    not mirrored). `build_id`: the frozen form of `aligned_approval.mirror`, which also names the mirror build."""
+    """`aligned_mirror` = {race: {side: 'left' | 'right', snap: 0..3} | {legs?: 'left' | 'right', arms?: 'left' | 'right', snap: 0..3}}
+    (Mirror in Aligned of an outfit race, user 2026-12-10; partial legs/arms symmetry 2026-12-15; an absent race = not mirrored).
+    `build_id`: the frozen form of `aligned_approval.mirror`, which also names the mirror build."""
     if not isinstance(mirror, dict):
         return f'{where} is not an object'
+    allowed = {'side', 'legs', 'arms', 'snap', 'build_id'} if build_id else {'side', 'legs', 'arms', 'snap'}
     for race, choice in mirror.items():
         if not isinstance(race, str):
             return f'{where}.{race} is not a race'
-        if not isinstance(choice, dict) or choice.get('side') not in MIRROR_SIDES:
-            return f'{where}.{race} has no side (left / right)'
+        if not isinstance(choice, dict):
+            return f'{where}.{race} is not an object'
+        if set(choice) - allowed:
+            return f'{where}.{race} has unknown keys'
+        side, legs, arms = choice.get('side'), choice.get('legs'), choice.get('arms')
+        if side is not None:
+            if side not in MIRROR_SIDES:
+                return f'{where}.{race} has invalid side (left / right)'
+            if legs is not None or arms is not None:
+                return f'{where}.{race} cannot combine whole side with legs / arms'
+        else:
+            if legs is None and arms is None:
+                return f'{where}.{race} has no side (left / right) or legs / arms'
+            if legs is not None and legs not in MIRROR_SIDES:
+                return f'{where}.{race}.legs is not left / right'
+            if arms is not None and arms not in MIRROR_SIDES:
+                return f'{where}.{race}.arms is not left / right'
         snap = choice.get('snap')
         if isinstance(snap, bool) or not isinstance(snap, (int, float)) or not 0 <= snap <= MIRROR_SNAP_MAX:
             return f'{where}.{race}.snap is not a number from 0 to {MIRROR_SNAP_MAX}'
-        if set(choice) - ({'side', 'snap', 'build_id'} if build_id else {'side', 'snap'}):
-            return f'{where}.{race} has unknown keys'
         if build_id and not isinstance(choice.get('build_id'), str):
             return f'{where}.{race} names no build'
     return None
@@ -163,17 +195,18 @@ DECIMATE_MAX_MM = 1000.0                           # the largest "Distance from 
 
 
 def _stitch_problem(where: str, stitch: object, build_id: bool = False) -> str | None:
-    """`stitch` = {race: 'strip' | 'socket' | 'garment'} (the Stitch menu of a race's limb pieces in Aligned, user 2026-12-11; an absent race =
-    Current, the welded pieces of the unit's own build). `build_id`: the frozen form of `aligned_approval.stitch` = {race: {method,
-    build_id}}, which also names the stitch variant build the limb pieces come from."""
+    """`stitch` = {race: 'weld' | 'strip' | 'socket' | 'garment'} (the Stitch menu of a race's limb pieces in Aligned, user 2026-12-11;
+    default Transition strip `'strip'` for unapproved sets since 2026-12-16, `'weld'` allowed as an explicit override). `build_id`: the frozen
+    form of `aligned_approval.stitch` = {race: {method, build_id}}, which only records non-weld stitch-pack methods."""
     if not isinstance(stitch, dict):
         return f'{where} is not an object'
+    allowed = STITCH_METHODS if build_id else ('weld',) + STITCH_METHODS
     for race, choice in stitch.items():
         if not isinstance(race, str):
             return f'{where}.{race} is not a race'
         method = choice.get('method') if build_id and isinstance(choice, dict) else choice
-        if method not in STITCH_METHODS:
-            return f'{where}.{race} is not one of {", ".join(STITCH_METHODS)}'
+        if method not in allowed:
+            return f'{where}.{race} is not one of {", ".join(allowed)}'
         if build_id and (set(choice) != {'method', 'build_id'} or not isinstance(choice['build_id'], str)):
             return f'{where}.{race} names no build'
     return None
@@ -207,6 +240,39 @@ def _decimate_problem(where: str, decimate: object, build_id: bool = False) -> s
         problem = decimate_choice_problem(choice, build_id)
         if problem:
             return f'{where}.{race} {problem}'
+    return None
+
+
+def _blender_edit_problem(where: str, bedit: object) -> str | None:
+    """`blender_edit` = {unit_key: {build_id, slots: [str], source_build_id, note?}} (custom Blender mesh overrides, user 2026-12-25)."""
+    if not isinstance(bedit, dict):
+        return f'{where} is not an object'
+    for key, entry in bedit.items():
+        if not isinstance(key, str) or not UNIT_KEY.match(key):
+            return f'{where} has invalid unit {key!r}'
+        if not isinstance(entry, dict):
+            return f'{where}.{key} is not an object'
+        if not isinstance(entry.get('build_id'), str) or not entry['build_id']:
+            return f'{where}.{key}.build_id is missing'
+        if not isinstance(entry.get('source_build_id'), str) or not entry['source_build_id']:
+            return f'{where}.{key}.source_build_id is missing'
+        slots = entry.get('slots')
+        if not isinstance(slots, list) or not slots or not all(isinstance(s, str) and s for s in slots):
+            return f'{where}.{key}.slots must be a non-empty list of slot names'
+        if entry.get('note') is not None and not isinstance(entry['note'], str):
+            return f'{where}.{key}.note must be text'
+    return None
+
+
+def _tags_problem(tags: object) -> str | None:
+    if not isinstance(tags, list) or not all(isinstance(t, str) and 0 < len(t) <= 64 for t in tags):
+        return 'tags must be a list of short non-empty strings'
+    return None
+
+
+def _remake_problem(remake: object) -> str | None:
+    if not isinstance(remake, dict) or not all(isinstance(r, str) and r and isinstance(why, str) for r, why in remake.items()):
+        return 'remake_races must be a {race: reason} map'
     return None
 
 
@@ -272,13 +338,15 @@ def validate(raw: object) -> str | None:
     if not _is_int(rev) or rev < 0:
         return f'invalid rev {rev!r}'
     for key, kind in (('dropped', dict), ('amount', dict), ('shoes', dict), ('hand_fit', dict), ('foot_fit', dict), ('hands', dict), ('hand_align', dict),
-                      ('aligned_mirror', dict), ('stitch', dict), ('decimate', dict),
-                      ('history', list)):
+                      ('aligned_mirror', dict), ('stitch', dict), ('decimate', dict), ('blender_edit', dict), ('remake_races', dict),
+                      ('tags', list), ('history', list)):
         if key in raw and not isinstance(raw[key], kind):
             return f'{key} is not a {kind.__name__}'
-    for key in ('lod_approval', 'aligned_approval'):
+    for key in ('lod_approval', 'aligned_approval', 'auto_judge'):
         if raw.get(key) is not None and not isinstance(raw[key], dict):
             return f'{key} is not an object'
+    if 'auto_judge_pending' in raw and not isinstance(raw['auto_judge_pending'], bool):
+        return 'auto_judge_pending is not a bool'
     for race, meta in (raw.get('dropped') or {}).items():
         if not isinstance(race, str) or not isinstance(meta, dict):
             return f'dropped.{race} is not an object'
@@ -308,6 +376,21 @@ def validate(raw: object) -> str | None:
             problem = check(key, raw[key])
             if problem:
                 return problem
+    if 'blender_edit' in raw:
+        problem = _blender_edit_problem('blender_edit', raw['blender_edit'])
+        if problem:
+            return problem
+    if 'tags' in raw:
+        problem = _tags_problem(raw['tags'])
+        if problem:
+            return problem
+    if 'remake_races' in raw:
+        problem = _remake_problem(raw['remake_races'])
+        if problem:
+            return problem
+    if 'experiment_tab' in raw and raw['experiment_tab'] is not None:
+        if not isinstance(raw['experiment_tab'], str) or not raw['experiment_tab'].strip():
+            return 'experiment_tab must be a non-empty string or null'
     lod = raw.get('lod_approval')
     if lod is not None:
         problem = _units_problem('lod_approval', lod.get('units'), {'job': True, 'lod': True, 'glb_sha256': False})
@@ -349,6 +432,10 @@ def validate(raw: object) -> str | None:
                 problem = check(f'aligned_approval.{key}', aligned[key], build_id=True)
                 if problem:
                     return problem
+        if aligned.get('blender_edit') is not None:
+            problem = _blender_edit_problem('aligned_approval.blender_edit', aligned['blender_edit'])
+            if problem:
+                return problem
         bare = aligned.get('bare')
         if bare is not None and (not isinstance(bare, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in bare.items())):
             return 'aligned_approval.bare is not a {race: build id} map'
@@ -529,6 +616,7 @@ def send_back(root: Path, set_name: str, rev: object, target: str) -> dict:
                 raise ValueError(f'{set_name} has no LOD approval to clear')
             data['lod_approval'] = None
             data['aligned_approval'] = None
+            data['auto_judge_pending'] = False
         elif target == 'aligned':
             if not data['aligned_approval']:
                 raise ValueError(f'{set_name} has no aligned approval to clear')
@@ -643,7 +731,8 @@ def write_mirror(root: Path, set_name: str, rev: object, model_set: str, job: st
 
 # ------------------------------------------------------------------------------------------------------- phase 3 approvals
 
-def approve_3d(root: Path, set_name: str, rev: object, writes: list[tuple[str, str, str, str, str]], units: dict, required_races: list[str]) -> dict:
+def approve_3d(root: Path, set_name: str, rev: object, writes: list[tuple[str, str, str, str, str]], units: dict, required_races: list[str],
+               auto_judge: bool = False) -> dict:
     """The 3D approval, ONE transaction: the unsaved LOD picks (`writes` = [(model_set, job, race, module, lod)] -> chosen_lod.json) and
     pipeline_v2.json with `lod_approval = {time, units, required_races}` (`units` = {"race/module": {job, lod, glb_sha256}}, an outfit unit
     with a Mirror choice also `mirror: {side, snap}`: the choice is frozen with the LOD, user 2026-11-29), rev bumped.
@@ -666,7 +755,8 @@ def approve_3d(root: Path, set_name: str, rev: object, writes: list[tuple[str, s
                 raise ValueError(f'{race}/{module} has no {lod} model')
             plan.append((folder / serve.LOD_CHOICE, json.dumps(lod_record(lod), indent=1).encode('utf-8')))
         data['lod_approval'] = {'time': now(), 'approval_id': uuid.uuid4().hex, 'units': units, 'required_races': list(required_races)}
-        data = bumped(data, 'approve_3d', {'units': {k: v['lod'] for k, v in units.items()}, 'picked': len(writes)})
+        data['auto_judge_pending'] = bool(auto_judge)
+        data = bumped(data, 'approve_3d', {'units': {k: v['lod'] for k, v in units.items()}, 'picked': len(writes), 'auto_judge': bool(auto_judge)})
         plan.append((path_of(root, set_name), dump(data)))
         guard.apply_transaction(root, f'approve_3d {set_name}', plan, set_name)
         return data
@@ -759,25 +849,63 @@ def set_hands(root: Path, set_name: str, rev: object, race: str, choice: dict | 
         return data
 
 
-def set_shoes(root: Path, set_name: str, rev: object, race: str, choice: dict | None) -> dict:
-    """Save the shoe choice of a race ({join, source}; None = back to the automatic default). The same value writes nothing (the rev stays).
-    Returns the decisions."""
-    if choice is not None:
-        problem = shoe_choice_problem(choice)
-        if problem:
-            raise ValueError(f'shoes {problem}')
+def set_shoes(root: Path, set_name: str, rev: object, race: str, choice: dict | None,
+              amount_updates: dict[str, int | None] | None = None) -> dict:
+    """Save the shoe choice of a race ({join, source}; None = back to the automatic default), and optionally update its shoe amount/morph
+    settings in the same atomic write. The same values write nothing (the rev stays). Returns the decisions."""
+    return set_shoes_many(root, set_name, rev, {race: choice},
+                          {race: amount_updates} if amount_updates is not None else None)
+
+
+def set_shoes_many(root: Path, set_name: str, rev: object, updates: dict[str, dict | None],
+                   amount_updates: dict[str, dict[str, int | None]] | None = None) -> dict:
+    """Save shoe choices (and optional per-race shoe amount/morph updates) for one or more races in a single atomic write and rev bump.
+    Unchanged races write nothing (if nothing changed, the rev stays). Returns the decisions."""
+    for race, choice in updates.items():
+        if choice is not None:
+            problem = shoe_choice_problem(choice)
+            if problem:
+                raise ValueError(f'shoes {problem}')
     with set_lock(root, set_name):
         guard.check_recovering(root, set_name)
         data = load(root, set_name)
         check_rev(data, rev)
-        if data['shoes'].get(race) == choice:
+        changed = {race: choice for race, choice in updates.items() if data['shoes'].get(race) != choice}
+        amt_changed: dict[str, dict[str, int | None]] = {}
+        for race, groups in (amount_updates or {}).items():
+            cur_g = data['amount'].get(race) if isinstance(data['amount'].get(race), dict) else {}
+            diff = {g: v for g, v in groups.items() if cur_g.get(g) != v}
+            if diff:
+                amt_changed[race] = diff
+        if not changed and not amt_changed:
             return data
         data['shoes'] = {r: dict(c) for r, c in data['shoes'].items() if isinstance(c, dict)}
-        if choice is None:
-            del data['shoes'][race]
+        for race, choice in changed.items():
+            if choice is None:
+                data['shoes'].pop(race, None)
+            else:
+                data['shoes'][race] = dict(choice)
+        if amt_changed:
+            data['amount'] = {r: dict(g) for r, g in data['amount'].items() if isinstance(g, dict)}
+            for race, diff in amt_changed.items():
+                groups = dict(data['amount'].get(race) or {})
+                for g, v in diff.items():
+                    if v is None:
+                        groups.pop(g, None)
+                    else:
+                        groups[g] = int(v)
+                if groups:
+                    data['amount'][race] = groups
+                else:
+                    data['amount'].pop(race, None)
+        if len(changed) == 1:
+            only_race, only_choice = next(iter(changed.items()))
+            detail = {'race': only_race, 'choice': only_choice}
         else:
-            data['shoes'][race] = dict(choice)
-        data = bumped(data, 'shoes', {'race': race, 'choice': choice})
+            detail = {'races': sorted(changed or amt_changed), 'choices': changed}
+        if amt_changed:
+            detail['copied_amount'] = amt_changed
+        data = bumped(data, 'shoes', detail)
         guard.write_atomic(path_of(root, set_name), dump(data))
         return data
 
@@ -839,18 +967,23 @@ def set_aligned_mirror(root: Path, set_name: str, rev: object, race: str, choice
             return data
         chosen = {r: dict(c) for r, c in data['aligned_mirror'].items() if r != race}
         if choice is not None:
-            chosen[race] = {'side': choice['side'], 'snap': choice['snap']}
+            chosen[race] = {k: choice[k] for k in ('side', 'legs', 'arms', 'snap') if k in choice}
         data['aligned_mirror'] = chosen
-        data = bumped(data, 'aligned_mirror', {'race': race, 'side': choice['side'] if choice else None, 'snap': choice['snap'] if choice else None})
+        hist = {'race': race, 'side': choice.get('side') if choice else None, 'snap': choice.get('snap') if choice else None}
+        if choice and choice.get('legs'):
+            hist['legs'] = choice['legs']
+        if choice and choice.get('arms'):
+            hist['arms'] = choice['arms']
+        data = bumped(data, 'aligned_mirror', hist)
         guard.write_atomic(path_of(root, set_name), dump(data))
         return data
 
 
 def set_stitch(root: Path, set_name: str, rev: object, race: str, method: str | None) -> dict:
-    """Save the Stitch method of a race's limb pieces (user 2026-12-11; default Current = weld): pipeline_v2.json `stitch` = {race: 'strip' |
-    'socket' | 'garment'}, a race on Current is simply absent (`method` None). The same value writes nothing (the rev stays). Returns the
-    decisions."""
-    if method is not None and method not in STITCH_METHODS:
+    """Save the Stitch method of a race's limb pieces (user 2026-12-11; default Transition strip `'strip'` for unapproved sets since 2026-12-16):
+    pipeline_v2.json `stitch` = {race: 'weld' | 'strip' | 'socket' | 'garment'}, `None` removes the override (back to default). The same value
+    writes nothing (the rev stays). Returns the decisions."""
+    if method is not None and method not in ('weld',) + STITCH_METHODS:
         raise ValueError(f'stitch method must be one of weld, {", ".join(STITCH_METHODS)}')
     with set_lock(root, set_name):
         guard.check_recovering(root, set_name)
@@ -896,6 +1029,97 @@ def set_hand_fit(root: Path, set_name: str, rev: object, race: str, on: bool) ->
 def set_foot_fit(root: Path, set_name: str, rev: object, race: str, on: bool) -> dict:
     """Save the Fit boot feet checkbox of a race (user 2026-12-01), exactly like `set_hand_fit` (key `foot_fit`)."""
     return _set_fit(root, set_name, rev, 'foot_fit', race, on)
+
+
+def set_tags(root: Path, set_name: str, rev: object, tags: list[str]) -> dict:
+    """Save custom card tags (e.g. 'ai-batch-1') on a set."""
+    clean = list(dict.fromkeys(str(t).strip()[:64] for t in tags if str(t).strip()))
+    def change(data: dict) -> None:
+        data['tags'] = clean
+    return mutate(root, set_name, rev, 'tags', {'tags': clean}, change)
+
+
+def set_experiment_tab(root: Path, set_name: str, rev: object, tab: str | None) -> dict:
+    """Assign (or clear with None) an experiment tab override (e.g. 'experiment_a') on a set."""
+    clean = str(tab).strip() if tab is not None and str(tab).strip() else None
+    def change(data: dict) -> None:
+        data['experiment_tab'] = clean
+    return mutate(root, set_name, rev, 'experiment_tab', {'tab': clean}, change)
+
+
+def set_remake_races(root: Path, set_name: str, rev: object, remake_races: dict[str, str]) -> dict:
+    """Save per-race remake flags {race: reason} on a set (empty dict clears)."""
+    clean = {str(r): str(why)[:400] for r, why in remake_races.items() if str(r).strip()}
+    def change(data: dict) -> None:
+        data['remake_races'] = clean
+    return mutate(root, set_name, rev, 'remake_races', {'races': sorted(clean)}, change)
+
+
+def set_blender_edit(root: Path, set_name: str, rev: object, unit_key: str, entry: dict | None) -> dict:
+    """Save or clear a custom Blender edit build entry for one unit (`race/module`)."""
+    if not isinstance(unit_key, str) or not UNIT_KEY.match(unit_key):
+        raise ValueError(f'invalid unit key {unit_key!r}')
+    if entry is not None:
+        prob = _blender_edit_problem('blender_edit', {unit_key: entry})
+        if prob:
+            raise ValueError(prob)
+    def change(data: dict) -> None:
+        cur = {k: dict(v) for k, v in (data.get('blender_edit') or {}).items() if k != unit_key}
+        if entry is not None:
+            cur[unit_key] = dict(entry)
+        data['blender_edit'] = cur
+    return mutate(root, set_name, rev, 'blender_edit', {'unit': unit_key, 'build_id': entry['build_id'] if entry else None}, change)
+
+
+def apply_auto_judge(root: Path, set_name: str, shoes_updates: dict[str, dict],
+                     amount_updates: dict[str, dict[str, int | None]],
+                     judge_record: dict) -> dict:
+    """Atomically apply automatic Aligned judging results under the set lock (user request 2026-12-16).
+    Never overwrites races already saved manually by the user (unless previously written by `auto_judge`),
+    and NEVER sets `aligned_approval`."""
+    with set_lock(root, set_name):
+        guard.check_recovering(root, set_name)
+        data = load(root, set_name)
+        if not data['lod_approval']:
+            raise ValueError(f'{set_name} has no 3D approval')
+        if data['aligned_approval']:
+            raise AlreadyApproved(f'{set_name} is already approved in Aligned (Completed)')
+        prev_aj = data.get('auto_judge') if isinstance(data.get('auto_judge'), dict) else {}
+        prev_applied = set(prev_aj.get('applied_races') or [])
+        written_races: list[str] = []
+        for race, choice in shoes_updates.items():
+            if race in data['shoes'] and race not in prev_applied:
+                continue  # user manually saved this race meanwhile -> preserve user choice
+            problem = shoe_choice_problem(choice)
+            if problem:
+                raise ValueError(f'shoes.{race} {problem}')
+            data['shoes'][race] = dict(choice)
+            written_races.append(race)
+            amts = amount_updates.get(race)
+            if amts:
+                cur_a = dict(data['amount'].get(race) or {})
+                for grp, val in amts.items():
+                    if val is None:
+                        cur_a.pop(grp, None)
+                    else:
+                        lo, hi = group_bounds(grp)
+                        if _is_int(val) and lo <= val <= hi:
+                            cur_a[grp] = val
+                if cur_a:
+                    data['amount'][race] = cur_a
+                else:
+                    data['amount'].pop(race, None)
+        rec = dict(judge_record)
+        rec['applied_races'] = sorted(set(written_races) | (prev_applied & set(data['shoes'])))
+        data['auto_judge'] = rec
+        data['auto_judge_pending'] = False
+        data = bumped(data, 'auto_judge', {
+            'applied': len(written_races),
+            'flagged': len(rec.get('needs_manual_review') or []),
+            'model': rec.get('model'),
+        })
+        guard.write_atomic(path_of(root, set_name), dump(data))
+        return data
 
 
 # --------------------------------------------------------------------------------------------------------------- monsters

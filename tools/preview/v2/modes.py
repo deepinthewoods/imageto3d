@@ -78,15 +78,16 @@ for _p in (HERE.parents[1], HERE.parent, HERE):
         sys.path.insert(0, str(_p))
 import guard  # noqa: E402
 
-MODES = ('auto', 'pause', 'pause-conversions', 'views-run', 'run')   # = pipeline_supervisor.MODES (a test compares them)
-PRESETS = {'auto': 'views-run', 'pause_conversions': 'pause-conversions', 'pause_all': 'pause', 'run_now': 'run'}
-PRESET_LABELS = {'views-run': 'Auto', 'pause-conversions': 'Pause conversions', 'pause': 'Pause all', 'run': 'Run everything now',
+MODES = ('auto', 'pause', 'pause-conversions', 'monsters-only', 'views-run', 'run')   # = pipeline_supervisor.MODES (a test compares them)
+PRESETS = {'auto': 'views-run', 'pause_conversions': 'pause-conversions', 'monsters_only': 'monsters-only', 'pause_all': 'pause', 'run_now': 'run'}
+PRESET_LABELS = {'views-run': 'Auto', 'pause-conversions': 'Pause conversions', 'monsters-only': 'Monsters only',
+                 'pause': 'Pause all', 'run': 'Run everything now',
                  'auto': 'Supervisor auto (images pause too while you are at the PC)'}
-PRESENCE_FILE = Path('C:/Users/niall/.claude/presence.json')
+PRESENCE_FILE = Path.home() / '.claude' / 'presence.json'
 PRESENCE_FRESH_S = 30.0
 AWAY_AFTER = 300.0   # = pipeline_supervisor.AWAY_AFTER
 LOCK_OFFSET = 1 << 20   # = pipeline_supervisor.LOCK_OFFSET
-PAUSE_MODES = ('pause', 'pause-conversions')   # the modes that pause conversions by hand
+PAUSE_MODES = ('pause', 'pause-conversions', 'monsters-only')   # the modes that pause character conversions by hand
 ID_JOIN = '+'                                  # joins the ids of several independent manual pauses into one `pause_id`
 IDLE_REASONS = ('user active', 'user active (views keep running)')   # pipeline_supervisor: the screen-on pauses (not manual)
 OWN_PAUSE = 'supervisor_pause.json'            # the supervisor's own pause (= paid_gate.SUPERVISOR_PAUSE; a test compares them)
@@ -314,7 +315,7 @@ def mode_reflection(mode: dict, own: dict | None) -> bool:
         return False
     if own.get('reason') != f'manual {mode["mode"]}':
         return False
-    want = ['conversions'] if mode['mode'] == 'pause-conversions' else ['conversions', 'views']
+    want = ['conversions'] if mode['mode'] in ('pause-conversions', 'monsters-only') else ['conversions', 'views']
     return list(own.get('scope') or []) == want
 
 
@@ -334,9 +335,9 @@ def idle_paused(mode: dict, own: dict | None) -> bool:
     return own_kind(mode, own) == 'idle'
 
 
-def manual_pauses(root, mode=MISSING, pause=MISSING, own=MISSING) -> list[dict]:
+def manual_pauses(root, mode=MISSING, pause=MISSING, own=MISSING, *, for_monsters: bool = False) -> list[dict]:
     """EVERY independent manual pause of conversions now in force, [{"pause_id", "kind": mode | supervisor | pause, "reason"}]:
-      - the pause mode (its pause_id);
+      - the pause mode (its pause_id; omitted for `monsters-only` when `for_monsters` is True);
       - the supervisor's own pause when it is neither the idle rule nor its reflection of the current mode (own_kind `other`);
       - a PAUSE file with `conversions` in its scope that is NOT provably the supervisor's mirror (`mirrored`), whatever it says.
     `mode` / `pause` / `own` = ONE pause_state the caller already has. Unless all three are given (and `pause` is a pause_snapshot:
@@ -345,7 +346,7 @@ def manual_pauses(root, mode=MISSING, pause=MISSING, own=MISSING) -> list[dict]:
     if mode is MISSING or pause is MISSING or own is MISSING or mode is None or (pause is not None and 'sha256' not in pause):
         mode, pause, own = pause_state(root)
     out = []
-    if mode['mode'] in PAUSE_MODES:
+    if mode['mode'] in PAUSE_MODES and not (for_monsters and mode['mode'] == 'monsters-only'):
         out.append({'pause_id': mode.get('pause_id') or f'unidentified:{uuid.uuid4().hex}', 'kind': 'mode', 'reason': f'mode {mode["mode"]}'})
     if own_kind(mode, own) == 'other':
         out.append({'pause_id': own.get('pause_id') or f'unidentified:{uuid.uuid4().hex}', 'kind': 'supervisor',
@@ -356,12 +357,12 @@ def manual_pauses(root, mode=MISSING, pause=MISSING, own=MISSING) -> list[dict]:
     return out
 
 
-def manual_pause(root, mode=MISSING, pause=MISSING, own=MISSING) -> dict | None:
+def manual_pause(root, mode=MISSING, pause=MISSING, own=MISSING, *, for_monsters: bool = False) -> dict | None:
     """The MANUAL pause of conversions now in force, {"pause_id", "kind": mode | supervisor | pause | joined with `+`, "reason",
     "pauses"}, or None. It stands for ALL independent manual pauses (manual_pauses): with one, `pause_id` is that pause's own id; with
     several it is their ids joined with `+`, so it changes whenever one of them is added, removed or made again (a consent names exactly
     the set of pauses the user was shown: final-verify review, row 5; `consent_covers` compares it with the pauses in force later)."""
-    pauses = manual_pauses(root, mode, pause, own)
+    pauses = manual_pauses(root, mode, pause, own, for_monsters=for_monsters)
     if not pauses:
         return None
     for entry in pauses:                                        # ids are joined with `+` below: one that contains it is replaced
@@ -453,7 +454,7 @@ def snapshot(root, now: float | None = None, presence_file: Path | None = None, 
     idle, source = idle_seconds(now, presence_file)
     running, pid = supervisor if supervisor is not None else supervisor_running(root)
     mode, pause, own = pause_state(root)                         # one set of snapshots: id and reason of the same bytes (row 5)
-    manual = manual_pause(root, mode, pause, own)
+    manual = manual_pause(root, mode, pause, own, for_monsters=True)
     return {
         'mode': mode,
         'pause': public_pause(pause),

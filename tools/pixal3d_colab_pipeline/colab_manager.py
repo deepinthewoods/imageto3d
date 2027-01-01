@@ -62,7 +62,7 @@ from colab_transport import TransportError, heredoc  # noqa: E402
 
 SETTING_VALUE = 'pixal3d_colab'
 IDLE_REASONS = ('user active', 'user active (views keep running)')   # = tools/preview/v2/modes.py IDLE_REASONS (the fallback gate)
-PAUSE_MODES = ('pause', 'pause-conversions')
+PAUSE_MODES = ('pause', 'pause-conversions', 'monsters-only')
 LOCK_OFFSET = 1 << 20          # the single-instance byte lock (same convention as pipeline_supervisor.py / claim_lock.py)
 MISSING_TICKS = 3              # consecutive syncs a queued module may be absent from Drive before it is uploaded again
 GONE_TICKS = 2                 # consecutive syncs a claim's worker may be absent before the claim goes back to pending

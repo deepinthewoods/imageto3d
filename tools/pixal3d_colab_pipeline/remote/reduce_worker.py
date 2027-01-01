@@ -36,9 +36,14 @@ CFG = json.loads(CONFIG.read_text(encoding='utf-8'))
 BASE = Path(CFG.get('base', '/content/r3d'))
 LOG = BASE / 'worker.log'
 EXIT_FLAG = BASE / 'EXIT'
-VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+_GD_FILE = Path(__file__).resolve().parent / 'gdrive_io.py'
+_VER_FILES = [_GD_FILE, Path(__file__)] if _GD_FILE.is_file() else [Path(__file__)]
+VERSION = hashlib.sha256(b''.join(p.read_bytes().replace(b'\r\n', b'\n') for p in _VER_FILES)).hexdigest()[:12]
 RC = CFG.get('rclone', 'rclone')
 RC = RC if isinstance(RC, list) else [RC]
+USE_PYDRIVE = bool(CFG.get('drive_creds')) and 'rclone' not in CFG
+_DRIVE_CLIENT = None
+_DRIVE_LOCK = threading.Lock()
 RC_FLAGS = ['--low-level-retries', '10', '--timeout', '60s', '--contimeout', '20s', '-q', '--retries', '3']
 LOCK = threading.RLock()
 STATE = {'state': 'bootstrap', 'since': None, 'jobs_done': 0, 'failed': 0, 'last_error': None, 'slots': {}, 'stopping': False}
@@ -62,8 +67,39 @@ def run(command, timeout=None, **kwargs):
     return subprocess.run(command, capture_output=True, text=True, timeout=timeout, **kwargs)
 
 
+def _drive():
+    global _DRIVE_CLIENT
+    with _DRIVE_LOCK:
+        if _DRIVE_CLIENT is None:
+            here = str(Path(__file__).resolve().parent)
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            import gdrive_io  # noqa: PLC0415
+            _DRIVE_CLIENT = gdrive_io.DriveClient(CFG['drive_creds'])
+        return _DRIVE_CLIENT
+
+
 def rclone(*args, timeout=600, data=None, ok_missing=False, tries=3):
-    """stdout of an rclone command; RuntimeError on failure (a missing path is None with ok_missing)."""
+    """stdout of a Drive operation (pure-Python Drive v3 API on Colab, or rclone CLI in offline tests); RuntimeError on failure."""
+    if USE_PYDRIVE:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import gdrive_io  # noqa: PLC0415
+        last = ''
+        for attempt in range(tries):
+            try:
+                return _drive().run_command(args, timeout=timeout, data=data)
+            except gdrive_io.NotFoundError as exc:
+                if ok_missing:
+                    return None
+                last = str(exc)
+                break
+            except Exception as exc:  # noqa: BLE001
+                last = str(exc)[-300:]
+                if attempt + 1 < tries:
+                    time.sleep(2 + 3 * attempt)
+        raise RuntimeError(f'drive {args[0]} failed: {last}')
     last = ''
     for attempt in range(tries):
         try:
@@ -109,7 +145,7 @@ def meminfo():
 def bootstrap():
     """Tools on this runtime; returns {blender, python}. Overrides in the config (tests) skip the matching step."""
     tools = {}
-    if not CFG.get('rclone_ready') and not shutil.which(RC[0]):
+    if not USE_PYDRIVE and not CFG.get('rclone_ready') and not shutil.which(RC[0]):
         log('installing rclone')
         subprocess.run('curl -fsS https://rclone.org/install.sh | bash', shell=True, capture_output=True, timeout=600)
     if CFG.get('apt'):

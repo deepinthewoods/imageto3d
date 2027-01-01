@@ -66,6 +66,27 @@ def state(module: Path, source_build_id: str | None, bare_build_id: str | None, 
         return {k: job.get(k) for k in ('status', 'error', 'time')} if job and job['status'] != 'done' else None
 
 
+def open_sets(root: Path) -> dict[str, tuple[int, int]]:
+    """{set_name: (running, queued)} for open decimate jobs of `root` (display badge only)."""
+    target = Path(root).resolve()
+    out: dict[str, list[int]] = {}
+    with _LOCK:
+        for job in _JOBS.values():
+            st = job.get('status')
+            if st not in ('queued', 'building'):
+                continue
+            try:
+                if Path(job['root']).resolve() != target:
+                    continue
+                rel = Path(job['module']).resolve().relative_to(target / 'models')
+                sname = rel.parts[0]
+            except (KeyError, ValueError, IndexError, OSError):
+                continue
+            cnt = out.setdefault(sname, [0, 0])
+            cnt[0 if st == 'building' else 1] += 1
+    return {k: (v[0], v[1]) for k, v in out.items()}
+
+
 def request(root: Path, module: Path, race: str, source_build_id: str | None, bare_build_id: str | None, choice: dict, method: str | None = None,
             retry: bool = False) -> str:
     """Make sure this bake is on its way. Returns its lane status. A failed one is only started again with `retry`."""

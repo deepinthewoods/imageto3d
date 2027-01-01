@@ -152,6 +152,9 @@ Read `{guide}` once, first (and `{gloves_guide}` if this is `right_gauntlet_boot
   - **Tripo CANNOT see undersides/inner walls from its 4 outside views, so `texture` is almost always RED there!**
   - **NEVER reject an overhanging hem rim, cuff lip, or inner garment wall just because `texture` is red!**
   - Use `clay` + `clearance` + the patch angle/distance cues (`ang=`, `d=`, `ax=`): flush limb skin is nearly parallel to the base mesh (`ang < 40deg`, `ax < 0.35`, slate-blue). A hem underside, cuff lip, or armhole rim sits **perpendicular to the base limb** (`ang >= 55deg`, `ax >= 0.55`) or stands off the base (`d >= 15mm`, orange/cyan) on the armor side of the concave limb crease — **paint it the outer garment's colour** (`primary`, or the trim/band role it continues), stopping at the concave crease where the flush limb enters.
+- **Long skirts & covered under-skirt cavities (`OFFBODY_SKIRT` / `SKIRT_CAVITY`):**
+  - **`OFFBODY_SKIRT`**: large floating skirt hem or drapery standing well outside the leg/foot clearance envelope (`orange` in `clearance`, even when its body-part tag says `foot.l` or `leg_stretch` because a floor-length skirt hangs over the foot) where the GNN predicts garment. Check `views.png`, `clay`, and `clearance` — if it is part of the skirt rather than bare leg/foot skin, **paint the whole patch to the skirt role** (usually `primary` or the hem/apron `secondary` role).
+  - **`SKIRT_CAVITY`**: inner skirt wall, underside of a long skirt, or covered crotch/upper-thigh cavity hidden inside a skirt (`cyan` in `clearance`, `backed_by_garment`, or downward-facing under a skirt). Tripo bakes red skin inside dark skirt cavities — **ALWAYS paint covered skirt cavities to the surrounding skirt's garment role** (never leave red `base` inside a covered skirt).
 - **Bare limb green/blue spill (`OFFBODY_SPILL`):**
   - If `texture` is plain red skin and `clearance` is **slate-blue** (flush on the posed bare arm/leg/body, e.g. gnome arms), **PAINT IT `base`**.
 - **Random red holes inside armor/gloves/boots (`ENCLOSED_RED` + `fill_enclosed`):**
@@ -173,7 +176,7 @@ You may ONLY inspect PNGs with Read and invoke `agent_tool.py` via Bash on `--wo
 
 ## Required workflow
 1. Run `status`, read `views.png`, `overview.png` (6 views including `below_front` and `below_back`), and **EVERY** sheet in `sheets_v2/` (do not skip later sheets!). Check `set_design` for active roles, trim, studs, sandals, and crotch rules.
-2. Judge every patch using all 4 panels + the patch header cues (`PRIOR_RGB`, `SEAM_RIM`, `INSIDE_WALL`, `ENCLOSED_RED`, `OFFBODY_SPILL`, `STUD`, `d_base`).
+2. Judge every patch using all 4 panels + the patch header cues (`PRIOR_RGB`, `OFFBODY_SKIRT`, `SKIRT_CAVITY`, `SEAM_RIM`, `INSIDE_WALL`, `ENCLOSED_RED`, `OFFBODY_SPILL`, `STUD`, `d_base`).
    - Paint clean patches with `paint_patch`.
    - If a patch is mixed OR you spot unflagged red bleed / green arm spill right next to a patch you painted, call `render_view --label-faces --zoom 1.4`, read the numbered PNG, and fix the adjacent triangles with `paint_faces` or `flood_to_crease`.
 3. **Mandatory post-paint seam-rim & enclosed-hole sweep:** run `status` after your main patch edits and check BOTH:

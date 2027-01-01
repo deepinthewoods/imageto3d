@@ -273,11 +273,67 @@ def hold_mask(centroids, seed=7):
     return (np.abs(h) % 100) < HOLD_SHARE * 100
 
 
-def build_evidence(V, F, bare, part, white, part_names, rings, garment, rng, source, extra=None):
+# ---- foot.l anchor fallback (outfits where Hyper3D painted the white left foot garment-coloured or source=prior stripped it)
+FOOT_L_FALLBACK_MAX_D = .030     # m: keep foot.l faces within 30 mm of the base surface
+FOOT_L_FALLBACK_MED_D = .025     # m: require median distance < 25 mm (rejects wide floor-length skirts)
+FOOT_L_FALLBACK_MAX_W = 1.35     # max lateral width ratio vs base foot.l (rejects wide skirts)
+FOOT_L_FALLBACK_MIN_FACES = 6
+
+
+def rescue_foot_l_anchor(V, F, bare, part, white, part_names, rings, garment, body, module_kind):
+    """For an outfit whose `foot.l` has no usable bare evidence (e.g. Hyper3D painted the white anchor foot blue or `prior` was dropped by
+    BAD_SOURCES), rescue `part == 'foot.l'` faces that closely hug the base foot as bare anchor evidence. Returns (bare, white, garment,
+    exempt_near, info | None). Leaves non-outfits, already-anchored outfits, and wide floor-length skirts completely untouched."""
+    if module_kind != 'outfit' or body is None or 'foot.l' not in part_names:
+        return bare, white, garment, None, None
+    fl = part_names.index('foot.l')
+    A, B, C, area = face_geometry(V, F)
+    near = dilate_faces(F, len(V), garment, rings) if garment.any() else np.zeros(len(F), bool)
+    if float(area[bare & ~near & (part == fl)].sum()) >= GROUP_MIN_AREA:
+        return bare, white, garment, None, None
+    cand = (part == fl) & (area > 1e-12)
+    if int(cand.sum()) < FOOT_L_FALLBACK_MIN_FACES:
+        return bare, white, garment, None, None
+    cent = (A[cand] + B[cand] + C[cand]) / 3
+    d, _, _ = body.closest(cent)
+    d_med = float(np.median(d))
+    if d_med >= FOOT_L_FALLBACK_MED_D:
+        return bare, white, garment, None, None
+    close = np.zeros(len(F), bool)
+    close[np.flatnonzero(cand)[d < FOOT_L_FALLBACK_MAX_D]] = True
+    close_area = float(area[close].sum())
+    if int(close.sum()) < FOOT_L_FALLBACK_MIN_FACES or close_area < GROUP_MIN_AREA:
+        return bare, white, garment, None, None
+    w_ratio = None
+    b_pnames = list(getattr(body, 'part_names', ()))
+    if 'foot.l' in b_pnames:
+        b_fl = b_pnames.index('foot.l')
+        b_mask = body.part == b_fl
+        if b_mask.any():
+            b_pts = body.V[np.unique(body.F[b_mask])]
+            c_pts = (A[close] + B[close] + C[close]) / 3
+            b_w = float(b_pts[:, 0].max() - b_pts[:, 0].min())
+            c_w = float(c_pts[:, 0].max() - c_pts[:, 0].min())
+            w_ratio = c_w / max(b_w, 1e-6)
+            if w_ratio > FOOT_L_FALLBACK_MAX_W:
+                return bare, white, garment, None, None
+    bare2 = bare | close
+    garment2 = garment & ~close
+    white2 = white | close
+    near2 = dilate_faces(F, len(V), garment2, rings) if garment2.any() else np.zeros(len(F), bool)
+    exempt = close if float(area[close & ~near2].sum()) < GROUP_MIN_AREA else None
+    info = {'faces': int(close.sum()), 'area_m2': round(close_area, 5), 'd_med_mm': round(d_med * 1000, 1),
+            'w_ratio': None if w_ratio is None else round(w_ratio, 2), 'exempt_near': exempt is not None}
+    return bare2, white2, garment2, exempt, info
+
+
+def build_evidence(V, F, bare, part, white, part_names, rings, garment, rng, source, extra=None, exempt_near=None):
     """Evidence sets from a triangle soup (world V, triangles F): `fit` (balanced per body part, anchors boosted), `eval` (area
     proportional, for reporting) and `garment` samples. bare / garment: face masks. Faces within `rings` hops of garment are dropped."""
     A, B, C, area = face_geometry(V, F)
     near = dilate_faces(F, len(V), garment, rings) if garment.any() else np.zeros(len(F), bool)
+    if exempt_near is not None:
+        near = near & ~exempt_near
     use = bare & ~near & (area > 1e-12)
     cent = (A + B + C) / 3
     hold_f = hold_mask(cent)
@@ -326,6 +382,7 @@ def load_evidence(module_dir, manifest, body, rng, lods=EVIDENCE_LOD):
     """Bare-body evidence in the CURRENT world frame (manifest chain), from the high-poly labels when present, else the labelled LOD."""
     module_dir = Path(module_dir)
     fit = manifest['parts']['fit']
+    module_kind = manifest.get('module')
     prep, lab = module_dir / 'wearcut' / 'prep' / 'prep.npz', module_dir / 'wearcut' / 'labels.npz'
     if prep.is_file() and lab.is_file():
         z, L = np.load(prep), np.load(lab)
@@ -337,8 +394,13 @@ def load_evidence(module_dir, manifest, body, rng, lods=EVIDENCE_LOD):
             bad = np.isin(L['source'].astype(np.int64), [snames.index(s) for s in BAD_SOURCES if s in snames])
             rings = int(np.clip(np.ceil(EXCLUDE_MM / 1000 / mean_edge(v, F)), 1, 12))
             col = z['colors'].astype(np.float64).mean(1)
-            return build_evidence(v, F, (label == 0) & ~bad, z['part'].astype(np.int64), is_white(col), [str(x) for x in z['part_names']], rings,
-                                  label > 0, rng, 'highpoly')
+            part = z['part'].astype(np.int64)
+            pnames = [str(x) for x in z['part_names']]
+            bare, white, garment, exempt, fb = rescue_foot_l_anchor(v, F, (label == 0) & ~bad, part, is_white(col), pnames, rings, label > 0, body, module_kind)
+            ev = build_evidence(v, F, bare, part, white, pnames, rings, garment, rng, 'highpoly', exempt_near=exempt)
+            if fb is not None:
+                ev['foot_l_fallback'] = fb
+            return ev
     for lv in lods:
         path, npz = module_dir / 'reduced' / f'lod_error_{lv}.glb', module_dir / 'reduced' / f'lod_error_{lv}_colors.npz'
         if not (path.is_file() and npz.is_file()):
@@ -353,8 +415,13 @@ def load_evidence(module_dir, manifest, body, rng, lods=EVIDENCE_LOD):
         src = z['face_label_source'][order]
         bad = np.isin(src, [names.index(s) for s in BAD_SOURCES if s in names])
         part = z['body_part_glb_order'].astype(np.int64)
-        return build_evidence(surf.Wc, surf.T, (mat == 0) & ~bad, part, is_white(z['face_mean_source_rgb'][order]) & (mat == 0),
-                              [str(x) for x in z['body_part_names']], 1, mat > 0, rng, f'lod_{lv}')
+        pnames = [str(x) for x in z['body_part_names']]
+        bare, white, garment, exempt, fb = rescue_foot_l_anchor(surf.Wc, surf.T, (mat == 0) & ~bad, part,
+                                                                is_white(z['face_mean_source_rgb'][order]) & (mat == 0), pnames, 1, mat > 0, body, module_kind)
+        ev = build_evidence(surf.Wc, surf.T, bare, part, white, pnames, 1, garment, rng, f'lod_{lv}', exempt_near=exempt)
+        if fb is not None:
+            ev['foot_l_fallback'] = fb
+        return ev
     raise RuntimeError('no bare-body evidence (no wearcut prep/labels and no consistent labelled LOD)')
 
 
@@ -874,6 +941,8 @@ def process_module(module_dir, levels=LEVELS, force=False, measure_only=False, v
     rec = {'module': name, 'race': race, 'code_version': CODE_VERSIONS[variant], 'variant': variant, 'warnings': []}
     ev = load_evidence(module_dir, manifest, body, rng)
     rec['evidence'] = {k: ev[k] for k in ('source', 'faces', 'bare_faces', 'usable_faces', 'bare_area_m2', 'usable_area_m2', 'rings', 'garment_faces', 'garment_area_m2', 'groups')}
+    if ev.get('foot_l_fallback') is not None:
+        rec['evidence']['foot_l_fallback'] = ev['foot_l_fallback']
     field, s1, s2, rv = solve_field(body, rig, ev, variant)
     p = s1['p']
     at_bound = [a for a, v in zip(('sx', 'sy', 'sz'), np.exp(p[:3])) if v <= (CORE_SCALE_BOUNDS if variant == 'core' else SCALE_BOUNDS)[0] + 1e-3 or v >= (CORE_SCALE_BOUNDS if variant == 'core' else SCALE_BOUNDS)[1] - 1e-3]

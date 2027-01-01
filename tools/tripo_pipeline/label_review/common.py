@@ -127,7 +127,13 @@ class Lod:
             self.confidence = z['face_confidence'][o].astype(float)
             self.share = z['face_role_vote_share'][o].astype(float)
             self.prior = z['face_wear_prior'][o].astype(float)
-            self.off_excess = np.nan_to_num(z['face_off_body_distance'][o] - z['face_off_body_threshold'][o], nan=0.0)
+            if 'face_off_body_distance' in z.files and 'face_off_body_threshold' in z.files:
+                od = z['face_off_body_distance'][o].astype(float)
+                ot = z['face_off_body_threshold'][o].astype(float)
+                sane = np.isfinite(od) & (np.abs(od) < 1e6) & np.isfinite(ot) & (np.abs(ot) < 1e6)
+                self.off_excess = np.where(sane, od - ot, 0.0)
+            else:
+                self.off_excess = np.zeros(n)
             pn = [str(s) for s in z['body_part_names']]
             bp = z['body_part_glb_order']
             self.body_part = np.array([pn[x] if 0 <= x < len(pn) else '' for x in bp], dtype=object)

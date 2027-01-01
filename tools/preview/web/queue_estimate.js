@@ -8,6 +8,7 @@ const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const isPixal = e => e?.tripo_mode === 'pixal3d' || e?.tripo_mode === 'auto_pixal3d';   // the modules Tripo does not take go to Pixal3D (free, local)
 const usesTripo = e => e?.tripo_mode === 'auto' || e?.tripo_mode === 'auto_pixal3d';
 const isColab = e => e?.tripo_mode === 'pixal3d_colab';   // every module is generated on Google Colab: compute units, no Tripo / Hyper3D credits
+const isFormy = e => e?.tripo_mode === 'formy3d';         // every module is generated on Formy3D (Tripo3D H3.1)
 
 /** "about 45 min" / "about 3.5 h" of local GPU time. */
 function durationText(seconds) {
@@ -30,6 +31,7 @@ const colabText = (part, e) => {
 function creditsText(part, e) {
   if (!part || part.credits == null) return null;
   if (isColab(e)) return colabText(part, e) || 'no modules';
+  if (isFormy(e)) return `about ${num(part.formy3d_credits ?? part.credits)} Formy3D credits`;
   const tripo = part.tripo_credits || 0;
   const hyper = part.hyper3d_credits || 0;
   const pixal = pixalText(part);
@@ -47,6 +49,7 @@ function balanceText(e) {
   const hyper = e.balances?.hyper3d;
   const tripo = e.balances?.tripo;
   if (isColab(e)) return 'no Tripo or Hyper3D credits needed (Colab uses compute units)';
+  if (isFormy(e)) return 'Formy3D credits (checked at submit)';
   const parts = e.tripo_mode === 'pixal3d' ? ['Pixal3D needs no credits'] : [hyper?.credits != null ? `${num(hyper.credits)} Hyper3D` : 'Hyper3D balance unknown'];
   if (usesTripo(e)) parts.push(tripo?.known ? `${num(tripo.credits)} Tripo` : 'Tripo balance not read yet');
   return parts.join(' + ');
@@ -92,6 +95,9 @@ export function estimateConfirmLines(e) {
   const t = e.total;
   if (isColab(e) && t) {
     lines.push(`Estimated cost: ${colabText(t, e) || 'no modules'} for ${plural(t.modules, 'module')}; no Tripo or Hyper3D credits are used.`);
+  } else if (isFormy(e) && t?.credits != null) {
+    const split = [t.formy3d_credits ? `${num(t.formy3d_credits)} Formy3D` : '', t.hyper3d_credits ? `${num(t.hyper3d_credits)} Hyper3D (monsters)` : ''].filter(Boolean).join(' + ');
+    lines.push(`Estimated cost: about ${split || '0 Formy3D credits'} for ${plural(t.modules, 'module')}${e.monsters?.queued ? ` and ${plural(e.monsters.queued, 'monster task')}` : ''}.`);
   } else if (t?.credits != null) {
     const split = [t.tripo_credits ? `${num(t.tripo_credits)} Tripo` : '', pixalText(t), !isPixal(e) || t.hyper3d_credits ? `${num(t.hyper3d_credits || 0)} Hyper3D` : ''].filter(Boolean).join(' + ');
     lines.push(`Estimated cost: about ${num(t.credits)} credits (${split}) `
@@ -109,6 +115,7 @@ export function estimateTitle(e) {
   if (!e || e.pending) return '';
   return `Counted ${e.computed_at ? ago(e.computed_at) : 'a while ago'} from the convert worker's own rules (listed sets, no excludes, fewer than 3 failures). `
     + `Prices: Tripo ${e.costs?.tripo_per_module ?? '?'} and Hyper3D ${e.costs?.hyper3d_per_module ?? '?'} credits per module, monsters ${e.costs?.monster_per_task ?? '?'} per task`
+    + `${isFormy(e) ? `; Formy3D ${e.costs?.formy3d_per_module ?? '?'} credits per module` : ''}`
     + `${isColab(e) ? `; Colab modules cost about ${e.costs?.colab_cu_per_module ?? '?'} compute units and ${e.costs?.colab_seconds_per_module ?? '?'} s each (divided by the instance count); downloads are not included` : ''}`
     + `${isPixal(e) ? `; Pixal3D is free (${durationText(e.costs?.pixal3d_seconds_per_module || 270)} per module on the local GPU)` : ''}.`;
 }

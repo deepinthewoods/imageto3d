@@ -3,7 +3,7 @@
 
     python3 tools/pipeline_supervisor.py run [--dry-run]     # the loop (single instance); --dry-run: one pass, changes nothing
     python3 tools/pipeline_supervisor.py status
-    python3 tools/pipeline_supervisor.py mode [auto|pause|pause-conversions|views-run|run]   # manual override (stored in supervisor_mode.json); auto = follow the user
+    python3 tools/pipeline_supervisor.py mode [auto|pause|pause-conversions|monsters-only|views-run|run]   # manual override (stored in supervisor_mode.json); auto = follow the user
     python3 tools/pipeline_supervisor.py accept-drift --note "..." IMAGE...   # reviewed colour drift: stop holding these images
     python tools/pipeline_supervisor.py stop                 # ask a running instance to exit cleanly (works everywhere; the
                                                              # way to stop a hidden Windows process: see "Windows" below)
@@ -112,7 +112,7 @@ STOP_FILE_NAME = 'supervisor.stop'
 CLAIM_LOCK_ENV = 'IMAGETO3D_CLAIM_LOCK_HELD'   # <set>: told to the `workflow.py claim` child of a caller that already holds the set's claim lock
 CLAIM_LOCK_WAIT = 20.0   # seconds gate 1 waits for the preview app (an unapprove) to release a set's claim lock before it tries again next pass
 LOCK_OFFSET = 1 << 20   # Windows: the single-instance lock is this byte, far past the pid text (a locked byte cannot be read)
-MODES = ('auto', 'pause', 'pause-conversions', 'views-run', 'run')   # pause-conversions: a manual pause that keeps views running
+MODES = ('auto', 'pause', 'pause-conversions', 'monsters-only', 'views-run', 'run')   # pause-conversions / monsters-only: manual pause that keeps views running (monsters-only lets monster conversions run)
 AWAY_AFTER = 300   # seconds without keyboard/mouse input = away (GNOME's own idle-delay)
 VIEWS = views_omitted.VIEWS
 GDBUS = ['gdbus', 'call', '--session', '--dest', 'org.gnome.ScreenSaver', '--object-path', '/org/gnome/ScreenSaver',
@@ -134,7 +134,7 @@ def atomic_write(path, data):
 
 
 OWN_PAUSE_NAME = paid_gate.SUPERVISOR_PAUSE   # supervisor_pause.json: the supervisor's own pause (PAUSE is only its mirror)
-OWN_PAUSE_REASONS = ('user active', VIEWS_RUN_ACTIVE, 'manual pause', 'manual pause-conversions')   # what desired_pause() says
+OWN_PAUSE_REASONS = ('user active', VIEWS_RUN_ACTIVE, 'manual pause', 'manual pause-conversions', 'manual monsters-only')   # what desired_pause() says
 PAUSE_SHAPE = {'since', 'reason', 'scope'}    # the fields of a PAUSE the supervisor writes
 
 
@@ -668,7 +668,7 @@ class Supervisor:
         paused, reason = self.desired_pause()
         if paused:
             scope = (list(SCREEN_ON_SCOPE) if reason == 'user active'
-                     else ['conversions'] if reason in ('manual pause-conversions', VIEWS_RUN_ACTIVE) else ['conversions', 'views'])
+                     else ['conversions'] if reason in ('manual pause-conversions', 'manual monsters-only', VIEWS_RUN_ACTIVE) else ['conversions', 'views'])
             written = True
             try:
                 self.write_pause(reason, scope)

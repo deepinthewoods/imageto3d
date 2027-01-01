@@ -523,7 +523,7 @@ class WorkerTest(Case):
         tmp = self.tmp
         drive, base, vm = tmp / 'drive', tmp / 'vmbase', tmp / 'vmfiles'
         vm.mkdir()
-        for name in ('reduce_worker.py', 'layers_worker.py'):                       # as the manager sends them: side by side
+        for name in ('gdrive_io.py', 'reduce_worker.py', 'layers_worker.py'):       # as the manager sends them: side by side
             shutil.copy2(HERE / 'remote' / name, vm / name)
         (tmp / 'rclone.py').write_text(FAKE_RCLONE, encoding='utf-8')
         (tmp / 'runner.py').write_text(FAKE_RUNNER, encoding='utf-8')

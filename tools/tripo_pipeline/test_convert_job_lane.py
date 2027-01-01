@@ -21,6 +21,24 @@ CLEAN = {'interior': {'interior_area_share': 0.0, 'threshold': 0.15}, 'levels': 
 HYPER3D = ['--backend', 'hyper3d', '--allow-paid', '--accept-preview']
 
 
+class Hyper3DInterpreterConfigTests(unittest.TestCase):
+    def test_interpreter_config_resolves_from_the_current_user_home(self):
+        """A shared project must not pin one account's interpreter path."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            if os.name == 'nt':
+                expected = home / '.cache' / 'hyper3d-venv' / 'Scripts' / 'python.exe'
+                profile = {'USERPROFILE': str(home)}
+            else:
+                expected = home / '.cache' / 'codex-firefox-playwright' / 'venv' / 'bin' / 'python'
+                profile = {'HOME': str(home)}
+            with mock.patch.dict(os.environ, {'HYPER3D_VENV': '', **profile}):
+                self.assertTrue(
+                    Path(convert_job.hyper3d_python()) == expected,
+                    'The Hyper3D interpreter config did not follow the current user home.',
+                )
+
+
 class Base(unittest.TestCase):
     modules = ('outfit',)
 

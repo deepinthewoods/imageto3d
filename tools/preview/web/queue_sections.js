@@ -25,6 +25,7 @@ const VIEW_TONE = { running: 'info', pending: 'info', queued: 'info', done: 'ok'
 const MODE_BUTTONS = [
   { key: 'auto', mode: 'views-run', label: "Auto - images always, conversions only when I'm away" },
   { key: 'pause-conversions', mode: 'pause-conversions', label: 'Pause conversions' },
+  { key: 'monsters-only', mode: 'monsters-only', label: 'Monsters only' },
   { key: 'pause', mode: 'pause', label: 'Pause everything' },
   { key: 'run', mode: 'run', label: 'Run everything now' },
 ];
@@ -903,6 +904,7 @@ export function createSections({ reload }) {
       ['colab_cpu_min_batch', 'Colab CPU batch size (processing)', '1 to 50. With no CPU runtime running, a new one starts only when this many modules wait, or nothing more is queued for conversion (then even 3 are processed), or the oldest waited the limit below. 1 = start for any backlog', 1, 50],
       ['colab_cpu_max_wait_min', 'Colab CPU longest wait (minutes)', '0 to 1440. A waiting module this old starts a runtime even below the batch size. 0 = never', 0, 1440],
       ['hyper3d_parallel', 'Hyper3D tabs at once', '1 to 10. 1 = one module at a time (as before); above 1 = the multi-tab lane (tools/hyper3d_pipeline/LANE.md): one Firefox window, one tab per module. The convert worker reads it every loop', 1, 10],
+      ['formy3d_parallel', 'Formy3D models at once', '1 to 10. 1 = one module at a time; above 1 = pipelined parallel submit + poll in one headless Firefox session (no extra tabs needed). Read at the start of each job', 1, 10],
       ['label_review_judges', 'Label review judges at once', '1 to 16 Sonnet judges (headless Claude Code) running at the same time in a label review (3D dialog: Queue label review); used by the next review that is queued', 1, 16],
     ];
     const SERVICES = [['supervisor', 'supervisor'], ['views', 'view runner'], ['convert', 'convert worker'], ['colab', 'Colab manager (Pixal3D on Google Colab)']];
@@ -930,15 +932,17 @@ export function createSections({ reload }) {
       ...NUMBERS.map(([key, label, hint, min, max]) => add(key, label, h('input', { type: 'number', min, max, step: 1, inputMode: 'numeric' }), hint, 'num')),
       add('image_backend', 'Image generation backend', h('select', null,
         h('option', { value: 'codex', text: 'codex (Codex built-in imagegen)' }),
-        h('option', { value: 'gemini', text: 'gemini (Gemini via Antigravity CLI)' })),
-        'Which backend tools/view_batch.py uses for new image jobs (other-race fronts, character views, monster extra views). Read every loop — takes effect on the next job launched without restarting the view runner', 'select'),
+        h('option', { value: 'gemini', text: 'gemini (Gemini via Antigravity CLI)' }),
+        h('option', { value: 'both', text: 'both (Codex + Gemini/Antigravity, balanced with automatic failover)' })),
+        'Which backend tools/view_batch.py uses for new image jobs (other-race fronts, character views, monster extra views). "both" balances across Codex and Gemini/Antigravity and fails over automatically when one hits a rate limit. Read every loop — takes effect on the next job launched', 'select'),
       add('tripo', 'Backend', h('select', null,
         h('option', { value: 'off', text: 'off (Hyper3D only, no Tripo credits)' }),
         h('option', { value: 'auto', text: 'auto (Tripo first, Hyper3D when it runs out)' }),
+        h('option', { value: 'formy3d', text: 'formy3d (Formy3D Tripo3D H3.1 Standard: 100 credits/module, ~8.5 min/module)' }),
         h('option', { value: 'pixal3d', text: 'pixal3d (Pixal3D only: free, local GPU, ~4.5 min/module)' }),
         h('option', { value: 'auto_pixal3d', text: 'auto_pixal3d (Tripo first, Pixal3D when it runs out)' }),
         h('option', { value: 'pixal3d_colab', text: 'pixal3d_colab (Pixal3D on Google Colab L4: ~3.5 min/module, ~0.13 compute units/module)' })),
-        'off = --no-tripo, pixal3d = --backend pixal3d, auto_pixal3d = --fallback pixal3d, pixal3d_colab = --backend pixal3d_colab (needs the Colab manager service below). A change restarts the convert worker after its running job', 'select'),
+        'off = --no-tripo, formy3d = --backend formy3d, pixal3d = --backend pixal3d, auto_pixal3d = --fallback pixal3d, pixal3d_colab = --backend pixal3d_colab (needs the Colab manager service below). A change restarts the convert worker after its running job', 'select'),
       add('reduce_location', 'Reduction (reduce_model)', h('select', null,
         h('option', { value: 'local', text: 'local (this PC)' }),
         h('option', { value: 'colab_cpu', text: 'colab_cpu (Colab CPU runtimes; needs the Colab manager service)' })),

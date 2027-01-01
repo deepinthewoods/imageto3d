@@ -267,7 +267,8 @@ def read_tripo_balance(wait=None):
                                 announce=lambda text: emit(f'BALANCE: {text}')) as reservation:
             run = subprocess.run(['node', str(ROOT / 'tools/tripo_pipeline/studio.mjs'), 'balance'],
                                  capture_output=True, text=True, encoding='utf-8', errors='replace', cwd=ROOT, timeout=300,
-                                 env={**os.environ, **(reservation or {})})
+                                 env={**os.environ, **(reservation or {})},
+                                 **({'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {}))
     except TripoBrowserBusy as error:
         return None, str(error)
     except subprocess.TimeoutExpired:
@@ -635,8 +636,9 @@ def convert(job, args):
         handle.write(f'\n=== {datetime.now().isoformat(timespec="seconds")} {" ".join(args)}\n')
         handle.flush()
         return subprocess.run([sys.executable, str(ROOT / 'tools/tripo_pipeline/convert_job.py'), job.name, *args],
-                              cwd=ROOT, stdout=handle, stderr=subprocess.STDOUT,
-                              env={**os.environ, DRAIN_AWARE_ENV: '1'}).returncode   # this worker never counts DRAIN_EXIT as a failure
+                              cwd=ROOT, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
+                              env={**os.environ, DRAIN_AWARE_ENV: '1'},
+                              **({'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {})).returncode   # this worker never counts DRAIN_EXIT as a failure
 
 
 def offload(set_id, names):
@@ -683,9 +685,10 @@ def main(argv=None):
     parser.add_argument('--no-tripo', action='store_true')
     parser.add_argument('--tripo-only', action='store_true', help='never fall back to Hyper3D: when the Tripo credits '
                         'run out the worker reports STOP and exits (user, 2026-11-14)')
-    parser.add_argument('--backend', choices=('tripo', 'pixal3d', COLAB), default='tripo',
+    parser.add_argument('--backend', choices=('tripo', 'pixal3d', COLAB, 'formy3d'), default='tripo',
                         help='pixal3d: convert with the free local Pixal3D backend only (tools/pixal3d_pipeline); pixal3d_colab: the same '
-                             'generator on Colab runtimes (tools/pixal3d_colab_pipeline), only jobs with a downloaded or unsubmitted module')
+                             'generator on Colab runtimes (tools/pixal3d_colab_pipeline), only jobs with a downloaded or unsubmitted module; '
+                             'formy3d: convert with Formy3D Tripo3D H3.1 (tools/formy3d_pipeline)')
     parser.add_argument('--fallback', choices=('hyper3d', 'pixal3d'), default='hyper3d',
                         help='backend for the modules left when the Tripo credits run out (default hyper3d)')
     args = parser.parse_args(argv)
@@ -763,6 +766,8 @@ def main(argv=None):
             code = convert(job, ['--backend', 'pixal3d'])
         elif args.backend == COLAB:
             code = convert(job, ['--backend', COLAB])
+        elif args.backend == 'formy3d':
+            code = convert(job, ['--backend', 'formy3d', '--allow-paid'])
         elif not tripo_done:
             balance, problem = read_tripo_balance()
             if balance is None:

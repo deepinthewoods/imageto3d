@@ -77,7 +77,7 @@ async function request(path, options = {}, renewed = false) {
 
 export const api = {
   state: () => request('/state'),
-  item: id => request('/item', { query: { id } }),
+  item: (id, extra) => request('/item', { query: { id, ...(extra || {}) } }),
   /** Concept-stage and set verbs. `rev` is the item revision the user saw (set verbs). `quiet`: a 409 is not routed to the global conflict handler (the caller words it). */
   action: (id, verb, { rev, args, quiet } = {}) =>
     request('/action', { method: 'POST', json: { id, verb, ...(rev != null ? { rev } : {}), ...(args ? { args } : {}) }, quiet: quiet === true }),

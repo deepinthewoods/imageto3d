@@ -202,6 +202,87 @@ def module_dir(root: Path, model_set: str, job: str, race: str, module: str) -> 
 NO_POINTER = 'no pointer'
 _VALID: dict[tuple, tuple[tuple, list]] = {}
 _VALID_LOCK = threading.Lock()
+_VALID_LOADED: set[str] = set()
+_VALID_DIRTY = [0]
+VALID_CACHE_FILE = 'valid_cache.json'
+
+
+def _valid_cache_path(root: Path) -> Path:
+    return Path(root) / guard.APP / VALID_CACHE_FILE
+
+
+def _valid_key_to_str(key: tuple) -> str:
+    return json.dumps(list(key), separators=(',', ':'))
+
+
+def _str_to_valid_key(raw: str) -> tuple | None:
+    try:
+        arr = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(arr, list) or len(arr) != 2:
+        return None
+    if arr[0] == 'blender_edit' and isinstance(arr[1], str):
+        return ('blender_edit', arr[1])
+    if isinstance(arr[0], str) and isinstance(arr[1], list):
+        return (arr[0], tuple(tuple(pair) for pair in arr[1]))
+    return None
+
+
+def load_valid_cache(root: Path) -> int:
+    """Load persisted stamp-keyed build validation results from `.codex_jobs/_app/valid_cache.json` once per root.
+    Every entry still checks exact `(st_mtime_ns, st_size, st_ino)` of `build.json` and every slot file before trusting it."""
+    rkey = str(Path(root).resolve())
+    with _VALID_LOCK:
+        if rkey in _VALID_LOADED:
+            return 0
+        _VALID_LOADED.add(rkey)
+    path = _valid_cache_path(root)
+    if not path.is_file():
+        return 0
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    loaded = 0
+    with _VALID_LOCK:
+        for raw_k, val in data.items():
+            key = _str_to_valid_key(raw_k)
+            if key is None or not isinstance(val, list) or len(val) != 2:
+                continue
+            raw_stamps, problems = val
+            if not isinstance(raw_stamps, list) or not isinstance(problems, list):
+                continue
+            stamps = tuple(tuple(s) if isinstance(s, list) else None for s in raw_stamps)
+            if key not in _VALID:
+                _VALID[key] = (stamps, problems)
+                loaded += 1
+    return loaded
+
+
+def flush_valid_cache(root: Path) -> None:
+    """Persist `_VALID` entries under `root` atomically so future restarts skip hashing unchanged immutable GLBs."""
+    rpath = Path(root).resolve()
+    prefix = str(rpath).lower()
+    with _VALID_LOCK:
+        if _VALID_DIRTY[0] == 0:
+            return
+        snap = dict(_VALID)
+        _VALID_DIRTY[0] = 0
+    out = {}
+    for key, (stamps, problems) in snap.items():
+        folder_str = key[1] if key[0] == 'blender_edit' else key[0]
+        if not isinstance(folder_str, str) or not folder_str.lower().startswith(prefix):
+            continue
+        out[_valid_key_to_str(key)] = [[list(s) if s is not None else None for s in stamps], list(problems)]
+    if not out:
+        return
+    try:
+        guard.write_atomic(_valid_cache_path(rpath), json.dumps(out, separators=(',', ':')).encode('utf-8'))
+    except OSError:
+        pass
 
 
 def _validation(out_root: Path, build_id: str, ptr: dict, expect: dict, fresh: bool) -> list[str]:
@@ -218,6 +299,7 @@ def _validation(out_root: Path, build_id: str, ptr: dict, expect: dict, fresh: b
     problems = _pack_checks(folder, ptr) if ptr.get('stitch_pack') is True else lb().validate_build(folder, expect_id=build_id, expect=expect, name=build_id)
     with _VALID_LOCK:
         _VALID[key] = (stamps, problems)
+        _VALID_DIRTY[0] += 1
     return problems
 
 
@@ -492,6 +574,14 @@ def pack_fingerprint(fingerprint: str) -> str:
     return hashlib.sha256(f'{fingerprint}:stitch-pack'.encode()).hexdigest()
 
 
+def _is_json_dict(path: Path) -> bool:
+    """True when `path` parses as a JSON object, without retaining large stitch-pack JSON dicts in `_JSON`."""
+    try:
+        return isinstance(json.loads(Path(path).read_text(encoding='utf-8-sig')), dict)
+    except (OSError, ValueError):
+        return False
+
+
 def _pack_checks(folder: Path, ptr: dict) -> list[str]:
     """The file checks of a stitch pack folder (what build.validate_build does for a unit build): every slot's JSON readable, its GLB with the
     recorded size and sha256, parsed whole, with the morph target (not asked of an under-limb piece) and the recorded number of faces."""
@@ -499,7 +589,7 @@ def _pack_checks(folder: Path, ptr: dict) -> list[str]:
     problems = []
     for key, entry in sorted((ptr.get('slots') or {}).items()):
         glb = folder / f'{key}.glb'
-        if not isinstance(read_json(folder / f'{key}.json'), dict):
+        if not _is_json_dict(folder / f'{key}.json'):
             problems.append(f'slot {key}: json missing or unreadable')
             continue
         bad = build.slot_digest_problem(glb, entry if isinstance(entry, dict) else {})
@@ -536,9 +626,9 @@ def limb_slots(kind: str, slots) -> list[str]:
 
 
 def variant_possible(module: Path) -> bool:
-    """The unit of module folder `module` can have the hand-aligned variant build: an outfit module without a Mirror choice (a mirrored unit
-    has its Mirror hand join; `build.py --arm-align` refuses both). Whether the race has arms is the build's own business (`metrics.hands`)."""
-    return Path(module).name == 'outfit' and mirror_spec(module) is None
+    """The unit of module folder `module` can have the hand-aligned variant build: outfit modules (unmirrored or 3D-mirrored).
+    Whether the race has arms is the build's own business (`metrics.hands` / `_race_has_arms`)."""
+    return Path(module).name == 'outfit'
 
 
 def stale_key(set_name: str, unit: str, variant: str | None = None) -> str:
@@ -549,10 +639,10 @@ def stale_key(set_name: str, unit: str, variant: str | None = None) -> str:
 def source_fingerprint(module: Path, lod: str, variant: str | None = None) -> str:
     """The builder's fingerprint of (module, lod) as it would build it NOW, uncached: the build source (module or shadow) with the unit's Mirror
     choice. A changed choice is another fingerprint, so layers built with the old one are stale. `variant` HAND: the fingerprint of the unit's
-    hand-aligned variant build (never with a Mirror choice)."""
-    if variant_ok(variant) == HAND:
-        return lb().fingerprint_module(build_source(module, lod), lod, arm_align=variant)
+    hand-aligned variant build (with its Mirror choice too when mirrored in 3D)."""
     spec = mirror_spec(module)
+    if variant_ok(variant) == HAND:
+        return lb().fingerprint_module(build_source(module, lod), lod, mirror=spec, arm_align=variant) if spec else lb().fingerprint_module(build_source(module, lod), lod, arm_align=variant)
     normal = lb().fingerprint_module(build_source(module, lod), lod, spec) if spec else lb().fingerprint_module(build_source(module, lod), lod)
     return pack_fingerprint(normal) if variant == PACK else normal   # (the stitch pack, user 2026-12-11: the unit's own inputs and Mirror choice)
 
@@ -605,28 +695,30 @@ def lmir():
         return _LMIR
 
 
-def mirror_snapshot(module: Path, lod: str, variant: str | None, side: str, fresh: bool = False) -> tuple[dict | None, str | None]:
-    """`snapshot` of the unit's mirror pointer of `side` (`layers/current_<lod>[__hand]__m<side>.json`): a valid publication of this unit (the
+def mirror_snapshot(module: Path, lod: str, variant: str | None, side_or_choice, fresh: bool = False) -> tuple[dict | None, str | None]:
+    """`snapshot` of the unit's mirror pointer (`layers/current_<lod>[__hand]__m<...>.json`): a valid publication of this unit (the
     same identity as its source build: module, lod, no 3D Mirror choice, the source's variant)."""
-    return snapshot(Path(module) / 'layers', lmir().pointer_name(lod, side, variant_ok(variant)), module_expect(module, lod, variant), fresh)
+    return snapshot(Path(module) / 'layers', lmir().pointer_name(lod, side_or_choice, variant_ok(variant)), module_expect(module, lod, variant), fresh)
 
 
 def mirror_usable(ptr: dict | None, source_build_id: str | None, choice: dict) -> bool:
-    """A mirror publication `ptr` is THE mirror of the source build `source_build_id` with `choice` ({side, snap})."""
+    """A mirror publication `ptr` is THE mirror of the source build `source_build_id` with `choice` ({side?, legs?, arms?, snap})."""
     am = ptr.get('aligned_mirror') if isinstance(ptr, dict) else None
-    return isinstance(am, dict) and bool(source_build_id) and am.get('source_build_id') == source_build_id and         am.get('side') == choice.get('side') and am.get('snap') == choice.get('snap')
+    return isinstance(am, dict) and bool(source_build_id) and am.get('source_build_id') == source_build_id and \
+        am.get('side') == choice.get('side') and am.get('legs') == choice.get('legs') and \
+        am.get('arms') == choice.get('arms') and am.get('snap') == choice.get('snap')
 
 
 def mirror_build(module: Path, lod: str, variant: str | None, choice: dict, source_build_id: str | None, fresh: bool = False) -> dict | None:
     """The published mirror build of the unit's source build `source_build_id` with `choice`, or None (none, another source build, another
     snap: it is made again)."""
-    ptr = mirror_snapshot(module, lod, variant, choice['side'], fresh)[0]
+    ptr = mirror_snapshot(module, lod, variant, choice, fresh)[0]
     return ptr if mirror_usable(ptr, source_build_id, choice) else None
 
 
 def mirror_outdated(ptr: dict, source_ptr: dict | None, choice: dict) -> bool:
     """The usable mirror build `ptr` was made by another version of layer_mirror.py (or from a source with another fingerprint)."""
-    return not isinstance(source_ptr, dict) or lmir().current_problem(ptr, source_ptr, choice['side'], choice['snap']) is not None
+    return not isinstance(source_ptr, dict) or lmir().current_problem(ptr, source_ptr, choice) is not None
 
 
 def mirror_by_id(module: Path, lod: str, variant: str | None, build_id: object) -> dict | None:
@@ -737,6 +829,66 @@ def decimate_build(module: Path, source: dict, bare_build_id: str | None, choice
     older code / for another bare build: baked again)."""
     ptr = decimate_by_id(module, decimate_id(source, bare_build_id, choice, method), fresh)
     return ptr if decimate_usable(ptr, source.get('build_id'), choice, method) else None
+
+
+def _blender_edit_checks(folder: Path, ptr: dict) -> list[str]:
+    """Validate every edited slot GLB/JSON in a custom Blender edit build folder."""
+    build = lb()
+    problems = []
+    for slot, entry in sorted((ptr.get('slots') or {}).items()):
+        if not isinstance(entry, dict) or entry.get('glb') != f'{ptr["build_id"]}/{slot}.glb':
+            problems.append(f'slot {slot}: bad entry')
+            continue
+        if not plain_name(f'{slot}.glb'):
+            problems.append(f'slot {slot}: bad filename')
+            continue
+        glb = folder / f'{slot}.glb'
+        try:
+            plain_child(folder, f'{slot}.glb', want_dir=False)
+        except (ValueError, OSError):
+            problems.append(f'slot {slot}: glb missing or linked')
+            continue
+        bad = build.slot_digest_problem(glb, entry)
+        if bad:
+            problems.append(f'slot {slot}: glb {bad}')
+            continue
+        bad_glb, info = build.check_glb(glb, need_morph=not slot.endswith(UNDER))
+        if bad_glb:
+            problems.append(f'slot {slot}: glb {"; ".join(bad_glb)}')
+        elif info['faces'] != entry.get('faces'):
+            problems.append(f"slot {slot}: glb has {info['faces']} faces, build.json says {entry.get('faces')}")
+    return problems
+
+
+def blender_edit_by_id(module: Path, build_id: object, fresh: bool = False) -> dict | None:
+    """Validate an immutable custom Blender edit build folder (`<module>/layers/<build_id>/`), cached by file stamps unless `fresh=True`."""
+    ptr = build_json(module, build_id)
+    if not ptr or ptr.get('status') != 'ok' or not isinstance(ptr.get('blender_edit'), dict):
+        return None
+    if ptr.get('kind') != Path(module).name or ptr.get('race') != Path(module).parent.name:
+        return None
+    slots = ptr.get('slots')
+    if not isinstance(slots, dict) or not slots:
+        return None
+    out_root = Path(module) / 'layers'
+    try:
+        plain_child(out_root, str(build_id), want_dir=True)
+    except (ValueError, OSError):
+        return None
+    folder = out_root / str(build_id)
+    files = [folder / 'build.json'] + [folder / f'{slot}.glb' for slot in sorted(slots)]
+    stamps = tuple(_stamp(f) for f in files)
+    cache_key = ('blender_edit', str(folder))
+    if not fresh:
+        with _VALID_LOCK:
+            hit = _VALID.get(cache_key)
+            if hit and hit[0] == stamps:
+                return None if hit[1] else ptr
+    problems = _blender_edit_checks(folder, ptr)
+    with _VALID_LOCK:
+        _VALID[cache_key] = (stamps, problems)
+        _VALID_DIRTY[0] += 1
+    return None if problems else ptr
 
 
 def module_pointer(root: Path, model_set: str, job: str, race: str, module: str, lod: str) -> dict | None:
