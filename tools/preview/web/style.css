@@ -209,13 +209,13 @@ header{padding:.6rem .8rem}nav,.filters{padding-left:.8rem;padding-right:.8rem}
 #banner.read-only{background:#4b2229;color:#ffc0c6;border-bottom-color:#7a3340}
 .dialog:focus{outline:none}
 .lod-note{color:#e0b86a;font-size:.8rem;white-space:nowrap;flex:none}
-.mirror-pick{display:flex;align-items:center;gap:.25rem;white-space:nowrap;flex:none;color:#c9d1dd}
+.mirror-pick{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem;white-space:normal;flex:0 1 auto;min-width:0;color:#c9d1dd}
 .mirror-pick[hidden]{display:none}
 .mirror-pick button.on{background:#2f6fd0;border-color:#8fb8ff;color:#fff}
 .mirror-pick input[type=range]{width:6rem}
 .mirror-pick .mirror-snap{display:flex;align-items:center;gap:.25rem;font-size:.8rem;font-variant-numeric:tabular-nums}
 .mirror-pick .mirror-snap[hidden]{display:none}
-.mirror-pick .mirror-hands{display:flex;align-items:center;gap:.25rem;font-size:.8rem}
+.mirror-pick .mirror-hands{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem;font-size:.8rem;white-space:normal;flex:0 1 auto;min-width:0}
 .mirror-pick .mirror-hands[hidden]{display:none}
 .yellow-edges-pick{display:flex;align-items:center;gap:.3rem;white-space:nowrap;flex:none;color:#c9d1dd;font-size:.85rem;font-variant-numeric:tabular-nums}
 .yellow-edges-pick[hidden]{display:none}
