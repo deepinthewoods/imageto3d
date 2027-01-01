@@ -134,7 +134,7 @@ button.blocked,button[aria-disabled="true"]{opacity:.55;cursor:not-allowed}
 .cam-drawer-btn,.aligned-drawer-bar{display:none}
 .viewer-message{position:absolute;left:1rem;top:1rem;background:#15191dcc;padding:.5rem;border-radius:6px;z-index:2}
 .viewer-message[hidden]{display:none}
-#actions.model-actions{flex-wrap:nowrap;overflow-x:auto;gap:.4rem;padding-left:.6rem;padding-right:.6rem}
+#actions.model-actions{flex-wrap:wrap;overflow-x:hidden;overflow-y:auto;gap:.4rem;padding-left:.6rem;padding-right:.6rem}
 #actions.model-actions button{font-size:1em;padding:.45rem .6rem;flex:none}
 #actions.model-actions select{padding:.45rem .6rem}
 #actions.model-actions label{display:flex;align-items:center;gap:.25rem;white-space:nowrap;flex:none}
@@ -155,7 +155,7 @@ button.blocked,button[aria-disabled="true"]{opacity:.55;cursor:not-allowed}
 .faces-overlay{position:absolute;top:.5rem;left:50%;transform:translateX(-50%);z-index:3;pointer-events:none;background:#10151cc0;padding:.15rem .6rem;border-radius:6px}
 .faces-overlay:empty{display:none}
 .phase-hint{color:#8794a8;font-size:.8rem;white-space:nowrap;flex:none}
-.approve-slot{display:flex;align-items:center;gap:.3rem;white-space:nowrap;flex:none}
+.approve-slot{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem;white-space:normal;flex:0 1 auto;min-width:0}
 .approve-slot:empty{display:none}
 
 /* race x module grid of the chosen LODs */
