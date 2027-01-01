@@ -3681,7 +3681,7 @@ class HandsTests(Phase3Case):
         item = self.item()
         self.assertEqual(sorted(item['builds']['human_male/outfit']['slots']), sorted(OUTFIT_SLOTS + SHOE_SLOTS + ARM_END_SLOTS))
         self.assertEqual(sorted(item['builds']['dwarf_male/outfit']['slots']), sorted(OUTFIT_SLOTS + SHOE_SLOTS))     # a build without the metric
-        self.assertEqual(sorted(item['bare']['human_male']), sorted(BARE3_SLOTS))
+        self.assertEqual(sorted(item['bare']['human_male']), sorted(BARE5_SLOTS))
         human = item['hands']['human_male']
         self.assertNotIn('dwarf_male', item['hands'])                                                    # no hand joins: its own hands as before
         self.assertEqual((human['auto'], human['saved'], human['choice'], human['frozen'], human['bare_hands']),

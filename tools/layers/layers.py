@@ -1099,7 +1099,7 @@ def add_end_caps(lay, U1, seam_keys, gd, necks=(), lip=None):
                         F.append((int(ids[t3[0]]), int(ids[t3[2]]), int(ids[t3[1]])))
                         on_q = [ii for ii in range(3) if t3[ii] < nl and t3[(ii + 1) % 3] == (t3[ii] + 1) % nl]
                         jj = int(t3[on_q[0]]) if on_q else int(np.linalg.norm(mid_q - Pm_q[t3].mean(0), axis=1).argmin())
-                        role.append(lay.role[hr[jj] // 3])
+                        role.append(gd.SKIN)
                         part.append(lay.part[hr[jj] // 3])
                     nlid = len(T)
                 else:
@@ -1111,7 +1111,7 @@ def add_end_caps(lay, U1, seam_keys, gd, necks=(), lip=None):
                     follow.append((cq, row.copy(), wq))
                     for i in range(nl):
                         F.append((int(row[(i + 1) % nl]), int(row[i]), cq))
-                        role.append(lay.role[hr[i] // 3])
+                        role.append(gd.SKIN)
                         part.append(lay.part[hr[i] // 3])
                     nlid = nl
                 prov += ['lip'] * (len(F) - nf)
