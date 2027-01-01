@@ -155,6 +155,7 @@ button.blocked,button[aria-disabled="true"]{opacity:.55;cursor:not-allowed}
 .faces-overlay{position:absolute;top:.5rem;left:50%;transform:translateX(-50%);z-index:3;pointer-events:none;background:#10151cc0;padding:.15rem .6rem;border-radius:6px}
 .faces-overlay:empty{display:none}
 .phase-hint{color:#8794a8;font-size:.8rem;white-space:nowrap;flex:none}
+.approve-slot{display:flex;align-items:center;gap:.3rem;white-space:nowrap;flex:none}
 .approve-slot:empty{display:none}
 
 /* race x module grid of the chosen LODs */

@@ -397,7 +397,7 @@ export async function showModel3d(modal, host) {
   });
   const autoJudgeLabel = h('label', {
     class: 'auto-judge-check',
-    style: 'display:inline-flex;align-items:center;gap:4px;font-size:12px;margin:0 6px 0 4px;cursor:pointer;user-select:none;',
+    style: 'align-items:center;gap:4px;font-size:12px;margin:0 6px 0 4px;cursor:pointer;user-select:none;',
     title: 'When ticked, automatically runs Gemini 4 Neon Medium visual judging (ankle vs knee joins, donor shoes for barefoot/malformed outfits, armour boot check) as soon as this set finishes building layers for Aligned.',
   }, autoJudgeCheck, 'Auto judge');
   const reviewButton = button('Queue label review', () => queueReview(), '', '');
@@ -406,7 +406,7 @@ export async function showModel3d(modal, host) {
   const claudeCheck = h('input', { type: 'checkbox', checked: true });
   const claudeLabel = h('label', {
     class: 'label-review-claude',
-    style: 'display:inline-flex;align-items:center;gap:4px;font-size:12px;margin:0 4px;cursor:pointer;user-select:none;',
+    style: 'align-items:center;gap:4px;font-size:12px;margin:0 4px;cursor:pointer;user-select:none;',
     title: 'When ticked, runs Sonnet judges over 4-panel Blender sheets (highest accuracy, ~15 min). Untick to test the fast local GNN + geometry + raw-RGB + enclosed-hole pass without Claude (~20 s, no API calls).',
   }, claudeCheck, 'Claude');
   claudeLabel.hidden = true;
